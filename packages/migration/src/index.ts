@@ -8,6 +8,7 @@ export * from './accounting/ledger.js';
 export * from './accounting/ledger-view.js';
 export * from './accounting/plan.js';
 export * from './accounting/preview.js';
+export * from './accounting/request-adapter.js';
 export * from './accounting/repository.js';
 export * from './accounting/rollback.js';
 export * from './accounting/rollback-view.js';
