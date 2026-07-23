@@ -6,6 +6,7 @@ import type {
   AccountingPlanSession,
   AccountingPreviewSession,
   AccountingRollbackResult,
+  AccountingRollbackView,
   AccountingSessionId,
   AccountingSessionIdGenerator,
   Clock,
@@ -18,6 +19,7 @@ import type { CurrencyByTransactionLegacyId } from './plan.js';
 import type { AccountingMigrationService } from './service.js';
 import type { AccountingSessionRepository } from './session-repository.js';
 import { projectAccountingLedgerView } from './ledger-view.js';
+import { projectAccountingRollbackView } from './rollback-view.js';
 
 export type AccountingSessionWorkflowErrorCode =
   | 'session_unavailable'
@@ -97,6 +99,10 @@ export interface AccountingMigrationSessionWorkflow {
     actor: AccountingActorContext,
     migrationRunId: string,
   ): Promise<AccountingMigrationServiceResult<AccountingRollbackResult>>;
+  rollbackMigrationView(
+    actor: AccountingActorContext,
+    migrationRunId: string,
+  ): Promise<AccountingMigrationServiceResult<AccountingRollbackView>>;
 }
 
 type SessionUnavailableResult = {
@@ -142,6 +148,11 @@ const accountingOperationFailed = (): SessionUnavailableResult => ({
   error: { code: 'accounting_operation_failed', message: 'The Accounting operation failed.' },
 });
 
+const accountingServiceOperationFailed = <T>(): AccountingMigrationServiceResult<T> => ({
+  status: 'error',
+  error: { code: 'accounting_operation_failed', message: 'The Accounting operation failed.' },
+});
+
 const passThroughError = (result: {
   readonly status: 'error';
   readonly error: { readonly code: AccountingMigrationServiceErrorCode; readonly message: string };
@@ -165,6 +176,14 @@ const sanitizeCommitResult = (
     committedTransactionCount: commitResult.createdTransactionCount,
     committedBalanceCount: commitResult.createdBalanceCount,
   };
+};
+
+const sanitizeRollbackResult = (
+  rollbackResult: AccountingRollbackResult,
+): AccountingRollbackView | undefined => {
+  if (rollbackResult.status === 'failed') return undefined;
+  if (rollbackResult.status === 'not_found') return { status: 'not_found' };
+  return projectAccountingRollbackView(rollbackResult);
 };
 
 export function createAccountingMigrationSessionWorkflow(
@@ -325,6 +344,20 @@ export function createAccountingMigrationSessionWorkflow(
         householdId: actor.householdId,
         migrationRunId,
       });
+    },
+
+    async rollbackMigrationView(actor, migrationRunId) {
+      const result = await workflow.rollbackMigration(actor, migrationRunId);
+      if (result.status === 'error') return result;
+
+      const sanitized = sanitizeRollbackResult(result.value);
+      // The composed service already collapses a core 'failed' outcome into status:'error'
+      // above, so this only guards the AccountingRollbackResult union defensively.
+      if (sanitized === undefined) {
+        return accountingServiceOperationFailed<AccountingRollbackView>();
+      }
+
+      return { status: 'success', value: sanitized };
     },
   };
 
