@@ -1,0 +1,61 @@
+import type { AccountingEnvelopeSource } from '../../src/family-platform-v2/envelope.js';
+
+export const validAccountingBackupV2: AccountingEnvelopeSource = {
+  format: 'family-platform-local-backup',
+  version: 2,
+  createdAt: 1_784_764_800_000,
+  includedDomains: ['accounting', 'gallery', 'housekeeping'],
+  domains: {
+    accounting: {
+      transactions: [
+        {
+          id: 'tx-income-1',
+          date: '2026/07/20',
+          type: 'income',
+          amount: 50_000,
+          bank: 'Synthetic Bank',
+          member: 'Synthetic Member',
+          mainCategory: 'Income',
+          subCategory: 'Salary',
+          description: 'Synthetic income',
+          importBatchId: 'batch-synthetic-1',
+          importBatchLabel: 'Synthetic batch',
+          importSourceFileName: 'synthetic.csv',
+          importBatchImportedAt: 1_784_764_800_100,
+          createdAt: 1_784_764_800_200,
+          updatedAt: 1_784_764_800_300,
+        },
+        {
+          id: 'tx-expense-1',
+          date: '2026/07/21',
+          type: 'expense',
+          amount: 1_250,
+          bank: 'Synthetic Bank',
+          member: 'Synthetic Member',
+          mainCategory: 'Food',
+          subCategory: '',
+          description: '',
+          balance: 48_750,
+          createdAt: 1_784_851_200_000,
+          updatedAt: 1_784_851_200_100,
+        },
+      ],
+      accountBalances: [
+        {
+          id: 'balance-1',
+          date: '2026/07/21',
+          accountType: 'checking',
+          accountNumber: 'SYNTHETIC-0000',
+          currency: 'TWD',
+          balance: 48_750,
+          createdAt: 1_784_851_200_200,
+        },
+      ],
+    },
+    gallery: { photos: [{ id: 'synthetic-photo' }] },
+    housekeeping: { records: [{ id: 'synthetic-record' }] },
+    auth: { users: [{ id: 'synthetic-user' }] },
+    kids: { games: [{ id: 'synthetic-game' }] },
+    mission: { missions: [{ id: 'synthetic-mission' }] },
+  },
+};
