@@ -1,5 +1,7 @@
 export * from './accounting/authorization.js';
 export * from './accounting/commit.js';
+export * from './accounting/composition.js';
+export * from './accounting/demo.js';
 export * from './accounting/in-memory-repository.js';
 export * from './accounting/ledger.js';
 export * from './accounting/plan.js';
