@@ -1,0 +1,34 @@
+import type {
+  AccountingMigrationRun,
+  CommittedImportedBalance,
+  CommittedImportedTransaction,
+  HouseholdId,
+} from '@family-platform/domain';
+
+export interface AccountingMigrationRepositoryTransaction {
+  findRunByFingerprint(
+    householdId: HouseholdId,
+    sourceFingerprint: string,
+  ): AccountingMigrationRun | undefined;
+  findRunById(
+    householdId: HouseholdId,
+    migrationRunId: string,
+  ): AccountingMigrationRun | undefined;
+  saveRun(run: AccountingMigrationRun): void;
+  replaceRun(run: AccountingMigrationRun): void;
+  saveTransactions(transactions: readonly CommittedImportedTransaction[]): void;
+  saveBalances(balances: readonly CommittedImportedBalance[]): void;
+  removeTransactionsByRun(householdId: HouseholdId, migrationRunId: string): number;
+  removeBalancesByRun(householdId: HouseholdId, migrationRunId: string): number;
+}
+
+export interface AccountingMigrationRepository {
+  transaction<T>(operation: (transaction: AccountingMigrationRepositoryTransaction) => T): T;
+  findRunById(
+    householdId: HouseholdId,
+    migrationRunId: string,
+  ): AccountingMigrationRun | undefined;
+  listRuns(householdId: HouseholdId): AccountingMigrationRun[];
+  listActiveTransactions(householdId: HouseholdId): CommittedImportedTransaction[];
+  listActiveBalances(householdId: HouseholdId): CommittedImportedBalance[];
+}
