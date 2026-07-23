@@ -1,3 +1,4 @@
+export * from './accounting/authorization.js';
 export * from './accounting/commit.js';
 export * from './accounting/in-memory-repository.js';
 export * from './accounting/ledger.js';
@@ -5,5 +6,6 @@ export * from './accounting/plan.js';
 export * from './accounting/preview.js';
 export * from './accounting/repository.js';
 export * from './accounting/rollback.js';
+export * from './accounting/service.js';
 export * from './family-platform-v2/accounting.js';
 export * from './family-platform-v2/envelope.js';
