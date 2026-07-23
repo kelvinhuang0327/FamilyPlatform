@@ -2,6 +2,7 @@ import type {
   AccountingActorContext,
   AccountingCommitResult,
   AccountingLedger,
+  AccountingLedgerView,
   AccountingPlanSession,
   AccountingPreviewSession,
   AccountingRollbackResult,
@@ -16,6 +17,7 @@ import type {
 import type { CurrencyByTransactionLegacyId } from './plan.js';
 import type { AccountingMigrationService } from './service.js';
 import type { AccountingSessionRepository } from './session-repository.js';
+import { projectAccountingLedgerView } from './ledger-view.js';
 
 export type AccountingSessionWorkflowErrorCode =
   | 'session_unavailable'
@@ -88,6 +90,9 @@ export interface AccountingMigrationSessionWorkflow {
   readLedger(
     actor: AccountingActorContext,
   ): Promise<AccountingMigrationServiceResult<AccountingLedger>>;
+  readLedgerView(
+    actor: AccountingActorContext,
+  ): Promise<AccountingMigrationServiceResult<AccountingLedgerView>>;
   rollbackMigration(
     actor: AccountingActorContext,
     migrationRunId: string,
@@ -194,7 +199,7 @@ export function createAccountingMigrationSessionWorkflow(
     return session;
   };
 
-  return {
+  const workflow: AccountingMigrationSessionWorkflow = {
     async startPreview(actor, rawBackup) {
       const result = await service.previewAccountingBackup({
         actor,
@@ -308,6 +313,12 @@ export function createAccountingMigrationSessionWorkflow(
       return service.readAccountingLedger({ actor, householdId: actor.householdId });
     },
 
+    async readLedgerView(actor) {
+      const result = await workflow.readLedger(actor);
+      if (result.status === 'error') return result;
+      return { status: 'success', value: projectAccountingLedgerView(result.value) };
+    },
+
     rollbackMigration(actor, migrationRunId) {
       return service.rollbackAccountingMigration({
         actor,
@@ -316,4 +327,6 @@ export function createAccountingMigrationSessionWorkflow(
       });
     },
   };
+
+  return workflow;
 }
