@@ -5,6 +5,7 @@ export * from './accounting/demo.js';
 export * from './accounting/in-memory-repository.js';
 export * from './accounting/in-memory-session-repository.js';
 export * from './accounting/ledger.js';
+export * from './accounting/http-adapter.js';
 export * from './accounting/ledger-view.js';
 export * from './accounting/plan.js';
 export * from './accounting/preview.js';
