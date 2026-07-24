@@ -10,6 +10,7 @@ export * from './accounting/plan.js';
 export * from './accounting/preview.js';
 export * from './accounting/request-adapter.js';
 export * from './accounting/repository.js';
+export * from './accounting/request-demo.js';
 export * from './accounting/rollback.js';
 export * from './accounting/rollback-view.js';
 export * from './accounting/service.js';
