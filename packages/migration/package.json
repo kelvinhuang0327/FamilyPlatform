@@ -14,6 +14,7 @@
     "test": "tsx --test test/*.test.ts",
     "demo:accounting-migration": "tsx test/fixtures/accounting-composition-demo.ts",
     "demo:accounting-request": "tsx test/fixtures/accounting-request-demo.ts",
+    "demo:accounting-node-http": "tsx test/fixtures/accounting-node-http-demo.ts",
     "typecheck": "tsc --noEmit -p tsconfig.json",
     "build": "tsc --noEmit -p tsconfig.json"
   },
