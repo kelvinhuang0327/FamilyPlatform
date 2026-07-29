@@ -20,5 +20,6 @@ export * from './accounting/service.js';
 export * from './accounting/session-repository.js';
 export * from './accounting/session-workflow.js';
 export * from './accounting/node-http-runtime.js';
+export * from './accounting/trusted-session-resolver.js';
 export * from './family-platform-v2/accounting.js';
 export * from './family-platform-v2/envelope.js';
