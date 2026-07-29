@@ -1,15 +1,94 @@
 import assert from 'node:assert/strict';
 import * as http from 'node:http';
 import * as net from 'node:net';
-import { describe, it } from 'node:test';
-import { createAccountingNodeHttpRuntime } from '../src/accounting/node-http-runtime.js';
+import { afterEach, describe, it } from 'node:test';
 import {
-  connectAndHoldSocket,
-  createTestRuntimeFixture,
+  createAccountingNodeHttpRuntime as createAccountingNodeHttpRuntimeUntracked,
+} from '../src/accounting/node-http-runtime.js';
+import {
+  connectAndHoldSocket as connectAndHoldSocketUntracked,
+  createTestRuntimeFixture as createTestRuntimeFixtureUntracked,
   makeRuntimeHttpRequest,
 } from './fixtures/accounting-node-http-runtime.js';
 
+const trackedRuntimes = new Set<ReturnType<typeof createAccountingNodeHttpRuntimeUntracked>>();
+const trackedSockets = new Set<net.Socket>();
+const trackedServers = new Set<net.Server>();
+
+const createAccountingNodeHttpRuntime = (
+  ...args: Parameters<typeof createAccountingNodeHttpRuntimeUntracked>
+) => {
+  const runtime = createAccountingNodeHttpRuntimeUntracked(...args);
+  trackedRuntimes.add(runtime);
+  return runtime;
+};
+
+const createTestRuntimeFixture = (...args: Parameters<typeof createTestRuntimeFixtureUntracked>) => {
+  const bundle = createTestRuntimeFixtureUntracked(...args);
+  trackedRuntimes.add(bundle.runtime);
+  return bundle;
+};
+
+const connectAndHoldSocket = async (...args: Parameters<typeof connectAndHoldSocketUntracked>) => {
+  const socket = await connectAndHoldSocketUntracked(...args);
+  trackedSockets.add(socket);
+  socket.once('close', () => {
+    trackedSockets.delete(socket);
+  });
+  return socket;
+};
+
+const trackServer = <Server extends net.Server>(server: Server): Server => {
+  trackedServers.add(server);
+  server.once('close', () => {
+    trackedServers.delete(server);
+  });
+  return server;
+};
+
 describe('Accounting Node HTTP Runtime Lifecycle Controller', () => {
+  afterEach(async () => {
+    let teardownError: unknown;
+
+    for (const socket of trackedSockets) {
+      try {
+        await new Promise<void>((resolve) => {
+          socket.once('close', resolve);
+          socket.destroy();
+        });
+      } catch (error: unknown) {
+        teardownError ??= error;
+      }
+    }
+    trackedSockets.clear();
+
+    for (const runtime of trackedRuntimes) {
+      try {
+        await runtime.stop();
+      } catch (error: unknown) {
+        teardownError ??= error;
+      }
+    }
+    trackedRuntimes.clear();
+
+    for (const server of trackedServers) {
+      if (!server.listening) continue;
+      try {
+        await new Promise<void>((resolve, reject) => {
+          server.close((error) => {
+            if (error === undefined) resolve();
+            else reject(error);
+          });
+        });
+      } catch (error: unknown) {
+        teardownError ??= error;
+      }
+    }
+    trackedServers.clear();
+
+    if (teardownError !== undefined) throw teardownError;
+  });
+
   it('1. Import does not listen', () => {
     assert.equal(typeof createAccountingNodeHttpRuntime, 'function');
   });
@@ -167,7 +246,7 @@ describe('Accounting Node HTTP Runtime Lifecycle Controller', () => {
   });
 
   it('16-18. Listen failure returns start_failed, leaks no error/stack, leaves state stopped', async () => {
-    const dummyServer = net.createServer();
+    const dummyServer = trackServer(net.createServer());
     await new Promise<void>((resolve) => dummyServer.listen(0, '127.0.0.1', () => resolve()));
     const port = (dummyServer.address() as net.AddressInfo).port;
 
