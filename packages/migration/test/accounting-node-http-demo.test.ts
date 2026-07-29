@@ -2,7 +2,6 @@ import { readFile } from 'node:fs/promises';
 import {
   deepStrictEqual,
   equal,
-  notEqual,
   ok,
   strictEqual,
 } from 'node:assert/strict';
@@ -12,10 +11,14 @@ import {
   runAccountingNodeHttpDemo,
 } from '../src/index.js';
 import {
+  createSyntheticAccountingNodeHttpDemoInput,
   executeSyntheticAccountingNodeHttpDemo,
+  syntheticNodeHttpDemoActor,
+  syntheticNodeHttpDemoTrustedRequestId,
+  syntheticNodeHttpDemoVerifiedSession,
 } from './fixtures/accounting-node-http-demo.js';
 
-describe('FP2-B010 Accounting Node HTTP Loopback End-to-End Demo', () => {
+describe('FP2-B010/B013 Accounting Node HTTP trusted-session loopback demo', () => {
   test('importing node-http-demo module does not start a server or listener', async () => {
     // If importing started a server, process would hold an open socket handle or listen on a port.
     // Calling runAccountingNodeHttpDemo is explicit.
@@ -47,6 +50,20 @@ describe('FP2-B010 Accounting Node HTTP Loopback End-to-End Demo', () => {
     strictEqual(result.trustedRequestIdEchoed, true);
   });
 
+  test('uses a synthetic verified session without exposing a handcrafted trusted context', () => {
+    const input = createSyntheticAccountingNodeHttpDemoInput();
+
+    deepStrictEqual(input.verifiedSession, syntheticNodeHttpDemoVerifiedSession);
+    deepStrictEqual(input.verifiedSession.actor, syntheticNodeHttpDemoActor);
+    strictEqual(input.verifiedSession.subjectId, syntheticNodeHttpDemoActor.subjectId);
+    strictEqual(
+      input.verifiedSession.authorizedHouseholdId,
+      syntheticNodeHttpDemoActor.householdId,
+    );
+    strictEqual(input.verifiedSession.requestId, syntheticNodeHttpDemoTrustedRequestId);
+    strictEqual('trustedContext' in input, false);
+  });
+
   test('executeSyntheticAccountingNodeHttpDemo fixture returns exact approved 20 keys', async () => {
     const summary = await executeSyntheticAccountingNodeHttpDemo();
     const keys = Reflect.ownKeys(summary) as string[];
@@ -68,20 +85,31 @@ describe('FP2-B010 Accounting Node HTTP Loopback End-to-End Demo', () => {
     ok(!jsonStr.includes('Synthetic Bank'));
   });
 
-  test('two isolated runs produce identical results and share no state', async () => {
+  test('sequential and concurrent runs produce identical results and share no session state', async () => {
     const run1 = await runAccountingNodeHttpDemo();
     const run2 = await runAccountingNodeHttpDemo();
+    const [concurrentRun1, concurrentRun2] = await Promise.all([
+      runAccountingNodeHttpDemo(),
+      runAccountingNodeHttpDemo(),
+    ]);
 
     deepStrictEqual(run1, run2);
     strictEqual(JSON.stringify(run1), JSON.stringify(run2));
+    deepStrictEqual(concurrentRun1, run1);
+    deepStrictEqual(concurrentRun2, run1);
   });
 
-  test('production demo src file does not import test fixtures', async () => {
+  test('production demo source uses B012 and does not handcraft trusted context', async () => {
     const srcPath = new URL('../src/accounting/node-http-demo.ts', import.meta.url);
     const content = await readFile(srcPath, 'utf8');
 
     ok(!content.includes('./fixtures/'));
     ok(!content.includes('../test/'));
     ok(!content.includes('test/'));
+    ok(content.includes('createAccountingTrustedSessionResolver'));
+    ok(content.includes('createSyntheticVerifiedSessionProvider'));
+    ok(content.includes('resolveVerifiedSession:'));
+    ok(!content.includes('return input.trustedContext'));
+    ok(!content.includes('readonly trustedContext:'));
   });
 });

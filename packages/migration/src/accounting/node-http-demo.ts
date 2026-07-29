@@ -2,7 +2,6 @@ import * as http from 'node:http';
 import type {
   AccountingAuthorizationPort,
   AccountingCapability,
-  AccountingRequestContext,
   AccountingSessionIdGenerator,
   Clock,
 } from '@family-platform/domain';
@@ -13,11 +12,15 @@ import { InMemoryAccountingSessionRepository } from './in-memory-session-reposit
 import {
   createAccountingNodeHttpServer,
   type AccountingHttpRequestInfo,
-  type AccountingTrustedContextResolver,
 } from './node-http-server.js';
+import { createAccountingNodeHttpRuntime } from './node-http-runtime.js';
 import type { CurrencyByTransactionLegacyId } from './plan.js';
 import type { AccountingRequestWorkflow } from './request-adapter.js';
 import { createAccountingMigrationSessionWorkflow } from './session-workflow.js';
+import {
+  createAccountingTrustedSessionResolver,
+  type AccountingVerifiedSession,
+} from './trusted-session-resolver.js';
 
 export const ACCOUNTING_NODE_HTTP_DEMO_SUMMARY_KEYS = [
   'status',
@@ -70,7 +73,7 @@ export interface AccountingNodeHttpDemoInput {
   readonly clock: Clock;
   readonly sessionIdGenerator: AccountingSessionIdGenerator;
   readonly sessionTtlMs: number;
-  readonly trustedContext: AccountingRequestContext;
+  readonly verifiedSession: AccountingVerifiedSession;
   readonly backup: unknown;
   readonly currencyByTransactionLegacyId: CurrencyByTransactionLegacyId;
   readonly spoofedRequestPayload: unknown;
@@ -83,8 +86,12 @@ const defaultSyntheticActor = {
 
 const defaultSyntheticTrustedRequestId = 'trusted-request-node-http-b010';
 
-const defaultSyntheticTrustedContext: AccountingRequestContext = {
+const defaultSyntheticVerifiedSession: AccountingVerifiedSession = {
+  subjectId: defaultSyntheticActor.subjectId,
   actor: defaultSyntheticActor,
+  authorizedHouseholdId: defaultSyntheticActor.householdId,
+  active: true,
+  revoked: false,
   requestId: defaultSyntheticTrustedRequestId,
 };
 
@@ -187,6 +194,12 @@ const defaultSyntheticBackupV2 = {
 const defaultSyntheticSpoofedRequestPayload = {
   backup: defaultSyntheticBackupV2,
   householdId: 'attacker-household-override',
+  subjectId: 'attacker-subject-override',
+  requestId: 'attacker-request-override',
+  actor: {
+    subjectId: 'attacker-subject-override',
+    householdId: 'attacker-household-override',
+  },
 };
 
 export const createDefaultSyntheticNodeHttpDemoInput = (): AccountingNodeHttpDemoInput => ({
@@ -194,11 +207,23 @@ export const createDefaultSyntheticNodeHttpDemoInput = (): AccountingNodeHttpDem
   clock: defaultSyntheticClock,
   sessionIdGenerator: createDefaultSyntheticSessionIdGenerator(),
   sessionTtlMs: 5 * 60 * 1000,
-  trustedContext: defaultSyntheticTrustedContext,
+  verifiedSession: defaultSyntheticVerifiedSession,
   backup: structuredClone(defaultSyntheticBackupV2),
   currencyByTransactionLegacyId: { 'tx-income-1': 'TWD', 'tx-expense-1': 'TWD' },
   spoofedRequestPayload: defaultSyntheticSpoofedRequestPayload,
 });
+
+const syntheticDemoSessionHeader = 'x-fp2-demo-session';
+const syntheticDemoSessionHandle = 'b013-7f4c2a91e6d8430b';
+
+const syntheticClientHeaders = {
+  [syntheticDemoSessionHeader]: syntheticDemoSessionHandle,
+  authorization: 'Bearer ignored-demo-client-value',
+  cookie: 'session=ignored-demo-client-value',
+  'x-request-id': 'attacker-request-header',
+  'x-subject-id': 'attacker-subject-header',
+  'x-household-id': 'attacker-household-header',
+} as const;
 
 interface LoopbackHttpResponse {
   readonly statusCode: number;
@@ -222,7 +247,10 @@ function makeDemoLoopbackRequest(
         port: target.port,
         path: target.pathname,
         method: 'POST',
-        headers: options.headers as http.OutgoingHttpHeaders | undefined,
+        headers: {
+          ...syntheticClientHeaders,
+          ...options.headers,
+        } as http.OutgoingHttpHeaders,
       },
       (res) => {
         const chunks: Buffer[] = [];
@@ -253,11 +281,122 @@ function makeDemoLoopbackRequest(
 const invariantFailure = (): Error =>
   new Error('Synthetic Accounting node-http demo invariant failed.');
 
+interface DemoAccountingSideEffects {
+  readonly getWorkflowCallCount: () => number;
+  readonly getSessionIdGenerationCount: () => number;
+  readonly householdId: string;
+  readonly repository: InMemoryAccountingMigrationRepository;
+}
+
+const createSyntheticVerifiedSessionProvider = (
+  resolveRecord: () => unknown | Promise<unknown>,
+  onCall: (requestInfo: AccountingHttpRequestInfo) => void,
+) => async (requestInfo: AccountingHttpRequestInfo): Promise<unknown> => {
+  onCall(requestInfo);
+  if (requestInfo.headers[syntheticDemoSessionHeader] !== syntheticDemoSessionHandle) {
+    return undefined;
+  }
+  return resolveRecord();
+};
+
+async function withDemoLoopbackServer<T>(
+  resolveRecord: () => unknown | Promise<unknown>,
+  handleHttpRequest: Parameters<typeof createAccountingNodeHttpServer>[0]['handleHttpRequest'],
+  onProviderCall: (requestInfo: AccountingHttpRequestInfo) => void,
+  operation: (baseUrl: string) => Promise<T>,
+): Promise<T> {
+  const resolveTrustedContext = createAccountingTrustedSessionResolver({
+    resolveVerifiedSession: createSyntheticVerifiedSessionProvider(
+      resolveRecord,
+      onProviderCall,
+    ),
+  });
+  const runtime = createAccountingNodeHttpRuntime({
+    createServer: () => createAccountingNodeHttpServer({
+      resolveTrustedContext,
+      handleHttpRequest,
+      maxBodyBytes: 32768,
+    }),
+    host: '127.0.0.1',
+    port: 0,
+    shutdownTimeoutMs: 1_000,
+  });
+  const startResult = await runtime.start();
+  if (startResult.status !== 'started') throw invariantFailure();
+
+  try {
+    return await operation(`http://${startResult.host}:${startResult.port}`);
+  } finally {
+    const stopResult = await runtime.stop();
+    if (stopResult.status !== 'stopped' || stopResult.forcedSocketCount !== 0) {
+      throw invariantFailure();
+    }
+  }
+}
+
+async function verifyRejectedSessionOverLoopback(
+  resolveRecord: () => unknown | Promise<unknown>,
+  workflow: AccountingRequestWorkflow,
+  sideEffects: DemoAccountingSideEffects,
+  onProviderCall: (requestInfo: AccountingHttpRequestInfo) => void,
+): Promise<void> {
+  const workflowCallsBefore = sideEffects.getWorkflowCallCount();
+  let b008CallCount = 0;
+  let providerCallCount = 0;
+
+  await withDemoLoopbackServer(
+    resolveRecord,
+    async (context, request) => {
+      b008CallCount += 1;
+      return handleAccountingHttpRequest(workflow, context, request);
+    },
+    (requestInfo) => {
+      providerCallCount += 1;
+      onProviderCall(requestInfo);
+    },
+    async (baseUrl) => {
+      const response = await makeDemoLoopbackRequest(baseUrl, {
+        headers: { 'content-type': 'application/json' },
+        bodyText: JSON.stringify({
+          operation: 'start_preview',
+          payload: { backup: defaultSyntheticBackupV2 },
+        }),
+      });
+
+      if (
+        response.statusCode !== 500
+        || response.bodyText !== '{"ok":false,"error":{"code":"internal_error"}}'
+      ) {
+        throw invariantFailure();
+      }
+    },
+  );
+
+  if (
+    providerCallCount !== 1
+    || b008CallCount !== 0
+    || sideEffects.getWorkflowCallCount() !== workflowCallsBefore
+    || sideEffects.getSessionIdGenerationCount() !== 0
+    || sideEffects.repository.listRuns(sideEffects.householdId).length !== 0
+    || sideEffects.repository.listActiveTransactions(sideEffects.householdId).length !== 0
+    || sideEffects.repository.listActiveBalances(sideEffects.householdId).length !== 0
+  ) {
+    throw invariantFailure();
+  }
+}
+
 export async function runAccountingNodeHttpDemo(
   input: AccountingNodeHttpDemoInput = createDefaultSyntheticNodeHttpDemoInput(),
 ): Promise<AccountingNodeHttpDemoResult> {
   const repository = new InMemoryAccountingMigrationRepository();
   const sessionRepository = new InMemoryAccountingSessionRepository();
+  let sessionIdGenerationCount = 0;
+  const countingSessionIdGenerator: AccountingSessionIdGenerator = {
+    generate: () => {
+      sessionIdGenerationCount += 1;
+      return input.sessionIdGenerator.generate();
+    },
+  };
   const service = createAccountingMigrationApplication({
     authorization: input.authorization,
     repository,
@@ -267,7 +406,7 @@ export async function runAccountingNodeHttpDemo(
     service,
     sessionRepository,
     clock: input.clock,
-    sessionIdGenerator: input.sessionIdGenerator,
+    sessionIdGenerator: countingSessionIdGenerator,
     sessionTtlMs: input.sessionTtlMs,
   });
 
@@ -295,35 +434,44 @@ export async function runAccountingNodeHttpDemo(
     },
   };
 
-  const resolverCalls: AccountingHttpRequestInfo[] = [];
-  const trustedContextResolver: AccountingTrustedContextResolver = (requestInfo) => {
-    resolverCalls.push(requestInfo);
-    return input.trustedContext;
+  const providerCalls: AccountingHttpRequestInfo[] = [];
+  const onProviderCall = (requestInfo: AccountingHttpRequestInfo): void => {
+    providerCalls.push(requestInfo);
   };
+  const sideEffects: DemoAccountingSideEffects = {
+    getWorkflowCallCount: () => workflowCallCount,
+    getSessionIdGenerationCount: () => sessionIdGenerationCount,
+    householdId: input.verifiedSession.actor.householdId,
+    repository,
+  };
+  const validSession = input.verifiedSession;
+  const rejectedRecords: Array<() => unknown | Promise<unknown>> = [
+    () => undefined,
+    () => ({ ...structuredClone(validSession), active: false }),
+    () => ({ ...structuredClone(validSession), revoked: true }),
+    () => ({
+      ...structuredClone(validSession),
+      authorizedHouseholdId: `${validSession.authorizedHouseholdId}-unauthorized`,
+    }),
+    () => {
+      throw new Error('synthetic-provider-private-failure');
+    },
+  ];
 
-  const server = createAccountingNodeHttpServer({
-    resolveTrustedContext: trustedContextResolver,
-    handleHttpRequest: (context, request) =>
-      handleAccountingHttpRequest(countingWorkflow, context, request),
-    maxBodyBytes: 32768,
-  });
+  for (const resolveRecord of rejectedRecords) {
+    await verifyRejectedSessionOverLoopback(
+      resolveRecord,
+      countingWorkflow,
+      sideEffects,
+      onProviderCall,
+    );
+  }
 
-  let baseUrl = '';
-
-  await new Promise<void>((resolve, reject) => {
-    server.on('error', reject);
-    server.listen(0, '127.0.0.1', () => {
-      const address = server.address();
-      if (address === null || typeof address === 'string') {
-        reject(new Error('Failed to bind ephemeral server address.'));
-        return;
-      }
-      baseUrl = `http://127.0.0.1:${address.port}`;
-      resolve();
-    });
-  });
-
-  try {
+  return withDemoLoopbackServer(
+    () => structuredClone(validSession),
+    (context, request) => handleAccountingHttpRequest(countingWorkflow, context, request),
+    onProviderCall,
+    async (baseUrl) => {
     const echoedRequestIds: Array<string | undefined> = [];
 
     // 1. Oversized request (Content-Length > 32768)
@@ -337,7 +485,8 @@ export async function runAccountingNodeHttpDemo(
     });
     const oversizedHttpStatus = oversizedRes.statusCode;
     const oversizedRejectedBeforeTrustedContext =
-      oversizedHttpStatus === 413 && resolverCalls.length === 0 && workflowCallCount === 0;
+      oversizedHttpStatus === 413 && providerCalls.length === rejectedRecords.length
+      && workflowCallCount === 0;
 
     if (!oversizedRejectedBeforeTrustedContext) throw invariantFailure();
 
@@ -472,12 +621,19 @@ export async function runAccountingNodeHttpDemo(
 
     if (!rolledBackAuditVisible) throw invariantFailure();
 
-    const trustedRequestId = input.trustedContext.requestId;
+    const trustedRequestId = input.verifiedSession.requestId;
     const trustedRequestIdEchoed =
       trustedRequestId !== undefined
       && echoedRequestIds.every((id) => id === trustedRequestId);
 
-    if (!trustedRequestIdEchoed) throw invariantFailure();
+    if (
+      !trustedRequestIdEchoed
+      || providerCalls.length !== rejectedRecords.length + 7
+      || workflowCallCount !== 6
+      || sessionIdGenerationCount !== 2
+    ) {
+      throw invariantFailure();
+    }
 
     return {
       status: 'pass',
@@ -501,9 +657,6 @@ export async function runAccountingNodeHttpDemo(
       rolledBackAuditVisible,
       trustedRequestIdEchoed,
     };
-  } finally {
-    await new Promise<void>((resolve, reject) => {
-      server.close((err) => (err ? reject(err) : resolve()));
-    });
-  }
+    },
+  );
 }

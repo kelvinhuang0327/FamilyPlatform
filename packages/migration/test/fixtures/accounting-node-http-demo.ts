@@ -1,7 +1,6 @@
 import type {
   AccountingAuthorizationPort,
   AccountingCapability,
-  AccountingRequestContext,
   AccountingSessionIdGenerator,
   Clock,
 } from '@family-platform/domain';
@@ -9,6 +8,7 @@ import {
   runAccountingNodeHttpDemo,
   type AccountingNodeHttpDemoInput,
   type AccountingNodeHttpDemoResult,
+  type AccountingVerifiedSession,
 } from '../../src/index.js';
 import { explicitTransactionCurrencies } from './accounting-application-core.js';
 import { validAccountingBackupV2 } from './valid-accounting-backup-v2.js';
@@ -22,14 +22,24 @@ export const syntheticNodeHttpDemoActor = {
 
 export const syntheticNodeHttpDemoTrustedRequestId = 'trusted-request-node-http-fixture-b010';
 
-export const syntheticNodeHttpDemoTrustedContext: AccountingRequestContext = {
+export const syntheticNodeHttpDemoVerifiedSession: AccountingVerifiedSession = {
+  subjectId: syntheticNodeHttpDemoActor.subjectId,
   actor: syntheticNodeHttpDemoActor,
+  authorizedHouseholdId: syntheticNodeHttpDemoActor.householdId,
+  active: true,
+  revoked: false,
   requestId: syntheticNodeHttpDemoTrustedRequestId,
 };
 
 export const syntheticNodeHttpDemoSpoofedRequestPayload = {
   backup: structuredClone(validAccountingBackupV2),
   householdId: 'attacker-household-fixture',
+  subjectId: 'attacker-subject-fixture',
+  requestId: 'attacker-request-fixture',
+  actor: {
+    subjectId: 'attacker-subject-fixture',
+    householdId: 'attacker-household-fixture',
+  },
 };
 
 export const syntheticNodeHttpDemoClock: Clock = {
@@ -78,7 +88,7 @@ export const createSyntheticAccountingNodeHttpDemoInput = (): AccountingNodeHttp
   clock: syntheticNodeHttpDemoClock,
   sessionIdGenerator: createSyntheticNodeHttpDemoSessionIdGenerator(),
   sessionTtlMs: 5 * 60 * 1000,
-  trustedContext: syntheticNodeHttpDemoTrustedContext,
+  verifiedSession: structuredClone(syntheticNodeHttpDemoVerifiedSession),
   backup: structuredClone(validAccountingBackupV2),
   currencyByTransactionLegacyId: { ...explicitTransactionCurrencies },
   spoofedRequestPayload: syntheticNodeHttpDemoSpoofedRequestPayload,
