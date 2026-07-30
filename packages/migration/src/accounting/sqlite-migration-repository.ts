@@ -1,0 +1,618 @@
+import { DatabaseSync } from 'node:sqlite';
+import type {
+  AccountingMigrationRun,
+  CommittedImportedBalance,
+  CommittedImportedTransaction,
+  HouseholdId,
+  ImportBatchMetadata,
+} from '@family-platform/domain';
+import type {
+  AccountingMigrationRepository,
+  AccountingMigrationRepositoryTransaction,
+} from './repository.js';
+
+const SCHEMA_VERSION = 1;
+const NUMBER_TAG = '__familyPlatformNumberV1__';
+const UNDEFINED_TAG = '__familyPlatformUndefinedV1__';
+const OPERATION_FAILURE = 'Accounting migration SQLite repository operation failed.';
+const MALFORMED_RECORD = 'Stored Accounting migration data is malformed.';
+const INCOMPATIBLE_SCHEMA = 'The Accounting migration SQLite schema is incompatible.';
+
+class AccountingMigrationRepositoryError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = 'AccountingMigrationRepositoryError';
+    delete this.stack;
+  }
+}
+
+const publicError = (message: string): AccountingMigrationRepositoryError =>
+  new AccountingMigrationRepositoryError(message);
+
+const databaseCall = <T>(operation: () => T): T => {
+  try {
+    return operation();
+  } catch (error) {
+    if (error instanceof AccountingMigrationRepositoryError) throw error;
+    throw publicError(OPERATION_FAILURE);
+  }
+};
+
+const isRecord = (value: unknown): value is Record<string, unknown> =>
+  typeof value === 'object' && value !== null && !Array.isArray(value);
+
+const encodeValue = (value: unknown, ancestors: Set<object>): unknown => {
+  if (typeof value === 'number') {
+    const encoded = Object.is(value, -0)
+      ? '-0'
+      : Number.isNaN(value)
+        ? 'NaN'
+        : value === Infinity
+          ? 'Infinity'
+          : value === -Infinity
+            ? '-Infinity'
+            : String(value);
+    return { [NUMBER_TAG]: encoded };
+  }
+  if (value === undefined) return { [UNDEFINED_TAG]: true };
+  if (
+    value === null
+    || typeof value === 'string'
+    || typeof value === 'boolean'
+  ) {
+    return value;
+  }
+  if (typeof value !== 'object') throw publicError(OPERATION_FAILURE);
+  if (ancestors.has(value)) throw publicError(OPERATION_FAILURE);
+
+  ancestors.add(value);
+  const encoded = Array.isArray(value)
+    ? value.map(item => encodeValue(item, ancestors))
+    : Object.fromEntries(
+      Object.entries(value).map(([key, item]) => [key, encodeValue(item, ancestors)]),
+    );
+  ancestors.delete(value);
+  return encoded;
+};
+
+const serialize = (value: unknown): string => {
+  try {
+    return JSON.stringify(encodeValue(value, new Set()));
+  } catch (error) {
+    if (error instanceof AccountingMigrationRepositoryError) throw error;
+    throw publicError(OPERATION_FAILURE);
+  }
+};
+
+const decodeNumber = (encoded: unknown): number => {
+  if (typeof encoded !== 'string') throw publicError(MALFORMED_RECORD);
+  if (encoded === '-0') return -0;
+  if (encoded === 'NaN') return Number.NaN;
+  if (encoded === 'Infinity') return Infinity;
+  if (encoded === '-Infinity') return -Infinity;
+  const decoded = Number(encoded);
+  if (!Number.isFinite(decoded) || String(decoded) !== encoded) {
+    throw publicError(MALFORMED_RECORD);
+  }
+  return decoded;
+};
+
+const decodeValue = (value: unknown): unknown => {
+  if (Array.isArray(value)) return value.map(decodeValue);
+  if (!isRecord(value)) return value;
+
+  const keys = Object.keys(value);
+  if (keys.length === 1 && keys[0] === NUMBER_TAG) {
+    return decodeNumber(value[NUMBER_TAG]);
+  }
+  if (keys.length === 1 && keys[0] === UNDEFINED_TAG && value[UNDEFINED_TAG] === true) {
+    return undefined;
+  }
+  return Object.fromEntries(
+    Object.entries(value).map(([key, item]) => [key, decodeValue(item)]),
+  );
+};
+
+const deserialize = (payload: string): unknown => {
+  try {
+    return decodeValue(JSON.parse(payload));
+  } catch (error) {
+    if (error instanceof AccountingMigrationRepositoryError) throw error;
+    throw publicError(MALFORMED_RECORD);
+  }
+};
+
+const hasOnlyKeys = (
+  value: Record<string, unknown>,
+  required: readonly string[],
+  optional: readonly string[] = [],
+): boolean => {
+  const allowed = new Set([...required, ...optional]);
+  return required.every(key => Object.hasOwn(value, key))
+    && Object.keys(value).every(key => allowed.has(key));
+};
+
+const hasString = (value: Record<string, unknown>, key: string): boolean =>
+  typeof value[key] === 'string';
+
+const hasNumber = (value: Record<string, unknown>, key: string): boolean =>
+  typeof value[key] === 'number';
+
+const isImportBatchMetadata = (value: unknown): value is ImportBatchMetadata => {
+  if (!isRecord(value)) return false;
+  if (!hasOnlyKeys(value, [], ['id', 'label', 'sourceFileName', 'importedAt'])) return false;
+  return (value.id === undefined || typeof value.id === 'string')
+    && (value.label === undefined || typeof value.label === 'string')
+    && (value.sourceFileName === undefined || typeof value.sourceFileName === 'string')
+    && (value.importedAt === undefined || typeof value.importedAt === 'number');
+};
+
+const isMigrationRun = (value: unknown): value is AccountingMigrationRun => {
+  if (!isRecord(value)) return false;
+  const required = [
+    'migrationRunId',
+    'householdId',
+    'sourceSystem',
+    'sourceVersion',
+    'sourceFingerprint',
+    'status',
+    'createdAt',
+    'committedTransactionCount',
+    'committedBalanceCount',
+  ];
+  return hasOnlyKeys(value, required)
+    && hasString(value, 'migrationRunId')
+    && hasString(value, 'householdId')
+    && value.sourceSystem === 'family-platform'
+    && value.sourceVersion === 2
+    && hasString(value, 'sourceFingerprint')
+    && (value.status === 'committed' || value.status === 'rolled_back')
+    && hasNumber(value, 'createdAt')
+    && hasNumber(value, 'committedTransactionCount')
+    && hasNumber(value, 'committedBalanceCount');
+};
+
+const isCommittedTransaction = (
+  value: unknown,
+): value is CommittedImportedTransaction => {
+  if (!isRecord(value)) return false;
+  const required = [
+    'recordId',
+    'householdId',
+    'migrationRunId',
+    'legacyId',
+    'occurredOn',
+    'direction',
+    'sourceMagnitude',
+    'currency',
+    'sourceBankLabel',
+    'sourceMemberLabel',
+    'sourceMainCategoryLabel',
+    'sourceSubCategoryLabel',
+    'sourceDescription',
+  ];
+  return hasOnlyKeys(value, required, ['sourceImportBatch'])
+    && required
+      .filter(key => key !== 'sourceMagnitude' && key !== 'direction')
+      .every(key => hasString(value, key))
+    && (value.direction === 'income' || value.direction === 'expense')
+    && hasNumber(value, 'sourceMagnitude')
+    && (
+      !Object.hasOwn(value, 'sourceImportBatch')
+      || value.sourceImportBatch === undefined
+      || isImportBatchMetadata(value.sourceImportBatch)
+    );
+};
+
+const isCommittedBalance = (value: unknown): value is CommittedImportedBalance => {
+  if (!isRecord(value)) return false;
+  const required = [
+    'recordId',
+    'householdId',
+    'migrationRunId',
+    'legacyId',
+    'snapshotOn',
+    'sourceAccountTypeLabel',
+    'sourceCurrency',
+    'sourceSignedBalance',
+  ];
+  return hasOnlyKeys(value, required)
+    && required
+      .filter(key => key !== 'sourceSignedBalance')
+      .every(key => hasString(value, key))
+    && hasNumber(value, 'sourceSignedBalance');
+};
+
+const readText = (row: Record<string, unknown>, key: string): string => {
+  const value = row[key];
+  if (typeof value !== 'string') throw publicError(MALFORMED_RECORD);
+  return value;
+};
+
+const decodeRunRow = (row: Record<string, unknown>): AccountingMigrationRun => {
+  const run = deserialize(readText(row, 'payload'));
+  if (!isMigrationRun(run)) throw publicError(MALFORMED_RECORD);
+  if (
+    run.householdId !== readText(row, 'household_id')
+    || run.migrationRunId !== readText(row, 'migration_run_id')
+    || run.sourceFingerprint !== readText(row, 'source_fingerprint')
+    || run.status !== readText(row, 'status')
+  ) {
+    throw publicError(MALFORMED_RECORD);
+  }
+  return run;
+};
+
+const decodeTransactionRow = (
+  row: Record<string, unknown>,
+): CommittedImportedTransaction => {
+  const transaction = deserialize(readText(row, 'payload'));
+  if (!isCommittedTransaction(transaction)) throw publicError(MALFORMED_RECORD);
+  if (
+    transaction.householdId !== readText(row, 'household_id')
+    || transaction.migrationRunId !== readText(row, 'migration_run_id')
+  ) {
+    throw publicError(MALFORMED_RECORD);
+  }
+  return transaction;
+};
+
+const decodeBalanceRow = (row: Record<string, unknown>): CommittedImportedBalance => {
+  const balance = deserialize(readText(row, 'payload'));
+  if (!isCommittedBalance(balance)) throw publicError(MALFORMED_RECORD);
+  if (
+    balance.householdId !== readText(row, 'household_id')
+    || balance.migrationRunId !== readText(row, 'migration_run_id')
+  ) {
+    throw publicError(MALFORMED_RECORD);
+  }
+  return balance;
+};
+
+const expectedColumns = {
+  migration_runs: [
+    ['entry_order', 'INTEGER', 0, 1],
+    ['household_id', 'TEXT', 1, 0],
+    ['migration_run_id', 'TEXT', 1, 0],
+    ['source_fingerprint', 'TEXT', 1, 0],
+    ['status', 'TEXT', 1, 0],
+    ['payload', 'TEXT', 1, 0],
+  ],
+  committed_transactions: [
+    ['entry_order', 'INTEGER', 0, 1],
+    ['household_id', 'TEXT', 1, 0],
+    ['migration_run_id', 'TEXT', 1, 0],
+    ['payload', 'TEXT', 1, 0],
+  ],
+  committed_balances: [
+    ['entry_order', 'INTEGER', 0, 1],
+    ['household_id', 'TEXT', 1, 0],
+    ['migration_run_id', 'TEXT', 1, 0],
+    ['payload', 'TEXT', 1, 0],
+  ],
+} as const;
+
+const assertCompatibleSchema = (database: DatabaseSync): void => {
+  for (const [table, expected] of Object.entries(expectedColumns)) {
+    const sqlRow = database.prepare(
+      "SELECT sql FROM sqlite_schema WHERE type = 'table' AND name = ?",
+    ).get(table);
+    if (sqlRow === undefined || typeof sqlRow.sql !== 'string') {
+      throw publicError(INCOMPATIBLE_SCHEMA);
+    }
+    if (!sqlRow.sql.toUpperCase().trimEnd().endsWith('STRICT')) {
+      throw publicError(INCOMPATIBLE_SCHEMA);
+    }
+    const columns = database.prepare(`PRAGMA table_info('${table}')`).all();
+    if (columns.length !== expected.length) throw publicError(INCOMPATIBLE_SCHEMA);
+    for (const [index, [name, type, notNull, primaryKey]] of expected.entries()) {
+      const column = columns[index];
+      if (
+        column === undefined
+        || column.name !== name
+        || column.type !== type
+        || column.notnull !== notNull
+        || column.pk !== primaryKey
+      ) {
+        throw publicError(INCOMPATIBLE_SCHEMA);
+      }
+    }
+  }
+};
+
+const initializeDatabase = (database: DatabaseSync): void => {
+  const versionRow = database.prepare('PRAGMA user_version').get();
+  const version = versionRow?.user_version;
+  if (typeof version !== 'number' || !Number.isInteger(version)) {
+    throw publicError(INCOMPATIBLE_SCHEMA);
+  }
+  if (version !== 0 && version !== SCHEMA_VERSION) {
+    throw publicError(INCOMPATIBLE_SCHEMA);
+  }
+
+  if (version === 0) {
+    database.exec(`
+      BEGIN IMMEDIATE;
+      CREATE TABLE IF NOT EXISTS migration_runs (
+        entry_order INTEGER PRIMARY KEY,
+        household_id TEXT NOT NULL,
+        migration_run_id TEXT NOT NULL,
+        source_fingerprint TEXT NOT NULL,
+        status TEXT NOT NULL CHECK (status IN ('committed', 'rolled_back')),
+        payload TEXT NOT NULL
+      ) STRICT;
+      CREATE INDEX IF NOT EXISTS migration_runs_household_run
+        ON migration_runs (household_id, migration_run_id);
+      CREATE INDEX IF NOT EXISTS migration_runs_household_fingerprint
+        ON migration_runs (household_id, source_fingerprint);
+
+      CREATE TABLE IF NOT EXISTS committed_transactions (
+        entry_order INTEGER PRIMARY KEY,
+        household_id TEXT NOT NULL,
+        migration_run_id TEXT NOT NULL,
+        payload TEXT NOT NULL
+      ) STRICT;
+      CREATE INDEX IF NOT EXISTS committed_transactions_household_run
+        ON committed_transactions (household_id, migration_run_id);
+
+      CREATE TABLE IF NOT EXISTS committed_balances (
+        entry_order INTEGER PRIMARY KEY,
+        household_id TEXT NOT NULL,
+        migration_run_id TEXT NOT NULL,
+        payload TEXT NOT NULL
+      ) STRICT;
+      CREATE INDEX IF NOT EXISTS committed_balances_household_run
+        ON committed_balances (household_id, migration_run_id);
+      PRAGMA user_version = 1;
+      COMMIT;
+    `);
+  }
+
+  assertCompatibleSchema(database);
+};
+
+export class SqliteAccountingMigrationRepository
+implements AccountingMigrationRepository {
+  readonly #database: DatabaseSync;
+  #closed = false;
+
+  constructor(databaseFilePath: string) {
+    if (
+      typeof databaseFilePath !== 'string'
+      || databaseFilePath.trim().length === 0
+      || databaseFilePath === ':memory:'
+    ) {
+      throw publicError('An explicit SQLite database file path is required.');
+    }
+
+    let database: DatabaseSync | undefined;
+    try {
+      database = new DatabaseSync(databaseFilePath, {
+        allowExtension: false,
+        defensive: true,
+        enableForeignKeyConstraints: true,
+      });
+      initializeDatabase(database);
+    } catch (error) {
+      if (database?.isOpen) {
+        try {
+          database.close();
+        } catch {
+          // Initialization already failed; retain the stable public failure below.
+        }
+      }
+      if (error instanceof AccountingMigrationRepositoryError) throw error;
+      throw publicError('Failed to initialize Accounting migration SQLite repository.');
+    }
+    this.#database = database;
+  }
+
+  close(): void {
+    if (this.#closed) return;
+    try {
+      this.#database.close();
+      this.#closed = true;
+    } catch {
+      throw publicError('Failed to close Accounting migration SQLite repository.');
+    }
+  }
+
+  transaction<T>(operation: (transaction: AccountingMigrationRepositoryTransaction) => T): T {
+    this.#assertOpen();
+    databaseCall(() => this.#database.exec('BEGIN IMMEDIATE'));
+    try {
+      const result = operation(this.#createTransaction());
+      databaseCall(() => this.#database.exec('COMMIT'));
+      return structuredClone(result);
+    } catch (error) {
+      if (this.#database.isTransaction) {
+        try {
+          this.#database.exec('ROLLBACK');
+        } catch {
+          throw publicError(OPERATION_FAILURE);
+        }
+      }
+      throw error;
+    }
+  }
+
+  findRunById(
+    householdId: HouseholdId,
+    migrationRunId: string,
+  ): AccountingMigrationRun | undefined {
+    this.#assertOpen();
+    return databaseCall(() => {
+      const row = this.#database.prepare(`
+        SELECT household_id, migration_run_id, source_fingerprint, status, payload
+        FROM migration_runs
+        WHERE household_id = ? AND migration_run_id = ?
+        ORDER BY entry_order
+        LIMIT 1
+      `).get(householdId, migrationRunId);
+      return row === undefined ? undefined : decodeRunRow(row);
+    });
+  }
+
+  listRuns(householdId: HouseholdId): AccountingMigrationRun[] {
+    this.#assertOpen();
+    return databaseCall(() => this.#database.prepare(`
+      SELECT household_id, migration_run_id, source_fingerprint, status, payload
+      FROM migration_runs
+      WHERE household_id = ?
+      ORDER BY entry_order
+    `).all(householdId).map(decodeRunRow));
+  }
+
+  listActiveTransactions(householdId: HouseholdId): CommittedImportedTransaction[] {
+    this.#assertOpen();
+    return databaseCall(() => this.#database.prepare(`
+      SELECT transaction_row.household_id, transaction_row.migration_run_id,
+             transaction_row.payload
+      FROM committed_transactions AS transaction_row
+      WHERE transaction_row.household_id = ?
+        AND EXISTS (
+          SELECT 1
+          FROM migration_runs AS run
+          WHERE run.household_id = transaction_row.household_id
+            AND run.migration_run_id = transaction_row.migration_run_id
+            AND run.status = 'committed'
+        )
+      ORDER BY transaction_row.entry_order
+    `).all(householdId).map(decodeTransactionRow));
+  }
+
+  listActiveBalances(householdId: HouseholdId): CommittedImportedBalance[] {
+    this.#assertOpen();
+    return databaseCall(() => this.#database.prepare(`
+      SELECT balance_row.household_id, balance_row.migration_run_id,
+             balance_row.payload
+      FROM committed_balances AS balance_row
+      WHERE balance_row.household_id = ?
+        AND EXISTS (
+          SELECT 1
+          FROM migration_runs AS run
+          WHERE run.household_id = balance_row.household_id
+            AND run.migration_run_id = balance_row.migration_run_id
+            AND run.status = 'committed'
+        )
+      ORDER BY balance_row.entry_order
+    `).all(householdId).map(decodeBalanceRow));
+  }
+
+  #assertOpen(): void {
+    if (this.#closed || !this.#database.isOpen) {
+      throw publicError('The Accounting migration SQLite repository is closed.');
+    }
+  }
+
+  #createTransaction(): AccountingMigrationRepositoryTransaction {
+    return {
+      findRunByFingerprint: (householdId, sourceFingerprint) => databaseCall(() => {
+        const row = this.#database.prepare(`
+          SELECT household_id, migration_run_id, source_fingerprint, status, payload
+          FROM migration_runs
+          WHERE household_id = ? AND source_fingerprint = ?
+          ORDER BY entry_order
+          LIMIT 1
+        `).get(householdId, sourceFingerprint);
+        return row === undefined ? undefined : decodeRunRow(row);
+      }),
+      findRunById: (householdId, migrationRunId) => databaseCall(() => {
+        const row = this.#database.prepare(`
+          SELECT household_id, migration_run_id, source_fingerprint, status, payload
+          FROM migration_runs
+          WHERE household_id = ? AND migration_run_id = ?
+          ORDER BY entry_order
+          LIMIT 1
+        `).get(householdId, migrationRunId);
+        return row === undefined ? undefined : decodeRunRow(row);
+      }),
+      saveRun: run => databaseCall(() => {
+        const duplicate = this.#database.prepare(`
+          SELECT 1
+          FROM migration_runs
+          WHERE household_id = ? AND source_fingerprint = ?
+          LIMIT 1
+        `).get(run.householdId, run.sourceFingerprint);
+        if (duplicate !== undefined) {
+          throw publicError(
+            'A migration run already exists for this household and fingerprint.',
+          );
+        }
+        this.#database.prepare(`
+          INSERT INTO migration_runs (
+            household_id, migration_run_id, source_fingerprint, status, payload
+          ) VALUES (?, ?, ?, ?, ?)
+        `).run(
+          run.householdId,
+          run.migrationRunId,
+          run.sourceFingerprint,
+          run.status,
+          serialize(run),
+        );
+      }),
+      replaceRun: run => databaseCall(() => {
+        const existing = this.#database.prepare(`
+          SELECT entry_order
+          FROM migration_runs
+          WHERE household_id = ? AND migration_run_id = ?
+          ORDER BY entry_order
+          LIMIT 1
+        `).get(run.householdId, run.migrationRunId);
+        if (existing === undefined || typeof existing.entry_order !== 'number') {
+          throw publicError('The migration run does not exist.');
+        }
+        this.#database.prepare(`
+          UPDATE migration_runs
+          SET source_fingerprint = ?, status = ?, payload = ?
+          WHERE entry_order = ?
+        `).run(
+          run.sourceFingerprint,
+          run.status,
+          serialize(run),
+          existing.entry_order,
+        );
+      }),
+      saveTransactions: transactions => databaseCall(() => {
+        if (transactions.length === 0) return;
+        const insert = this.#database.prepare(`
+          INSERT INTO committed_transactions (
+            household_id, migration_run_id, payload
+          ) VALUES (?, ?, ?)
+        `);
+        for (const transaction of transactions) {
+          insert.run(
+            transaction.householdId,
+            transaction.migrationRunId,
+            serialize(transaction),
+          );
+        }
+      }),
+      saveBalances: balances => databaseCall(() => {
+        if (balances.length === 0) return;
+        const insert = this.#database.prepare(`
+          INSERT INTO committed_balances (
+            household_id, migration_run_id, payload
+          ) VALUES (?, ?, ?)
+        `);
+        for (const balance of balances) {
+          insert.run(balance.householdId, balance.migrationRunId, serialize(balance));
+        }
+      }),
+      removeTransactionsByRun: (householdId, migrationRunId) => databaseCall(() => {
+        const result = this.#database.prepare(`
+          DELETE FROM committed_transactions
+          WHERE household_id = ? AND migration_run_id = ?
+        `).run(householdId, migrationRunId);
+        return Number(result.changes);
+      }),
+      removeBalancesByRun: (householdId, migrationRunId) => databaseCall(() => {
+        const result = this.#database.prepare(`
+          DELETE FROM committed_balances
+          WHERE household_id = ? AND migration_run_id = ?
+        `).run(householdId, migrationRunId);
+        return Number(result.changes);
+      }),
+    };
+  }
+}
