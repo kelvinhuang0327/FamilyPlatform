@@ -55,7 +55,7 @@ describe('SQLite Accounting migration repository schema and ownership', () => {
     );
   });
 
-  test('creates schema version 1 idempotently without duplicating data', async t => {
+  test('creates schema version 2 idempotently without duplicating data', async t => {
     const fixture = await createSqliteAccountingRepositoryFixture(t);
     const firstRepository = fixture.openRepository();
     const committed = commitPlan(firstRepository);
@@ -64,7 +64,7 @@ describe('SQLite Accounting migration repository schema and ownership', () => {
 
     withRawDatabase(fixture.databasePath, database => {
       const version = database.prepare('PRAGMA user_version').get();
-      equal(version?.user_version, 1);
+      equal(version?.user_version, 2);
       const tables = database.prepare(`
         SELECT name
         FROM sqlite_schema
@@ -72,6 +72,8 @@ describe('SQLite Accounting migration repository schema and ownership', () => {
         ORDER BY name
       `).all();
       deepStrictEqual(tables.map(row => row.name), [
+        'accounting_plan_sessions',
+        'accounting_preview_sessions',
         'committed_balances',
         'committed_transactions',
         'migration_runs',
@@ -104,6 +106,140 @@ describe('SQLite Accounting migration repository schema and ownership', () => {
       () => fixture.openRepository(),
       { message: 'The Accounting migration SQLite schema is incompatible.' },
     );
+  });
+
+  test('fails closed on an unsupported schema version', async t => {
+    const fixture = await createSqliteAccountingRepositoryFixture(t);
+    withRawDatabase(fixture.databasePath, database => {
+      database.exec('PRAGMA user_version = 99');
+    });
+    throws(
+      () => fixture.openRepository(),
+      { message: 'The Accounting migration SQLite schema is incompatible.' },
+    );
+  });
+
+  test('upgrades a legacy schema version 1 database to version 2 without changing migration rows', async t => {
+    const fixture = await createSqliteAccountingRepositoryFixture(t);
+
+    const legacyRun = {
+      migrationRunId: 'legacy-run-1',
+      householdId: 'household-legacy',
+      sourceSystem: 'family-platform',
+      sourceVersion: 2,
+      sourceFingerprint: 'legacy-fingerprint-1',
+      status: 'committed',
+      createdAt: 1_700_000_000_000,
+      committedTransactionCount: 1,
+      committedBalanceCount: 1,
+    };
+    const legacyTransaction = {
+      recordId: 'legacy-tx-1',
+      householdId: 'household-legacy',
+      migrationRunId: 'legacy-run-1',
+      legacyId: 'tx-1',
+      occurredOn: '2026-01-01',
+      direction: 'expense',
+      sourceMagnitude: 100,
+      currency: 'TWD',
+      sourceBankLabel: 'Legacy Bank',
+      sourceMemberLabel: 'Legacy Member',
+      sourceMainCategoryLabel: 'Legacy Category',
+      sourceSubCategoryLabel: 'Legacy Sub',
+      sourceDescription: 'legacy',
+    };
+    const legacyBalance = {
+      recordId: 'legacy-balance-1',
+      householdId: 'household-legacy',
+      migrationRunId: 'legacy-run-1',
+      legacyId: 'balance-1',
+      snapshotOn: '2026-01-01',
+      sourceAccountTypeLabel: 'checking',
+      sourceCurrency: 'TWD',
+      sourceSignedBalance: 500,
+    };
+
+    withRawDatabase(fixture.databasePath, database => {
+      database.exec(`
+        BEGIN IMMEDIATE;
+        CREATE TABLE IF NOT EXISTS migration_runs (
+          entry_order INTEGER PRIMARY KEY,
+          household_id TEXT NOT NULL,
+          migration_run_id TEXT NOT NULL,
+          source_fingerprint TEXT NOT NULL,
+          status TEXT NOT NULL CHECK (status IN ('committed', 'rolled_back')),
+          payload TEXT NOT NULL
+        ) STRICT;
+        CREATE INDEX IF NOT EXISTS migration_runs_household_run
+          ON migration_runs (household_id, migration_run_id);
+        CREATE INDEX IF NOT EXISTS migration_runs_household_fingerprint
+          ON migration_runs (household_id, source_fingerprint);
+        CREATE TABLE IF NOT EXISTS committed_transactions (
+          entry_order INTEGER PRIMARY KEY,
+          household_id TEXT NOT NULL,
+          migration_run_id TEXT NOT NULL,
+          payload TEXT NOT NULL
+        ) STRICT;
+        CREATE INDEX IF NOT EXISTS committed_transactions_household_run
+          ON committed_transactions (household_id, migration_run_id);
+        CREATE TABLE IF NOT EXISTS committed_balances (
+          entry_order INTEGER PRIMARY KEY,
+          household_id TEXT NOT NULL,
+          migration_run_id TEXT NOT NULL,
+          payload TEXT NOT NULL
+        ) STRICT;
+        CREATE INDEX IF NOT EXISTS committed_balances_household_run
+          ON committed_balances (household_id, migration_run_id);
+        PRAGMA user_version = 1;
+        COMMIT;
+      `);
+      database.prepare(`
+        INSERT INTO migration_runs (household_id, migration_run_id, source_fingerprint, status, payload)
+        VALUES (?, ?, ?, ?, ?)
+      `).run(
+        legacyRun.householdId,
+        legacyRun.migrationRunId,
+        legacyRun.sourceFingerprint,
+        legacyRun.status,
+        JSON.stringify(legacyRun),
+      );
+      database.prepare(`
+        INSERT INTO committed_transactions (household_id, migration_run_id, payload) VALUES (?, ?, ?)
+      `).run(legacyTransaction.householdId, legacyTransaction.migrationRunId, JSON.stringify(legacyTransaction));
+      database.prepare(`
+        INSERT INTO committed_balances (household_id, migration_run_id, payload) VALUES (?, ?, ?)
+      `).run(legacyBalance.householdId, legacyBalance.migrationRunId, JSON.stringify(legacyBalance));
+    });
+
+    const repository = fixture.openRepository();
+    equal(repository.listRuns('household-legacy').length, 1);
+    deepStrictEqual(repository.findRunById('household-legacy', 'legacy-run-1'), legacyRun);
+    equal(repository.listActiveTransactions('household-legacy').length, 1);
+    equal(repository.listActiveBalances('household-legacy').length, 1);
+    repository.close();
+
+    withRawDatabase(fixture.databasePath, database => {
+      const version = database.prepare('PRAGMA user_version').get();
+      equal(version?.user_version, 2);
+      const tables = database.prepare(`
+        SELECT name FROM sqlite_schema WHERE type = 'table' AND name NOT LIKE 'sqlite_%' ORDER BY name
+      `).all();
+      deepStrictEqual(tables.map(row => row.name), [
+        'accounting_plan_sessions',
+        'accounting_preview_sessions',
+        'committed_balances',
+        'committed_transactions',
+        'migration_runs',
+      ]);
+      const preservedRun = database.prepare(
+        'SELECT payload FROM migration_runs WHERE migration_run_id = ?',
+      ).get('legacy-run-1');
+      deepStrictEqual(JSON.parse(preservedRun?.payload as string), legacyRun);
+    });
+
+    const reopened = fixture.openRepository();
+    equal(reopened.listRuns('household-legacy').length, 1);
+    reopened.close();
   });
 });
 

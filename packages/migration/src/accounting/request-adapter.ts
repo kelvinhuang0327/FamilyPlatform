@@ -71,9 +71,12 @@ const validContextRequestId = (value: unknown): value is string | undefined =>
 
 const isValidContext = (context: unknown): context is AccountingRequestContext => {
   if (!isPlainObject(context)) return false;
-  const expectedKeys = context.requestId === undefined ? ['actor'] : ['actor', 'requestId'];
+  const expectedKeys = context.requestId === undefined
+    ? ['actor', 'authorizationEpoch']
+    : ['actor', 'authorizationEpoch', 'requestId'];
   return hasExactKeys(context, expectedKeys)
     && isValidActor(context.actor)
+    && isNonEmptyString(context.authorizationEpoch)
     && validContextRequestId(context.requestId);
 };
 
@@ -207,7 +210,7 @@ export async function handleAccountingRequest(
     switch (parsed.operation) {
       case 'start_preview':
         return adaptWorkflowResult(
-          await workflow.startPreview(context.actor, parsed.backup),
+          await workflow.startPreview(context.actor, parsed.backup, context.authorizationEpoch),
           trustedRequestId,
         );
       case 'prepare_plan':
@@ -216,12 +219,13 @@ export async function handleAccountingRequest(
             context.actor,
             parsed.previewSessionId,
             parsed.currencyByTransactionLegacyId,
+            context.authorizationEpoch,
           ),
           trustedRequestId,
         );
       case 'commit_plan':
         return adaptWorkflowResult(
-          await workflow.commitPlan(context.actor, parsed.planSessionId),
+          await workflow.commitPlan(context.actor, parsed.planSessionId, context.authorizationEpoch),
           trustedRequestId,
         );
       case 'read_ledger': {

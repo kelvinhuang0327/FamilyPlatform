@@ -9,6 +9,8 @@ export type AccountingRequestOperation =
 
 export interface AccountingRequestContext {
   readonly actor: AccountingActorContext;
+  /** Host-provided, trusted authorization epoch. Never accepted from client headers, URL data, or request bodies. */
+  readonly authorizationEpoch: string;
   readonly requestId?: string;
 }
 

@@ -86,10 +86,13 @@ const defaultSyntheticActor = {
 
 const defaultSyntheticTrustedRequestId = 'trusted-request-node-http-b010';
 
+const defaultSyntheticAuthorizationEpoch = 'authorization-epoch-node-http-demo-b016';
+
 const defaultSyntheticVerifiedSession: AccountingVerifiedSession = {
   subjectId: defaultSyntheticActor.subjectId,
   actor: defaultSyntheticActor,
   authorizedHouseholdId: defaultSyntheticActor.householdId,
+  authorizationEpoch: defaultSyntheticAuthorizationEpoch,
   active: true,
   revoked: false,
   requestId: defaultSyntheticTrustedRequestId,
@@ -405,6 +408,7 @@ export async function runAccountingNodeHttpDemo(
   const sessionWorkflow = createAccountingMigrationSessionWorkflow({
     service,
     sessionRepository,
+    authorization: input.authorization,
     clock: input.clock,
     sessionIdGenerator: countingSessionIdGenerator,
     sessionTtlMs: input.sessionTtlMs,
@@ -412,17 +416,22 @@ export async function runAccountingNodeHttpDemo(
 
   let workflowCallCount = 0;
   const countingWorkflow: AccountingRequestWorkflow = {
-    startPreview: (actor, backup) => {
+    startPreview: (actor, backup, authorizationEpoch) => {
       workflowCallCount += 1;
-      return sessionWorkflow.startPreview(actor, backup);
+      return sessionWorkflow.startPreview(actor, backup, authorizationEpoch);
     },
-    preparePlan: (actor, previewSessionId, currencyByTransactionLegacyId) => {
+    preparePlan: (actor, previewSessionId, currencyByTransactionLegacyId, authorizationEpoch) => {
       workflowCallCount += 1;
-      return sessionWorkflow.preparePlan(actor, previewSessionId, currencyByTransactionLegacyId);
+      return sessionWorkflow.preparePlan(
+        actor,
+        previewSessionId,
+        currencyByTransactionLegacyId,
+        authorizationEpoch,
+      );
     },
-    commitPlan: (actor, planSessionId) => {
+    commitPlan: (actor, planSessionId, authorizationEpoch) => {
       workflowCallCount += 1;
-      return sessionWorkflow.commitPlan(actor, planSessionId);
+      return sessionWorkflow.commitPlan(actor, planSessionId, authorizationEpoch);
     },
     readLedgerView: (actor) => {
       workflowCallCount += 1;

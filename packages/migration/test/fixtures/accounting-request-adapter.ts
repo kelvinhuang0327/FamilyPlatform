@@ -15,17 +15,20 @@ export type AccountingRequestWorkflowCall =
   | {
       readonly operation: 'start_preview';
       readonly actor: AccountingActorContext;
+      readonly authorizationEpoch: string;
       readonly backup: unknown;
     }
   | {
       readonly operation: 'prepare_plan';
       readonly actor: AccountingActorContext;
+      readonly authorizationEpoch: string;
       readonly previewSessionId: string;
       readonly currencyByTransactionLegacyId: Readonly<Record<string, string | undefined>>;
     }
   | {
       readonly operation: 'commit_plan';
       readonly actor: AccountingActorContext;
+      readonly authorizationEpoch: string;
       readonly planSessionId: string;
     }
   | {
@@ -43,10 +46,15 @@ export const requestActor: AccountingActorContext = {
   householdId: 'household-request',
 };
 
+export const requestAuthorizationEpoch = 'authorization-epoch-request-adapter-b016';
+
 export const requestContext = (
   requestId?: string,
+  authorizationEpoch: string = requestAuthorizationEpoch,
 ): AccountingRequestContext =>
-  requestId === undefined ? { actor: requestActor } : { actor: requestActor, requestId };
+  requestId === undefined
+    ? { actor: requestActor, authorizationEpoch }
+    : { actor: requestActor, authorizationEpoch, requestId };
 
 export const previewSummary: AccountingPreviewSessionSummary = {
   previewSessionId: 'preview-session-1',
@@ -116,21 +124,27 @@ export interface AccountingRequestFixture {
 export const createAccountingRequestFixture = (): AccountingRequestFixture => {
   const calls: AccountingRequestWorkflowCall[] = [];
   const workflow: AccountingRequestWorkflow = {
-    async startPreview(actor, backup) {
-      calls.push({ operation: 'start_preview', actor, backup });
+    async startPreview(actor, backup, authorizationEpoch = requestAuthorizationEpoch) {
+      calls.push({ operation: 'start_preview', actor, authorizationEpoch, backup });
       return { status: 'success', value: previewSummary };
     },
-    async preparePlan(actor, previewSessionId, currencyByTransactionLegacyId) {
+    async preparePlan(
+      actor,
+      previewSessionId,
+      currencyByTransactionLegacyId,
+      authorizationEpoch = requestAuthorizationEpoch,
+    ) {
       calls.push({
         operation: 'prepare_plan',
         actor,
+        authorizationEpoch,
         previewSessionId,
         currencyByTransactionLegacyId,
       });
       return { status: 'success', value: planSummary };
     },
-    async commitPlan(actor, planSessionId) {
-      calls.push({ operation: 'commit_plan', actor, planSessionId });
+    async commitPlan(actor, planSessionId, authorizationEpoch = requestAuthorizationEpoch) {
+      calls.push({ operation: 'commit_plan', actor, authorizationEpoch, planSessionId });
       return { status: 'success', value: commitSummary };
     },
     async readLedgerView(actor) {

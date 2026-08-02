@@ -22,6 +22,8 @@ after(async () => {
 
 export const sqliteHttpServiceHouseholdId = 'household-sqlite-http-service';
 
+export const sqliteHttpServiceAuthorizationEpoch = 'authorization-epoch-sqlite-http-service';
+
 export const sqliteHttpServiceVerifiedSession: AccountingVerifiedSession = {
   subjectId: 'subject-sqlite-http-service',
   actor: {
@@ -29,6 +31,7 @@ export const sqliteHttpServiceVerifiedSession: AccountingVerifiedSession = {
     householdId: sqliteHttpServiceHouseholdId,
   },
   authorizedHouseholdId: sqliteHttpServiceHouseholdId,
+  authorizationEpoch: sqliteHttpServiceAuthorizationEpoch,
   active: true,
   revoked: false,
   requestId: 'request-sqlite-http-service',

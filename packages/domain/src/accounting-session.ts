@@ -19,7 +19,9 @@ export interface AccountingPreviewSession {
   previewSessionId: AccountingSessionId;
   subjectId: string;
   householdId: HouseholdId;
-  preview: AccountingMigrationPreview;
+  authorizationEpoch: string;
+  /** Undefined once the session is 'consumed': the payload is minimized, only lineage/expiry are retained. */
+  preview?: AccountingMigrationPreview | undefined;
   createdAt: number;
   expiresAt: number;
   status: AccountingPreviewSessionStatus;
@@ -30,9 +32,11 @@ export interface AccountingPlanSession {
   previewSessionId: AccountingSessionId;
   subjectId: string;
   householdId: HouseholdId;
-  plan: AccountingMigrationPlanResult;
+  authorizationEpoch: string;
+  /** Undefined once the session is 'committed': the payload is minimized, only the sanitized commitResult is retained. */
+  plan?: AccountingMigrationPlanResult | undefined;
   createdAt: number;
   expiresAt: number;
   status: AccountingPlanSessionStatus;
-  commitResult?: AccountingCommitResult;
+  commitResult?: AccountingCommitResult | undefined;
 }

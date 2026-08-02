@@ -22,10 +22,13 @@ export const syntheticNodeHttpDemoActor = {
 
 export const syntheticNodeHttpDemoTrustedRequestId = 'trusted-request-node-http-fixture-b010';
 
+export const syntheticNodeHttpDemoAuthorizationEpoch = 'authorization-epoch-node-http-demo-fixture-b016';
+
 export const syntheticNodeHttpDemoVerifiedSession: AccountingVerifiedSession = {
   subjectId: syntheticNodeHttpDemoActor.subjectId,
   actor: syntheticNodeHttpDemoActor,
   authorizedHouseholdId: syntheticNodeHttpDemoActor.householdId,
+  authorizationEpoch: syntheticNodeHttpDemoAuthorizationEpoch,
   active: true,
   revoked: false,
   requestId: syntheticNodeHttpDemoTrustedRequestId,

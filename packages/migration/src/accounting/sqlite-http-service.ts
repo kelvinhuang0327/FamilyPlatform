@@ -5,7 +5,6 @@ import type {
 } from '@family-platform/domain';
 import { createAccountingMigrationApplication } from './composition.js';
 import { handleAccountingHttpRequest } from './http-adapter.js';
-import { InMemoryAccountingSessionRepository } from './in-memory-session-repository.js';
 import { createAccountingNodeHttpServer } from './node-http-server.js';
 import {
   createAccountingNodeHttpRuntime,
@@ -77,7 +76,8 @@ export function createAccountingSqliteHttpService(
     });
     const workflow = createAccountingMigrationSessionWorkflow({
       service,
-      sessionRepository: new InMemoryAccountingSessionRepository(),
+      sessionRepository: repository,
+      authorization,
       clock,
       sessionIdGenerator,
       sessionTtlMs,
@@ -120,8 +120,13 @@ export function createAccountingSqliteHttpService(
       return inFlightStop;
     };
 
+    const start = (): Promise<AccountingNodeHttpRuntimeStartResult> => {
+      if (runtime.getState() === 'idle') repository.purgeExpired(clock.now());
+      return runtime.start();
+    };
+
     return {
-      start: () => runtime.start(),
+      start,
       stop,
       getState: () => runtime.getState(),
     };

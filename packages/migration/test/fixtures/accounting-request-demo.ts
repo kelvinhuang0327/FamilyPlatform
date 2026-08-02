@@ -22,8 +22,11 @@ export const syntheticRequestDemoActor = {
 
 export const syntheticRequestDemoTrustedRequestId = 'trusted-request-b007';
 
+export const syntheticRequestDemoAuthorizationEpoch = 'authorization-epoch-request-demo-b016';
+
 export const syntheticRequestDemoTrustedContext: AccountingRequestContext = {
   actor: syntheticRequestDemoActor,
+  authorizationEpoch: syntheticRequestDemoAuthorizationEpoch,
   requestId: syntheticRequestDemoTrustedRequestId,
 };
 

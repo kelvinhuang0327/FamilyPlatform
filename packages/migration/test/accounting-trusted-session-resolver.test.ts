@@ -108,10 +108,11 @@ describe('verified host-session validation and mapping', () => {
         householdId: 'trusted-household-mapping',
         requestId: 'trusted-actor-request-mapping',
       },
+      authorizationEpoch: 'trusted-epoch-mapping',
       requestId: 'trusted-context-request-mapping',
     });
     strictEqual(context.actor === session.actor, false);
-    deepStrictEqual(Reflect.ownKeys(context), ['actor', 'requestId']);
+    deepStrictEqual(Reflect.ownKeys(context), ['actor', 'authorizationEpoch', 'requestId']);
   });
 
   test('accepts a valid verified session without either optional request ID', async () => {
@@ -123,6 +124,7 @@ describe('verified host-session validation and mapping', () => {
           householdId: 'household-no-request',
         },
         authorizedHouseholdId: 'household-no-request',
+        authorizationEpoch: 'epoch-no-request',
         active: true,
         revoked: false,
       }),
@@ -133,6 +135,7 @@ describe('verified host-session validation and mapping', () => {
         subjectId: 'subject-no-request',
         householdId: 'household-no-request',
       },
+      authorizationEpoch: 'epoch-no-request',
     });
   });
 
@@ -149,6 +152,12 @@ describe('verified host-session validation and mapping', () => {
       { ...valid, subjectId: 'different-subject' },
       { ...valid, requestId: '' },
       { ...valid, unexpected: true },
+      { ...valid, authorizationEpoch: '' },
+      { ...valid, authorizationEpoch: '   ' },
+      (() => {
+        const { authorizationEpoch: _omitted, ...rest } = valid;
+        return rest;
+      })(),
     ];
 
     for (const session of malformedSessions) {
@@ -221,6 +230,7 @@ describe('client-controlled input isolation', () => {
 
     deepStrictEqual(await resolver(requestInfo), {
       actor: session.actor,
+      authorizationEpoch: 'trusted-epoch-headers',
       requestId: 'trusted-context-request-headers',
     });
   });

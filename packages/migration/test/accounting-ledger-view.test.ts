@@ -239,14 +239,16 @@ describe('authorized readLedgerView workflow', () => {
         throw new Error('synthetic-private-ledger-detail');
       }
     }
+    const authorization = recordAuthorization();
     const service = createAccountingMigrationService({
-      authorization: recordAuthorization().port,
+      authorization: authorization.port,
       repository: new FailingReadRepository(),
       clock: fixedClock,
     });
     const workflow = createAccountingMigrationSessionWorkflow({
       service,
       sessionRepository: new InMemoryAccountingSessionRepository(),
+      authorization: authorization.port,
       clock: fixedClock,
       sessionIdGenerator: createSequentialSessionIdGenerator('failure'),
       sessionTtlMs: SESSION_TTL_MS,

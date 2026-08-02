@@ -3,7 +3,11 @@ import type {
   AccountingPreviewSession,
   AccountingSessionId,
 } from '@family-platform/domain';
-import type { AccountingSessionRepository } from './session-repository.js';
+import type {
+  AccountingSessionClaimResult,
+  AccountingSessionRepository,
+  ClaimPreviewSessionForPlanInput,
+} from './session-repository.js';
 
 const clone = <T>(value: T): T => structuredClone(value);
 
@@ -28,6 +32,29 @@ export class InMemoryAccountingSessionRepository implements AccountingSessionRep
       throw new Error('The preview session does not exist.');
     }
     this.#previewSessions.set(session.previewSessionId, clone(session));
+  }
+
+  claimPreviewSessionForPlan(
+    input: ClaimPreviewSessionForPlanInput,
+  ): AccountingSessionClaimResult<void> {
+    const session = this.#previewSessions.get(input.previewSessionId);
+    if (
+      session === undefined
+      || session.status !== 'active'
+      || session.subjectId !== input.subjectId
+      || session.householdId !== input.householdId
+      || session.authorizationEpoch !== input.authorizationEpoch
+      || input.now >= session.expiresAt
+    ) {
+      return { status: 'lost' };
+    }
+    if (this.#planSessions.has(input.planSession.planSessionId)) {
+      throw new Error('A plan session already exists for this session ID.');
+    }
+
+    this.#previewSessions.set(input.previewSessionId, clone({ ...session, status: 'consumed', preview: undefined }));
+    this.#planSessions.set(input.planSession.planSessionId, clone(input.planSession));
+    return { status: 'claimed', value: undefined };
   }
 
   savePlanSession(session: AccountingPlanSession): void {

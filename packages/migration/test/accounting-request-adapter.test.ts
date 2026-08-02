@@ -21,6 +21,7 @@ import {
   planSummary,
   previewSummary,
   requestActor,
+  requestAuthorizationEpoch,
   requestContext,
   rollbackView,
 } from './fixtures/accounting-request-adapter.js';
@@ -150,7 +151,7 @@ describe('trusted context separation', () => {
   for (const requestId of ['', '   ']) {
     test(`rejects empty trusted request ID ${JSON.stringify(requestId)}`, async () => {
       const fixture = createAccountingRequestFixture();
-      const context = { actor: requestActor, requestId };
+      const context = { actor: requestActor, authorizationEpoch: requestAuthorizationEpoch, requestId };
       deepStrictEqual(
         await handleAccountingRequest(fixture.workflow, context, {
           operation: 'read_ledger',

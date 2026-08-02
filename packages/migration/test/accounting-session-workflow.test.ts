@@ -37,6 +37,7 @@ const minimalDependencies = () => {
   return {
     service,
     sessionRepository: new InMemoryAccountingSessionRepository(),
+    authorization: { authorize: () => 'allow' as const },
     clock,
     sessionIdGenerator: createSequentialSessionIdGenerator('composition'),
     sessionTtlMs: SESSION_TTL_MS,
@@ -69,6 +70,7 @@ describe('Accounting session workflow composition invariants', () => {
     const base = minimalDependencies();
     throws(() => createAccountingMigrationSessionWorkflow({ ...base, service: undefined as never }));
     throws(() => createAccountingMigrationSessionWorkflow({ ...base, sessionRepository: undefined as never }));
+    throws(() => createAccountingMigrationSessionWorkflow({ ...base, authorization: undefined as never }));
     throws(() => createAccountingMigrationSessionWorkflow({ ...base, clock: undefined as never }));
     throws(() => createAccountingMigrationSessionWorkflow({ ...base, sessionIdGenerator: undefined as never }));
   });
@@ -95,6 +97,7 @@ describe('Accounting session workflow composition invariants', () => {
       previewSessionId: 'shared-id',
       subjectId: 'subject-alpha',
       householdId: 'household-alpha',
+      authorizationEpoch: 'authorization-epoch-alpha',
       preview: previewAccountingBackup(syntheticBackup(), 'household-alpha'),
       createdAt: BASE_TIME,
       expiresAt: BASE_TIME + SESSION_TTL_MS,

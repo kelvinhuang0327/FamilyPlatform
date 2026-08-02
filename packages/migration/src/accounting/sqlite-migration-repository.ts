@@ -1,6 +1,11 @@
 import { DatabaseSync } from 'node:sqlite';
 import type {
+  AccountingCommitResult,
   AccountingMigrationRun,
+  AccountingPlanSession,
+  AccountingPreviewSession,
+  AccountingSessionId,
+  Clock,
   CommittedImportedBalance,
   CommittedImportedTransaction,
   HouseholdId,
@@ -10,8 +15,15 @@ import type {
   AccountingMigrationRepository,
   AccountingMigrationRepositoryTransaction,
 } from './repository.js';
+import { runAccountingMigrationCommitInTransaction } from './commit.js';
+import type {
+  AccountingAtomicPlanCommitCapable,
+  AccountingSessionClaimResult,
+  AccountingSessionRepository,
+  ClaimPreviewSessionForPlanInput,
+} from './session-repository.js';
 
-const SCHEMA_VERSION = 1;
+const SCHEMA_VERSION = 2;
 const NUMBER_TAG = '__familyPlatformNumberV1__';
 const UNDEFINED_TAG = '__familyPlatformUndefinedV1__';
 const OPERATION_FAILURE = 'Accounting migration SQLite repository operation failed.';
@@ -269,6 +281,56 @@ const decodeBalanceRow = (row: Record<string, unknown>): CommittedImportedBalanc
   return balance;
 };
 
+const decodePreviewSessionRow = (row: Record<string, unknown>): AccountingPreviewSession => {
+  const status = readText(row, 'status');
+  if (status !== 'active' && status !== 'consumed') throw publicError(MALFORMED_RECORD);
+  const payload = row.payload;
+  if (payload !== null && typeof payload !== 'string') throw publicError(MALFORMED_RECORD);
+  const createdAt = row.created_at;
+  const expiresAt = row.expires_at;
+  if (typeof createdAt !== 'number' || typeof expiresAt !== 'number') {
+    throw publicError(MALFORMED_RECORD);
+  }
+  return {
+    previewSessionId: readText(row, 'preview_session_id'),
+    subjectId: readText(row, 'subject_id'),
+    householdId: readText(row, 'household_id'),
+    authorizationEpoch: readText(row, 'authorization_epoch'),
+    status,
+    createdAt,
+    expiresAt,
+    preview: payload === null ? undefined : (deserialize(payload) as AccountingPreviewSession['preview']),
+  };
+};
+
+const decodePlanSessionRow = (row: Record<string, unknown>): AccountingPlanSession => {
+  const status = readText(row, 'status');
+  if (status !== 'active' && status !== 'committed') throw publicError(MALFORMED_RECORD);
+  const payload = row.payload;
+  if (payload !== null && typeof payload !== 'string') throw publicError(MALFORMED_RECORD);
+  const commitPayload = row.commit_payload;
+  if (commitPayload !== null && typeof commitPayload !== 'string') throw publicError(MALFORMED_RECORD);
+  const createdAt = row.created_at;
+  const expiresAt = row.expires_at;
+  if (typeof createdAt !== 'number' || typeof expiresAt !== 'number') {
+    throw publicError(MALFORMED_RECORD);
+  }
+  return {
+    planSessionId: readText(row, 'plan_session_id'),
+    previewSessionId: readText(row, 'preview_session_id'),
+    subjectId: readText(row, 'subject_id'),
+    householdId: readText(row, 'household_id'),
+    authorizationEpoch: readText(row, 'authorization_epoch'),
+    status,
+    createdAt,
+    expiresAt,
+    plan: payload === null ? undefined : (deserialize(payload) as AccountingPlanSession['plan']),
+    commitResult: commitPayload === null
+      ? undefined
+      : (deserialize(commitPayload) as AccountingCommitResult),
+  };
+};
+
 const expectedColumns = {
   migration_runs: [
     ['entry_order', 'INTEGER', 0, 1],
@@ -290,7 +352,67 @@ const expectedColumns = {
     ['migration_run_id', 'TEXT', 1, 0],
     ['payload', 'TEXT', 1, 0],
   ],
+  accounting_preview_sessions: [
+    ['entry_order', 'INTEGER', 0, 1],
+    ['preview_session_id', 'TEXT', 1, 0],
+    ['subject_id', 'TEXT', 1, 0],
+    ['household_id', 'TEXT', 1, 0],
+    ['authorization_epoch', 'TEXT', 1, 0],
+    ['status', 'TEXT', 1, 0],
+    ['created_at', 'INTEGER', 1, 0],
+    ['expires_at', 'INTEGER', 1, 0],
+    ['payload', 'TEXT', 0, 0],
+  ],
+  accounting_plan_sessions: [
+    ['entry_order', 'INTEGER', 0, 1],
+    ['plan_session_id', 'TEXT', 1, 0],
+    ['preview_session_id', 'TEXT', 1, 0],
+    ['subject_id', 'TEXT', 1, 0],
+    ['household_id', 'TEXT', 1, 0],
+    ['authorization_epoch', 'TEXT', 1, 0],
+    ['status', 'TEXT', 1, 0],
+    ['created_at', 'INTEGER', 1, 0],
+    ['expires_at', 'INTEGER', 1, 0],
+    ['payload', 'TEXT', 0, 0],
+    ['commit_payload', 'TEXT', 0, 0],
+  ],
 } as const;
+
+const SESSION_TABLE_DDL = `
+  CREATE TABLE IF NOT EXISTS accounting_preview_sessions (
+    entry_order INTEGER PRIMARY KEY,
+    preview_session_id TEXT NOT NULL,
+    subject_id TEXT NOT NULL,
+    household_id TEXT NOT NULL,
+    authorization_epoch TEXT NOT NULL,
+    status TEXT NOT NULL CHECK (status IN ('active', 'consumed')),
+    created_at INTEGER NOT NULL,
+    expires_at INTEGER NOT NULL,
+    payload TEXT
+  ) STRICT;
+  CREATE UNIQUE INDEX IF NOT EXISTS accounting_preview_sessions_id
+    ON accounting_preview_sessions (preview_session_id);
+  CREATE INDEX IF NOT EXISTS accounting_preview_sessions_expiry
+    ON accounting_preview_sessions (expires_at);
+
+  CREATE TABLE IF NOT EXISTS accounting_plan_sessions (
+    entry_order INTEGER PRIMARY KEY,
+    plan_session_id TEXT NOT NULL,
+    preview_session_id TEXT NOT NULL,
+    subject_id TEXT NOT NULL,
+    household_id TEXT NOT NULL,
+    authorization_epoch TEXT NOT NULL,
+    status TEXT NOT NULL CHECK (status IN ('active', 'committed')),
+    created_at INTEGER NOT NULL,
+    expires_at INTEGER NOT NULL,
+    payload TEXT,
+    commit_payload TEXT
+  ) STRICT;
+  CREATE UNIQUE INDEX IF NOT EXISTS accounting_plan_sessions_id
+    ON accounting_plan_sessions (plan_session_id);
+  CREATE INDEX IF NOT EXISTS accounting_plan_sessions_expiry
+    ON accounting_plan_sessions (expires_at);
+`;
 
 const assertCompatibleSchema = (database: DatabaseSync): void => {
   for (const [table, expected] of Object.entries(expectedColumns)) {
@@ -326,7 +448,7 @@ const initializeDatabase = (database: DatabaseSync): void => {
   if (typeof version !== 'number' || !Number.isInteger(version)) {
     throw publicError(INCOMPATIBLE_SCHEMA);
   }
-  if (version !== 0 && version !== SCHEMA_VERSION) {
+  if (version !== 0 && version !== 1 && version !== SCHEMA_VERSION) {
     throw publicError(INCOMPATIBLE_SCHEMA);
   }
 
@@ -363,7 +485,15 @@ const initializeDatabase = (database: DatabaseSync): void => {
       ) STRICT;
       CREATE INDEX IF NOT EXISTS committed_balances_household_run
         ON committed_balances (household_id, migration_run_id);
-      PRAGMA user_version = 1;
+      ${SESSION_TABLE_DDL}
+      PRAGMA user_version = ${SCHEMA_VERSION};
+      COMMIT;
+    `);
+  } else if (version === 1) {
+    database.exec(`
+      BEGIN IMMEDIATE;
+      ${SESSION_TABLE_DDL}
+      PRAGMA user_version = ${SCHEMA_VERSION};
       COMMIT;
     `);
   }
@@ -372,7 +502,7 @@ const initializeDatabase = (database: DatabaseSync): void => {
 };
 
 export class SqliteAccountingMigrationRepository
-implements AccountingMigrationRepository {
+implements AccountingMigrationRepository, AccountingSessionRepository, AccountingAtomicPlanCommitCapable {
   readonly #database: DatabaseSync;
   #closed = false;
 
@@ -614,5 +744,272 @@ implements AccountingMigrationRepository {
         return Number(result.changes);
       }),
     };
+  }
+
+  savePreviewSession(session: AccountingPreviewSession): void {
+    this.#assertOpen();
+    databaseCall(() => {
+      this.#database.prepare(`
+        INSERT INTO accounting_preview_sessions (
+          preview_session_id, subject_id, household_id, authorization_epoch,
+          status, created_at, expires_at, payload
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+      `).run(
+        session.previewSessionId,
+        session.subjectId,
+        session.householdId,
+        session.authorizationEpoch,
+        session.status,
+        session.createdAt,
+        session.expiresAt,
+        session.preview === undefined ? null : serialize(session.preview),
+      );
+    });
+  }
+
+  findPreviewSessionById(previewSessionId: AccountingSessionId): AccountingPreviewSession | undefined {
+    this.#assertOpen();
+    return databaseCall(() => {
+      const row = this.#database.prepare(`
+        SELECT preview_session_id, subject_id, household_id, authorization_epoch,
+               status, created_at, expires_at, payload
+        FROM accounting_preview_sessions
+        WHERE preview_session_id = ?
+      `).get(previewSessionId);
+      return row === undefined ? undefined : decodePreviewSessionRow(row);
+    });
+  }
+
+  replacePreviewSession(session: AccountingPreviewSession): void {
+    this.#assertOpen();
+    databaseCall(() => {
+      const result = this.#database.prepare(`
+        UPDATE accounting_preview_sessions
+        SET subject_id = ?, household_id = ?, authorization_epoch = ?,
+            status = ?, created_at = ?, expires_at = ?, payload = ?
+        WHERE preview_session_id = ?
+      `).run(
+        session.subjectId,
+        session.householdId,
+        session.authorizationEpoch,
+        session.status,
+        session.createdAt,
+        session.expiresAt,
+        session.preview === undefined ? null : serialize(session.preview),
+        session.previewSessionId,
+      );
+      if (Number(result.changes) === 0) throw publicError('The preview session does not exist.');
+    });
+  }
+
+  claimPreviewSessionForPlan(
+    input: ClaimPreviewSessionForPlanInput,
+  ): AccountingSessionClaimResult<void> {
+    this.#assertOpen();
+    databaseCall(() => this.#database.exec('BEGIN IMMEDIATE'));
+    try {
+      const row = this.#database.prepare(`
+        SELECT preview_session_id, subject_id, household_id, authorization_epoch,
+               status, created_at, expires_at, payload
+        FROM accounting_preview_sessions
+        WHERE preview_session_id = ?
+          AND status = 'active'
+          AND subject_id = ?
+          AND household_id = ?
+          AND authorization_epoch = ?
+          AND expires_at > ?
+      `).get(
+        input.previewSessionId,
+        input.subjectId,
+        input.householdId,
+        input.authorizationEpoch,
+        input.now,
+      );
+
+      if (row === undefined) {
+        databaseCall(() => this.#database.exec('ROLLBACK'));
+        return { status: 'lost' };
+      }
+
+      const planSession = input.planSession;
+      this.#database.prepare(`
+        UPDATE accounting_preview_sessions SET status = 'consumed', payload = NULL
+        WHERE preview_session_id = ?
+      `).run(input.previewSessionId);
+      this.#database.prepare(`
+        INSERT INTO accounting_plan_sessions (
+          plan_session_id, preview_session_id, subject_id, household_id, authorization_epoch,
+          status, created_at, expires_at, payload, commit_payload
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      `).run(
+        planSession.planSessionId,
+        planSession.previewSessionId,
+        planSession.subjectId,
+        planSession.householdId,
+        planSession.authorizationEpoch,
+        planSession.status,
+        planSession.createdAt,
+        planSession.expiresAt,
+        planSession.plan === undefined ? null : serialize(planSession.plan),
+        planSession.commitResult === undefined ? null : serialize(planSession.commitResult),
+      );
+
+      databaseCall(() => this.#database.exec('COMMIT'));
+      return { status: 'claimed', value: undefined };
+    } catch (error) {
+      this.#rollbackOnError();
+      throw error instanceof Error && error.name === 'AccountingMigrationRepositoryError'
+        ? error
+        : publicError(OPERATION_FAILURE);
+    }
+  }
+
+  savePlanSession(session: AccountingPlanSession): void {
+    this.#assertOpen();
+    databaseCall(() => {
+      this.#database.prepare(`
+        INSERT INTO accounting_plan_sessions (
+          plan_session_id, preview_session_id, subject_id, household_id, authorization_epoch,
+          status, created_at, expires_at, payload, commit_payload
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      `).run(
+        session.planSessionId,
+        session.previewSessionId,
+        session.subjectId,
+        session.householdId,
+        session.authorizationEpoch,
+        session.status,
+        session.createdAt,
+        session.expiresAt,
+        session.plan === undefined ? null : serialize(session.plan),
+        session.commitResult === undefined ? null : serialize(session.commitResult),
+      );
+    });
+  }
+
+  findPlanSessionById(planSessionId: AccountingSessionId): AccountingPlanSession | undefined {
+    this.#assertOpen();
+    return databaseCall(() => {
+      const row = this.#database.prepare(`
+        SELECT plan_session_id, preview_session_id, subject_id, household_id, authorization_epoch,
+               status, created_at, expires_at, payload, commit_payload
+        FROM accounting_plan_sessions
+        WHERE plan_session_id = ?
+      `).get(planSessionId);
+      return row === undefined ? undefined : decodePlanSessionRow(row);
+    });
+  }
+
+  replacePlanSession(session: AccountingPlanSession): void {
+    this.#assertOpen();
+    databaseCall(() => {
+      const result = this.#database.prepare(`
+        UPDATE accounting_plan_sessions
+        SET preview_session_id = ?, subject_id = ?, household_id = ?, authorization_epoch = ?,
+            status = ?, created_at = ?, expires_at = ?, payload = ?, commit_payload = ?
+        WHERE plan_session_id = ?
+      `).run(
+        session.previewSessionId,
+        session.subjectId,
+        session.householdId,
+        session.authorizationEpoch,
+        session.status,
+        session.createdAt,
+        session.expiresAt,
+        session.plan === undefined ? null : serialize(session.plan),
+        session.commitResult === undefined ? null : serialize(session.commitResult),
+        session.planSessionId,
+      );
+      if (Number(result.changes) === 0) throw publicError('The plan session does not exist.');
+    });
+  }
+
+  runAtomicPlanCommit(input: {
+    readonly planSessionId: AccountingSessionId;
+    readonly subjectId: string;
+    readonly householdId: HouseholdId;
+    readonly authorizationEpoch: string;
+    readonly now: number;
+    readonly clock: Clock;
+  }):
+    | { readonly status: 'claimed'; readonly value: AccountingCommitResult }
+    | { readonly status: 'lost' }
+    | { readonly status: 'not_ready' } {
+    this.#assertOpen();
+    databaseCall(() => this.#database.exec('BEGIN IMMEDIATE'));
+    try {
+      const row = this.#database.prepare(`
+        SELECT plan_session_id, preview_session_id, subject_id, household_id, authorization_epoch,
+               status, created_at, expires_at, payload, commit_payload
+        FROM accounting_plan_sessions
+        WHERE plan_session_id = ?
+          AND status = 'active'
+          AND subject_id = ?
+          AND household_id = ?
+          AND authorization_epoch = ?
+          AND expires_at > ?
+      `).get(
+        input.planSessionId,
+        input.subjectId,
+        input.householdId,
+        input.authorizationEpoch,
+        input.now,
+      );
+
+      if (row === undefined) {
+        databaseCall(() => this.#database.exec('ROLLBACK'));
+        return { status: 'lost' };
+      }
+
+      const planSession = decodePlanSessionRow(row);
+      if (planSession.plan === undefined || planSession.plan.status !== 'ready') {
+        databaseCall(() => this.#database.exec('ROLLBACK'));
+        return { status: 'not_ready' };
+      }
+
+      const commitResult = runAccountingMigrationCommitInTransaction({
+        plan: planSession.plan.plan,
+        transaction: this.#createTransaction(),
+        clock: input.clock,
+      });
+
+      this.#database.prepare(`
+        UPDATE accounting_plan_sessions SET status = 'committed', payload = NULL, commit_payload = ?
+        WHERE plan_session_id = ?
+      `).run(serialize(commitResult), input.planSessionId);
+
+      databaseCall(() => this.#database.exec('COMMIT'));
+      return { status: 'claimed', value: commitResult };
+    } catch (error) {
+      this.#rollbackOnError();
+      throw error instanceof Error && error.name === 'AccountingMigrationRepositoryError'
+        ? error
+        : publicError(OPERATION_FAILURE);
+    }
+  }
+
+  purgeExpired(now: number): void {
+    this.#assertOpen();
+    databaseCall(() => {
+      this.#database.exec('BEGIN IMMEDIATE');
+      try {
+        this.#database.prepare('DELETE FROM accounting_preview_sessions WHERE expires_at <= ?').run(now);
+        this.#database.prepare('DELETE FROM accounting_plan_sessions WHERE expires_at <= ?').run(now);
+        this.#database.exec('COMMIT');
+      } catch (error) {
+        this.#rollbackOnError();
+        throw error;
+      }
+    });
+  }
+
+  #rollbackOnError(): void {
+    if (this.#database.isTransaction) {
+      try {
+        this.#database.exec('ROLLBACK');
+      } catch {
+        throw publicError(OPERATION_FAILURE);
+      }
+    }
   }
 }

@@ -13,6 +13,7 @@ export const trustedSessionRequestInfo: AccountingHttpRequestInfo = {
 
 export function accountingVerifiedSession(
   suffix = 'one',
+  authorizationEpoch = `trusted-epoch-${suffix}`,
 ): AccountingVerifiedSession {
   const subjectId = `trusted-subject-${suffix}`;
   const householdId = `trusted-household-${suffix}`;
@@ -25,6 +26,7 @@ export function accountingVerifiedSession(
       requestId: `trusted-actor-request-${suffix}`,
     },
     authorizedHouseholdId: householdId,
+    authorizationEpoch,
     active: true,
     revoked: false,
     requestId: `trusted-context-request-${suffix}`,

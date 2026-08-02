@@ -83,6 +83,7 @@ export async function runAccountingRequestDemo(
   const sessionWorkflow = createAccountingMigrationSessionWorkflow({
     service,
     sessionRepository,
+    authorization: input.authorization,
     clock: input.clock,
     sessionIdGenerator: input.sessionIdGenerator,
     sessionTtlMs: input.sessionTtlMs,
@@ -90,17 +91,22 @@ export async function runAccountingRequestDemo(
 
   let workflowCallCount = 0;
   const countingWorkflow: AccountingRequestWorkflow = {
-    startPreview: (actor, backup) => {
+    startPreview: (actor, backup, authorizationEpoch) => {
       workflowCallCount += 1;
-      return sessionWorkflow.startPreview(actor, backup);
+      return sessionWorkflow.startPreview(actor, backup, authorizationEpoch);
     },
-    preparePlan: (actor, previewSessionId, currencyByTransactionLegacyId) => {
+    preparePlan: (actor, previewSessionId, currencyByTransactionLegacyId, authorizationEpoch) => {
       workflowCallCount += 1;
-      return sessionWorkflow.preparePlan(actor, previewSessionId, currencyByTransactionLegacyId);
+      return sessionWorkflow.preparePlan(
+        actor,
+        previewSessionId,
+        currencyByTransactionLegacyId,
+        authorizationEpoch,
+      );
     },
-    commitPlan: (actor, planSessionId) => {
+    commitPlan: (actor, planSessionId, authorizationEpoch) => {
       workflowCallCount += 1;
-      return sessionWorkflow.commitPlan(actor, planSessionId);
+      return sessionWorkflow.commitPlan(actor, planSessionId, authorizationEpoch);
     },
     readLedgerView: actor => {
       workflowCallCount += 1;

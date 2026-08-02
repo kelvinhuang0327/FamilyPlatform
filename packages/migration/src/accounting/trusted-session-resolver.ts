@@ -11,6 +11,8 @@ export interface AccountingVerifiedSession {
   readonly subjectId: string;
   readonly actor: AccountingActorContext;
   readonly authorizedHouseholdId: AccountingActorContext['householdId'];
+  /** Host-provided, trusted epoch value binding this session. Required and non-empty; never client-suppliable. */
+  readonly authorizationEpoch: string;
   readonly active: true;
   readonly revoked: false;
   readonly requestId?: string;
@@ -55,12 +57,13 @@ const isValidActor = (value: unknown): value is AccountingActorContext => {
 const isVerifiedSession = (value: unknown): value is AccountingVerifiedSession => {
   if (!isPlainObject(value)) return false;
   const expectedKeys = value.requestId === undefined
-    ? ['subjectId', 'actor', 'authorizedHouseholdId', 'active', 'revoked']
-    : ['subjectId', 'actor', 'authorizedHouseholdId', 'active', 'revoked', 'requestId'];
+    ? ['subjectId', 'actor', 'authorizedHouseholdId', 'authorizationEpoch', 'active', 'revoked']
+    : ['subjectId', 'actor', 'authorizedHouseholdId', 'authorizationEpoch', 'active', 'revoked', 'requestId'];
   return hasExactKeys(value, expectedKeys)
     && isNonEmptyString(value.subjectId)
     && isValidActor(value.actor)
     && isNonEmptyString(value.authorizedHouseholdId)
+    && isNonEmptyString(value.authorizationEpoch)
     && value.subjectId === value.actor.subjectId
     && value.authorizedHouseholdId === value.actor.householdId
     && value.active === true
@@ -86,8 +89,8 @@ const trustedContextFromSession = (
       };
 
   return session.requestId === undefined
-    ? { actor }
-    : { actor, requestId: session.requestId };
+    ? { actor, authorizationEpoch: session.authorizationEpoch }
+    : { actor, authorizationEpoch: session.authorizationEpoch, requestId: session.requestId };
 };
 
 export function createAccountingTrustedSessionResolver(

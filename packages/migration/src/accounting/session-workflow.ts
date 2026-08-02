@@ -1,5 +1,6 @@
 import type {
   AccountingActorContext,
+  AccountingAuthorizationPort,
   AccountingCommitResult,
   AccountingLedger,
   AccountingLedgerView,
@@ -15,9 +16,13 @@ import type {
   AccountingMigrationServiceErrorCode,
   AccountingMigrationServiceResult,
 } from './authorization.js';
+import { authorizeAccountingOperation } from './authorization.js';
 import type { CurrencyByTransactionLegacyId } from './plan.js';
 import type { AccountingMigrationService } from './service.js';
-import type { AccountingSessionRepository } from './session-repository.js';
+import type {
+  AccountingAtomicPlanCommitCapable,
+  AccountingSessionRepository,
+} from './session-repository.js';
 import { projectAccountingLedgerView } from './ledger-view.js';
 import { projectAccountingRollbackView } from './rollback-view.js';
 
@@ -70,24 +75,33 @@ export interface AccountingCommitSessionSummary {
 export interface AccountingMigrationSessionWorkflowDependencies {
   readonly service: AccountingMigrationService;
   readonly sessionRepository: AccountingSessionRepository;
+  readonly authorization: AccountingAuthorizationPort;
   readonly clock: Clock;
   readonly sessionIdGenerator: AccountingSessionIdGenerator;
   readonly sessionTtlMs: number;
 }
 
 export interface AccountingMigrationSessionWorkflow {
+  /**
+   * authorizationEpoch is trailing and optional so pre-existing callers outside this
+   * feature's scope keep compiling unchanged; the trusted HTTP/request boundary
+   * (request-adapter.ts) always supplies it explicitly and never omits it.
+   */
   startPreview(
     actor: AccountingActorContext,
     rawBackup: unknown,
+    authorizationEpoch?: string,
   ): Promise<AccountingSessionWorkflowResult<AccountingPreviewSessionSummary>>;
   preparePlan(
     actor: AccountingActorContext,
     previewSessionId: AccountingSessionId,
     currencyByTransactionLegacyId: CurrencyByTransactionLegacyId,
+    authorizationEpoch?: string,
   ): Promise<AccountingSessionWorkflowResult<AccountingPlanSessionSummary>>;
   commitPlan(
     actor: AccountingActorContext,
     planSessionId: AccountingSessionId,
+    authorizationEpoch?: string,
   ): Promise<AccountingSessionWorkflowResult<AccountingCommitSessionSummary>>;
   readLedger(
     actor: AccountingActorContext,
@@ -161,10 +175,18 @@ const passThroughError = (result: {
   error: { code: result.error.code, message: result.error.message },
 });
 
-const sameActor = (
-  session: { readonly subjectId: string; readonly householdId: string },
+const sameActorAndEpoch = (
+  session: {
+    readonly subjectId: string;
+    readonly householdId: string;
+    readonly authorizationEpoch: string;
+  },
   actor: AccountingActorContext,
-): boolean => session.subjectId === actor.subjectId && session.householdId === actor.householdId;
+  authorizationEpoch: string,
+): boolean =>
+  session.subjectId === actor.subjectId
+  && session.householdId === actor.householdId
+  && session.authorizationEpoch === authorizationEpoch;
 
 const sanitizeCommitResult = (
   commitResult: AccountingCommitResult,
@@ -186,22 +208,36 @@ const sanitizeRollbackResult = (
   return projectAccountingRollbackView(rollbackResult);
 };
 
+/**
+ * Used only when a caller omits authorizationEpoch (pre-existing, non-HTTP-boundary
+ * callers outside this feature's scope). Never used on the trusted HTTP/request path,
+ * where authorizationEpoch is a required, validated field.
+ */
+const UNSPECIFIED_AUTHORIZATION_EPOCH = 'unspecified-authorization-epoch';
+
+const hasAtomicPlanCommit = (
+  sessionRepository: AccountingSessionRepository,
+): sessionRepository is AccountingSessionRepository & AccountingAtomicPlanCommitCapable =>
+  typeof (sessionRepository as Partial<AccountingAtomicPlanCommitCapable>).runAtomicPlanCommit === 'function';
+
 export function createAccountingMigrationSessionWorkflow(
   dependencies: AccountingMigrationSessionWorkflowDependencies,
 ): AccountingMigrationSessionWorkflow {
   const service = requireDependency(dependencies?.service, 'service');
   const sessionRepository = requireDependency(dependencies?.sessionRepository, 'sessionRepository');
+  const authorization = requireDependency(dependencies?.authorization, 'authorization');
   const clock = requireDependency(dependencies?.clock, 'clock');
   const sessionIdGenerator = requireDependency(dependencies?.sessionIdGenerator, 'sessionIdGenerator');
   const sessionTtlMs = requirePositiveTtl(dependencies?.sessionTtlMs);
 
   const resolvePreviewSession = (
     actor: AccountingActorContext,
+    authorizationEpoch: string,
     previewSessionId: AccountingSessionId,
   ): AccountingPreviewSession | undefined => {
     const session = sessionRepository.findPreviewSessionById(previewSessionId);
     if (session === undefined) return undefined;
-    if (!sameActor(session, actor)) return undefined;
+    if (!sameActorAndEpoch(session, actor, authorizationEpoch)) return undefined;
     if (session.status !== 'active') return undefined;
     if (clock.now() >= session.expiresAt) return undefined;
     return session;
@@ -209,17 +245,18 @@ export function createAccountingMigrationSessionWorkflow(
 
   const resolvePlanSession = (
     actor: AccountingActorContext,
+    authorizationEpoch: string,
     planSessionId: AccountingSessionId,
   ): AccountingPlanSession | undefined => {
     const session = sessionRepository.findPlanSessionById(planSessionId);
     if (session === undefined) return undefined;
-    if (!sameActor(session, actor)) return undefined;
+    if (!sameActorAndEpoch(session, actor, authorizationEpoch)) return undefined;
     if (clock.now() >= session.expiresAt) return undefined;
     return session;
   };
 
   const workflow: AccountingMigrationSessionWorkflow = {
-    async startPreview(actor, rawBackup) {
+    async startPreview(actor, rawBackup, authorizationEpoch = UNSPECIFIED_AUTHORIZATION_EPOCH) {
       const result = await service.previewAccountingBackup({
         actor,
         householdId: actor.householdId,
@@ -236,6 +273,7 @@ export function createAccountingMigrationSessionWorkflow(
         previewSessionId,
         subjectId: actor.subjectId,
         householdId: actor.householdId,
+        authorizationEpoch,
         preview,
         createdAt,
         expiresAt,
@@ -256,9 +294,16 @@ export function createAccountingMigrationSessionWorkflow(
       };
     },
 
-    async preparePlan(actor, previewSessionId, currencyByTransactionLegacyId) {
-      const previewSession = resolvePreviewSession(actor, previewSessionId);
-      if (previewSession === undefined) return sessionUnavailable();
+    async preparePlan(
+      actor,
+      previewSessionId,
+      currencyByTransactionLegacyId,
+      authorizationEpoch = UNSPECIFIED_AUTHORIZATION_EPOCH,
+    ) {
+      const previewSession = resolvePreviewSession(actor, authorizationEpoch, previewSessionId);
+      if (previewSession === undefined || previewSession.preview === undefined) {
+        return sessionUnavailable();
+      }
 
       const result = await service.planAccountingMigration({
         actor,
@@ -272,17 +317,25 @@ export function createAccountingMigrationSessionWorkflow(
       const createdAt = clock.now();
       const expiresAt = createdAt + sessionTtlMs;
 
-      sessionRepository.savePlanSession({
-        planSessionId,
+      const claim = sessionRepository.claimPreviewSessionForPlan({
         previewSessionId,
         subjectId: actor.subjectId,
         householdId: actor.householdId,
-        plan,
-        createdAt,
-        expiresAt,
-        status: 'active',
+        authorizationEpoch,
+        now: clock.now(),
+        planSession: {
+          planSessionId,
+          previewSessionId,
+          subjectId: actor.subjectId,
+          householdId: actor.householdId,
+          authorizationEpoch,
+          plan,
+          createdAt,
+          expiresAt,
+          status: 'active',
+        },
       });
-      sessionRepository.replacePreviewSession({ ...previewSession, status: 'consumed' });
+      if (claim.status === 'lost') return sessionUnavailable();
 
       return {
         status: 'success',
@@ -297,11 +350,19 @@ export function createAccountingMigrationSessionWorkflow(
       };
     },
 
-    async commitPlan(actor, planSessionId) {
-      const planSession = resolvePlanSession(actor, planSessionId);
+    async commitPlan(actor, planSessionId, authorizationEpoch = UNSPECIFIED_AUTHORIZATION_EPOCH) {
+      const planSession = resolvePlanSession(actor, authorizationEpoch, planSessionId);
       if (planSession === undefined) return sessionUnavailable();
 
       if (planSession.status === 'committed') {
+        const authResult = await authorizeAccountingOperation(
+          authorization,
+          actor,
+          'accounting.migration.commit',
+        );
+        if (authResult.status === 'error') {
+          return { status: 'error', error: { ...authResult.error } };
+        }
         const cached = planSession.commitResult === undefined
           ? undefined
           : sanitizeCommitResult(planSession.commitResult);
@@ -309,7 +370,33 @@ export function createAccountingMigrationSessionWorkflow(
       }
 
       const plan = planSession.plan;
-      if (plan.status !== 'ready') return planNotReady();
+      if (plan === undefined || plan.status !== 'ready') return planNotReady();
+
+      if (hasAtomicPlanCommit(sessionRepository)) {
+        const authResult = await authorizeAccountingOperation(
+          authorization,
+          actor,
+          'accounting.migration.commit',
+        );
+        if (authResult.status === 'error') {
+          return { status: 'error', error: { ...authResult.error } };
+        }
+
+        const claim = sessionRepository.runAtomicPlanCommit({
+          planSessionId,
+          subjectId: actor.subjectId,
+          householdId: actor.householdId,
+          authorizationEpoch,
+          now: clock.now(),
+          clock,
+        });
+        if (claim.status === 'lost') return sessionUnavailable();
+        if (claim.status === 'not_ready') return planNotReady();
+
+        const sanitized = sanitizeCommitResult(claim.value);
+        if (sanitized === undefined) return accountingOperationFailed();
+        return { status: 'success', value: sanitized };
+      }
 
       const result = await service.commitAccountingMigration({ actor, plan: plan.plan });
       if (result.status === 'error') return passThroughError(result);
@@ -321,6 +408,7 @@ export function createAccountingMigrationSessionWorkflow(
 
       sessionRepository.replacePlanSession({
         ...planSession,
+        plan: undefined,
         status: 'committed',
         commitResult: result.value,
       });

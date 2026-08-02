@@ -11,6 +11,7 @@ import {
   InMemoryAccountingSessionRepository,
   type AccountingMigrationRepository,
   type AccountingMigrationSessionWorkflow,
+  type AccountingSessionRepository,
 } from '../../src/index.js';
 import { fixedClock } from './accounting-application-core.js';
 import { recordAuthorization, type AuthorizationRecorder } from './accounting-authorization-service.js';
@@ -68,11 +69,14 @@ export const scriptedSessionIdGenerator = (ids: readonly string[]): AccountingSe
   };
 };
 
+export const DEFAULT_AUTHORIZATION_EPOCH = 'authorization-epoch-session-workflow-b016';
+
 export interface SessionWorkflowContext {
   readonly workflow: AccountingMigrationSessionWorkflow;
   readonly clock: ControllableClock;
   readonly sessionIdGenerator: AccountingSessionIdGenerator;
   readonly repository: AccountingMigrationRepository;
+  readonly sessionRepository: AccountingSessionRepository;
   readonly authorization: AuthorizationRecorder;
 }
 
@@ -84,6 +88,7 @@ export interface SessionWorkflowContextOverrides {
     request: AccountingAuthorizationRequest,
   ) => AccountingAuthorizationDecision | Promise<AccountingAuthorizationDecision>;
   readonly repository?: AccountingMigrationRepository;
+  readonly sessionRepository?: AccountingSessionRepository;
 }
 
 export const createSessionWorkflowContext = (
@@ -93,13 +98,15 @@ export const createSessionWorkflowContext = (
   const sessionIdGenerator = overrides.sessionIdGenerator ?? createSequentialSessionIdGenerator('session');
   const authorization = recordAuthorization(overrides.decide);
   const repository = overrides.repository ?? new InMemoryAccountingMigrationRepository();
+  const sessionRepository = overrides.sessionRepository ?? new InMemoryAccountingSessionRepository();
   const service = createAccountingMigrationService({ authorization: authorization.port, repository, clock });
   const workflow = createAccountingMigrationSessionWorkflow({
     service,
-    sessionRepository: new InMemoryAccountingSessionRepository(),
+    sessionRepository,
+    authorization: authorization.port,
     clock,
     sessionIdGenerator,
     sessionTtlMs: overrides.sessionTtlMs ?? SESSION_TTL_MS,
   });
-  return { workflow, clock, sessionIdGenerator, repository, authorization };
+  return { workflow, clock, sessionIdGenerator, repository, sessionRepository, authorization };
 };
