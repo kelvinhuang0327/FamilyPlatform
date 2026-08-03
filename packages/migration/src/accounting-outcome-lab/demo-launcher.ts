@@ -1,0 +1,82 @@
+import { createOutcomeLabServer } from './outcome-lab-service.js';
+
+export interface AccountingOutcomeLabDemoLauncherOptions {
+  readonly host?: string;
+  readonly port?: number;
+  readonly silent?: boolean;
+}
+
+export interface AccountingOutcomeLabDemoLauncherInstance {
+  readonly host: string;
+  readonly port: number;
+  readonly baseUrl: string;
+  readonly htmlUrl: string;
+  readonly jsonUrl: string;
+  stop(): Promise<void>;
+}
+
+export async function startAccountingOutcomeLabDemoLauncher(
+  options: AccountingOutcomeLabDemoLauncherOptions = {},
+): Promise<AccountingOutcomeLabDemoLauncherInstance> {
+  const host = options.host ?? '127.0.0.1';
+  if (host !== '127.0.0.1' && host !== 'localhost') {
+    throw new Error('Accounting Outcome Lab server is loopback-only (127.0.0.1).');
+  }
+
+  const port = options.port ?? (process.env.PORT ? parseInt(process.env.PORT, 10) : 0);
+  const server = createOutcomeLabServer({ host, port });
+  const bound = await server.start();
+
+  const baseUrl = `http://${bound.host}:${bound.port}`;
+  const htmlUrl = `${baseUrl}/demo/accounting-outcomes`;
+  const jsonUrl = `${baseUrl}/demo/accounting-outcomes.json`;
+
+  if (!options.silent) {
+    console.log('[Synthetic Evaluation] Accounting Outcome Lab Demo Server');
+    console.log(`Server listening on loopback ${baseUrl}`);
+    console.log(`HTML Outcome Lab URL: ${htmlUrl}`);
+    console.log(`JSON Outcome Lab URL: ${jsonUrl}`);
+  }
+
+  return {
+    host: bound.host,
+    port: bound.port,
+    baseUrl,
+    htmlUrl,
+    jsonUrl,
+    stop: async () => {
+      await server.stop();
+    },
+  };
+}
+
+async function runCli(): Promise<void> {
+  let instance: AccountingOutcomeLabDemoLauncherInstance | null = null;
+  try {
+    instance = await startAccountingOutcomeLabDemoLauncher();
+
+    const shutdown = async (signal: string) => {
+      console.log(`Received ${signal}, shutting down Accounting Outcome Lab Demo Server...`);
+      if (instance) {
+        await instance.stop();
+        instance = null;
+      }
+      process.exit(0);
+    };
+
+    process.on('SIGINT', () => void shutdown('SIGINT'));
+    process.on('SIGTERM', () => void shutdown('SIGTERM'));
+  } catch (err) {
+    console.error('Failed to start Accounting Outcome Lab Demo Server:', err);
+    process.exit(1);
+  }
+}
+
+if (
+  process.argv[1] &&
+  (process.argv[1].endsWith('demo-launcher.ts') ||
+    process.argv[1].endsWith('demo-launcher.js') ||
+    import.meta.url === `file://${process.argv[1]}`)
+) {
+  void runCli();
+}

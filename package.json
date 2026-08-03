@@ -11,6 +11,7 @@
   ],
   "scripts": {
     "test": "npm run test --workspace @family-platform/migration",
+    "demo:accounting-outcomes": "npm run demo:accounting-outcomes --workspace @family-platform/migration",
     "typecheck": "npm run typecheck --workspaces --if-present",
     "build": "npm run build --workspaces --if-present"
   },
