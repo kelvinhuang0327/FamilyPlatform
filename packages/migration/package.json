@@ -12,6 +12,7 @@
   },
   "scripts": {
     "test": "tsx --test test/*.test.ts",
+    "migration:readiness": "tsx src/unified-control-center/readiness-cli.ts",
     "demo:accounting-migration": "tsx test/fixtures/accounting-composition-demo.ts",
     "demo:accounting-request": "tsx test/fixtures/accounting-request-demo.ts",
     "demo:accounting-node-http": "tsx test/fixtures/accounting-node-http-demo.ts",

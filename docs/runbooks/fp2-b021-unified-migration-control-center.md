@@ -165,3 +165,65 @@ If `node:sqlite` or `DatabaseSync` is missing, ensure Node v24.18.0 is active:
 ```bash
 nvm use 24.18.0
 ```
+
+---
+
+## 10. One-Command Migration Readiness Session (FP2-B024)
+
+### Overview
+Operators can run a single command from the repository root to execute runtime preflight, start the Migration Control Center, perform eight-route validation, inspect readiness decisions, and generate an ignored machine-readable snapshot.
+
+### Basic Interactive Command
+```bash
+npm run migration:readiness
+```
+Starts the Control Center server on loopback (`127.0.0.1`) with an ephemeral port, verifies all eight demo routes, prints readiness findings and URLs, generates `.runtime/migration-readiness/latest.json`, and keeps the server running until `Ctrl-C` (`SIGINT`) or `SIGTERM`.
+
+### Check-Only Mode (CI / Verification)
+```bash
+npm run migration:readiness -- --check
+```
+Executes runtime preflight, route validation, decision evaluation, writes `.runtime/migration-readiness/latest.json`, stops the server cleanly, and exits immediately.
+
+### Strict Check Mode
+```bash
+npm run migration:readiness -- --check --strict
+```
+Enforces a non-zero exit code (5) if the readiness decision is `REVIEW_REQUIRED` (in addition to `BLOCKED`).
+
+### JSON Output Mode
+```bash
+npm run migration:readiness -- --check --json
+```
+Outputs machine-readable JSON directly to `stdout` with no decorative log text, suitable for automated tooling.
+
+### Output Snapshot
+The current readiness session state is saved to:
+```text
+.runtime/migration-readiness/latest.json
+```
+This snapshot file is automatically ignored by Git and is written atomically using a temporary file rename process.
+
+### Exit Codes
+- `0`: Success / Readiness `READY` or `REVIEW_REQUIRED` (default mode)
+- `2`: Runtime preflight failure (Node.js version mismatch, missing `node:sqlite`, or non-loopback host binding)
+- `3`: Server startup failure (e.g. occupied port conflict)
+- `4`: Route verification failure (one or more of the eight demo routes failed)
+- `5`: Readiness `BLOCKED` (or `REVIEW_REQUIRED` under `--strict`)
+- `6`: Unexpected internal error or atomic snapshot write failure
+
+### Common Troubleshooting & Error Resolution
+1. **Wrong Node Version (Exit Code 2)**:
+   Ensure Node `v24.18.0` is active:
+   ```bash
+   nvm use 24.18.0
+   ```
+2. **Port Occupied Conflict (Exit Code 3)**:
+   Specify an ephemeral or alternate port:
+   ```bash
+   npm run migration:readiness -- --port 0
+   ```
+3. **Readiness BLOCKED (Exit Code 5)**:
+   Inspect findings in `.runtime/migration-readiness/latest.json` or terminal output to resolve blocker conditions.
+4. **Malformed Route Response (Exit Code 4)**:
+   Verify that all eight required subsystem endpoints return expected HTTP 200 responses and JSON/HTML structures.

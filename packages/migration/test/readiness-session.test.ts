@@ -1,0 +1,267 @@
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
+import {
+  runReadinessSession,
+  isNodeVersionCompatible,
+  verifyEightRoutes,
+  writeReadinessSnapshotAtomic,
+  getRepositoryRoot,
+  EIGHT_ROUTES,
+  type ReadinessSessionSnapshot,
+} from '../src/unified-control-center/readiness-session.js';
+import { startAccountingOutcomeLabDemoLauncher } from '../src/accounting-outcome-lab/demo-launcher.js';
+
+test('isNodeVersionCompatible returns true for Node v24.18.0 and compatible ranges', () => {
+  assert.equal(isNodeVersionCompatible('v24.18.0'), true);
+  assert.equal(isNodeVersionCompatible('24.18.0'), true);
+  assert.equal(isNodeVersionCompatible('v24.19.1'), true);
+  assert.equal(isNodeVersionCompatible('v24.20.0'), true);
+  assert.equal(isNodeVersionCompatible('v20.19.5'), false);
+  assert.equal(isNodeVersionCompatible('v22.19.0'), false);
+  assert.equal(isNodeVersionCompatible('v25.0.0'), false);
+});
+
+test('runReadinessSession fails preflight when Node version is unsupported', async () => {
+  let launcherCalled = false;
+  const result = await runReadinessSession({
+    nodeVersion: 'v20.19.5',
+    databaseSyncAvailable: true,
+    launcherFn: async () => {
+      launcherCalled = true;
+      throw new Error('Launcher should not be called');
+    },
+  });
+
+  assert.equal(result.exitCode, 2);
+  assert.equal(result.runtime.compatible, false);
+  assert.equal(launcherCalled, false);
+  assert.match(result.error || '', /Incompatible Node.js environment/);
+});
+
+test('runReadinessSession fails preflight when DatabaseSync is missing', async () => {
+  let launcherCalled = false;
+  const result = await runReadinessSession({
+    nodeVersion: 'v24.18.0',
+    databaseSyncAvailable: false,
+    launcherFn: async () => {
+      launcherCalled = true;
+      throw new Error('Launcher should not be called');
+    },
+  });
+
+  assert.equal(result.exitCode, 2);
+  assert.equal(result.runtime.databaseSync, false);
+  assert.equal(launcherCalled, false);
+  assert.match(result.error || '', /DatabaseSync Available: NO/);
+});
+
+test('runReadinessSession rejects public binding host', async () => {
+  let launcherCalled = false;
+  const result = await runReadinessSession({
+    host: '0.0.0.0',
+    nodeVersion: 'v24.18.0',
+    databaseSyncAvailable: true,
+    launcherFn: async () => {
+      launcherCalled = true;
+      throw new Error('Launcher should not be called');
+    },
+  });
+
+  assert.equal(result.exitCode, 2);
+  assert.equal(launcherCalled, false);
+  assert.match(result.error || '', /Public network binding is forbidden/);
+});
+
+test('runReadinessSession handles server startup failure', async () => {
+  const result = await runReadinessSession({
+    host: '127.0.0.1',
+    nodeVersion: 'v24.18.0',
+    databaseSyncAvailable: true,
+    launcherFn: async () => {
+      throw new Error('Port 12345 occupied');
+    },
+  });
+
+  assert.equal(result.exitCode, 3);
+  assert.match(result.error || '', /Port 12345 occupied/);
+});
+
+test('runReadinessSession handles route verification failure', async () => {
+  let serverStopped = false;
+  const mockLauncher = async () => ({
+    host: '127.0.0.1',
+    port: 12345,
+    baseUrl: 'http://127.0.0.1:12345',
+    controlCenterHtmlUrl: 'http://127.0.0.1:12345/demo',
+    controlCenterJsonUrl: 'http://127.0.0.1:12345/demo/status.json',
+    htmlUrl: 'http://127.0.0.1:12345/demo/accounting-outcomes',
+    jsonUrl: 'http://127.0.0.1:12345/demo/accounting-outcomes.json',
+    galleryHtmlUrl: 'http://127.0.0.1:12345/demo/gallery-migration',
+    galleryJsonUrl: 'http://127.0.0.1:12345/demo/gallery-migration.json',
+    galleryImportHtmlUrl: 'http://127.0.0.1:12345/demo/gallery-import',
+    galleryImportJsonUrl: 'http://127.0.0.1:12345/demo/gallery-import.json',
+    stop: async () => {
+      serverStopped = true;
+    },
+  });
+
+  const mockFetch = async (url: string | URL | Request): Promise<Response> => {
+    const urlStr = url.toString();
+    if (urlStr.endsWith('/demo/status.json')) {
+      return new Response('Internal Server Error', { status: 500 });
+    }
+    return new Response('OK', { status: 200, headers: { 'content-type': 'text/html' } });
+  };
+
+  const result = await runReadinessSession({
+    host: '127.0.0.1',
+    nodeVersion: 'v24.18.0',
+    databaseSyncAvailable: true,
+    launcherFn: mockLauncher,
+    fetchFn: mockFetch as typeof fetch,
+  });
+
+  assert.equal(result.exitCode, 4);
+  assert.equal(serverStopped, true);
+  assert.match(result.error || '', /Route Verification Failed/);
+});
+
+test('writeReadinessSnapshotAtomic writes snapshot file atomically without absolute user paths', async () => {
+  const tmpDir = path.join('.runtime', `test-snapshot-${Date.now()}`);
+  const snapshot: ReadinessSessionSnapshot = {
+    session: {
+      timestamp: '2026-08-04T20:40:00.000Z',
+      runtimeVersion: 'v24.18.0',
+      baseUrl: 'http://127.0.0.1:12345',
+      mode: 'check',
+    },
+    readiness: {
+      decision: 'REVIEW_REQUIRED',
+      blockerCount: 0,
+      warningCount: 3,
+      infoCount: 0,
+      findings: [],
+    },
+    findings: [],
+  };
+
+  const repoRoot = getRepositoryRoot();
+  let absTargetDir = path.resolve(repoRoot, tmpDir);
+  try {
+    const relativePath = await writeReadinessSnapshotAtomic(tmpDir, snapshot);
+    const fullPath = path.resolve(repoRoot, relativePath);
+    assert.equal(fs.existsSync(fullPath), true);
+
+    const rawContent = fs.readFileSync(fullPath, 'utf-8');
+    const parsed = JSON.parse(rawContent);
+
+    assert.equal(parsed.session.runtimeVersion, 'v24.18.0');
+    assert.equal(parsed.readiness.decision, 'REVIEW_REQUIRED');
+
+    // Verify no absolute user filesystem paths in snapshot content
+    assert.equal(rawContent.includes('/Users/'), false);
+    assert.equal(rawContent.includes('/home/'), false);
+  } finally {
+    if (fs.existsSync(absTargetDir)) {
+      fs.rmSync(absTargetDir, { recursive: true, force: true });
+    }
+  }
+});
+
+test('verifyEightRoutes validates all eight routes successfully', async () => {
+  const mockFetch = async (url: string | URL | Request): Promise<Response> => {
+    const urlStr = url.toString();
+    if (urlStr.endsWith('/demo')) {
+      return new Response('<div id="readiness-panel">Readiness Panel</div>', {
+        status: 200,
+        headers: { 'content-type': 'text/html; charset=utf-8' },
+      });
+    }
+    if (urlStr.endsWith('/demo/status.json')) {
+      return new Response(
+        JSON.stringify({
+          readiness: {
+            decision: 'REVIEW_REQUIRED',
+            blockerCount: 0,
+            warningCount: 3,
+            infoCount: 0,
+            findings: [],
+          },
+        }),
+        {
+          status: 200,
+          headers: { 'content-type': 'application/json; charset=utf-8' },
+        },
+      );
+    }
+    if (urlStr.endsWith('.json')) {
+      return new Response(JSON.stringify({ status: 'ok' }), {
+        status: 200,
+        headers: { 'content-type': 'application/json; charset=utf-8' },
+      });
+    }
+    return new Response('<html>HTML Content</html>', {
+      status: 200,
+      headers: { 'content-type': 'text/html; charset=utf-8' },
+    });
+  };
+
+  const res = await verifyEightRoutes('http://127.0.0.1:12345', mockFetch as typeof fetch);
+  assert.equal(res.ok, true);
+  assert.equal(res.checks.length, 8);
+  assert.equal(res.statusJson?.readiness?.decision, 'REVIEW_REQUIRED');
+});
+
+test('check mode with real launcher validates readiness decision exit codes', async () => {
+  const tmpOutDir = path.join('.runtime', `test-check-mode-${Date.now()}`);
+  const repoRoot = getRepositoryRoot();
+  try {
+    const result = await runReadinessSession({
+      check: true,
+      nodeVersion: 'v24.18.0',
+      databaseSyncAvailable: true,
+      outputRoot: tmpOutDir,
+    });
+
+    assert.equal(result.runtime.compatible, true);
+    assert.equal(result.runtime.databaseSync, true);
+    assert.ok(result.server);
+    assert.ok(result.readiness);
+
+    // Default REVIEW_REQUIRED returns exit code 0
+    assert.equal(result.exitCode, 0);
+    assert.ok(result.snapshotPath);
+
+    // Verify snapshot file exists
+    const absoluteSnapshotPath = path.resolve(repoRoot, result.snapshotPath);
+    assert.equal(fs.existsSync(absoluteSnapshotPath), true);
+  } finally {
+    const absDir = path.resolve(repoRoot, tmpOutDir);
+    if (fs.existsSync(absDir)) {
+      fs.rmSync(absDir, { recursive: true, force: true });
+    }
+  }
+});
+
+test('check mode with strict flag returns exit code 5 for REVIEW_REQUIRED', async () => {
+  const tmpOutDir = path.join('.runtime', `test-strict-mode-${Date.now()}`);
+  try {
+    const result = await runReadinessSession({
+      check: true,
+      strict: true,
+      nodeVersion: 'v24.18.0',
+      databaseSyncAvailable: true,
+      outputRoot: tmpOutDir,
+    });
+
+    assert.equal(result.readiness?.decision, 'REVIEW_REQUIRED');
+    assert.equal(result.exitCode, 5);
+  } finally {
+    const absDir = path.resolve(process.cwd(), tmpOutDir);
+    if (fs.existsSync(absDir)) {
+      fs.rmSync(absDir, { recursive: true, force: true });
+    }
+  }
+});
