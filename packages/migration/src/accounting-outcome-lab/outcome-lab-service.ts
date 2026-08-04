@@ -18,6 +18,8 @@ import {
   runRetrainingComparison,
   type RetrainingComparisonResult,
 } from './retraining.js';
+import { runGalleryMigrationPreview, renderGalleryMigrationHtml } from '../gallery-migration/index.js';
+import { syntheticGalleryBackupV2 } from '../../test/fixtures/synthetic-gallery-backup-v2.js';
 
 export interface OutcomeLabResult {
   readonly status: 'success';
@@ -154,6 +156,8 @@ export function createOutcomeLabServer(
     },
     async start() {
       const outcomeLabData = await runAccountingOutcomeLab(host === '127.0.0.1');
+      const galleryData = runGalleryMigrationPreview(syntheticGalleryBackupV2, host === '127.0.0.1');
+      const galleryHtml = renderGalleryMigrationHtml(galleryData);
 
       server = http.createServer((req, res) => {
         const url = new URL(req.url ?? '/', `http://${req.headers.host}`);
@@ -173,6 +177,25 @@ export function createOutcomeLabServer(
             'Cache-Control': 'no-store',
           });
           const jsonPayload = JSON.stringify(outcomeLabData, null, 2);
+          res.end(jsonPayload);
+          return;
+        }
+
+        if (url.pathname === '/demo/gallery-migration') {
+          res.writeHead(200, {
+            'Content-Type': 'text/html; charset=utf-8',
+            'Cache-Control': 'no-store',
+          });
+          res.end(galleryHtml);
+          return;
+        }
+
+        if (url.pathname === '/demo/gallery-migration.json') {
+          res.writeHead(200, {
+            'Content-Type': 'application/json; charset=utf-8',
+            'Cache-Control': 'no-store',
+          });
+          const jsonPayload = JSON.stringify(galleryData, null, 2);
           res.end(jsonPayload);
           return;
         }

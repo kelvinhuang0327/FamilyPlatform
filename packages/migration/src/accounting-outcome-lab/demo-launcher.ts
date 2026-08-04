@@ -12,6 +12,8 @@ export interface AccountingOutcomeLabDemoLauncherInstance {
   readonly baseUrl: string;
   readonly htmlUrl: string;
   readonly jsonUrl: string;
+  readonly galleryHtmlUrl: string;
+  readonly galleryJsonUrl: string;
   stop(): Promise<void>;
 }
 
@@ -30,12 +32,16 @@ export async function startAccountingOutcomeLabDemoLauncher(
   const baseUrl = `http://${bound.host}:${bound.port}`;
   const htmlUrl = `${baseUrl}/demo/accounting-outcomes`;
   const jsonUrl = `${baseUrl}/demo/accounting-outcomes.json`;
+  const galleryHtmlUrl = `${baseUrl}/demo/gallery-migration`;
+  const galleryJsonUrl = `${baseUrl}/demo/gallery-migration.json`;
 
   if (!options.silent) {
     console.log('[Synthetic Evaluation] Accounting Outcome Lab Demo Server');
     console.log(`Server listening on loopback ${baseUrl}`);
     console.log(`HTML Outcome Lab URL: ${htmlUrl}`);
     console.log(`JSON Outcome Lab URL: ${jsonUrl}`);
+    console.log(`HTML Gallery Migration URL: ${galleryHtmlUrl}`);
+    console.log(`JSON Gallery Migration URL: ${galleryJsonUrl}`);
   }
 
   return {
@@ -44,6 +50,8 @@ export async function startAccountingOutcomeLabDemoLauncher(
     baseUrl,
     htmlUrl,
     jsonUrl,
+    galleryHtmlUrl,
+    galleryJsonUrl,
     stop: async () => {
       await server.stop();
     },

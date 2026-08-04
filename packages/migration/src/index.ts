@@ -25,4 +25,6 @@ export * from './accounting/node-http-runtime.js';
 export * from './accounting/trusted-session-resolver.js';
 export * from './family-platform-v2/accounting.js';
 export * from './family-platform-v2/envelope.js';
+export * from './family-platform-v2/gallery.js';
+export * from './gallery-migration/index.js';
 export * from './accounting-outcome-lab/index.js';
