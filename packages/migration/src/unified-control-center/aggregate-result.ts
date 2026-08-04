@@ -2,6 +2,10 @@ import type { OutcomeLabResult } from '../accounting-outcome-lab/outcome-lab-ser
 import type { GalleryMigrationPreviewResult } from '../gallery-migration/preview.js';
 import type { SyntheticGalleryCommitWorkflowResult } from '../gallery-migration/actual-result.js';
 import type { GalleryCommitOverallCompletion } from '../gallery-migration/completion.js';
+import {
+  evaluateMigrationReadiness,
+  type MigrationReadinessSummary,
+} from './readiness-decision.js';
 
 export interface ProjectInfo {
   readonly projectName: string;
@@ -122,6 +126,7 @@ export interface NavigationLinks {
 export interface UnifiedControlCenterResult {
   readonly project: ProjectInfo;
   readonly runtime: RuntimeInfo;
+  readonly readiness: MigrationReadinessSummary;
   readonly accounting: AccountingAggregate;
   readonly galleryPreview: GalleryPreviewAggregate;
   readonly galleryImport: GalleryImportAggregate;
@@ -146,6 +151,14 @@ export function computeUnifiedControlCenterResult(input: {
     host,
     isLoopbackOnly,
   } = input;
+
+  // Compute Readiness
+  const readiness = evaluateMigrationReadiness({
+    outcomeLabData,
+    galleryData,
+    galleryCommitData,
+    galleryCommitCompletion,
+  });
 
   // 1. Accounting Aggregate
   const accounting: AccountingAggregate = {
@@ -408,6 +421,7 @@ export function computeUnifiedControlCenterResult(input: {
       listenerHost: host,
       isLoopbackOnly,
     },
+    readiness,
     accounting,
     galleryPreview,
     galleryImport,

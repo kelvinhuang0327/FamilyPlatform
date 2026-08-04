@@ -2,7 +2,7 @@
 
 ## Overview
 
-This runbook guides engineers and evaluators through a deterministic 3–5 minute demonstration of the **Unified Family Migration Control Center**. The Control Center aggregates completed capabilities across Accounting and Gallery domains into a single landing page and JSON API endpoint.
+This runbook guides engineers and evaluators through a deterministic 3–5 minute demonstration of the **Unified Family Migration Control Center**, including the **B023 Unified Migration Readiness Decision Panel**. The Control Center aggregates completed capabilities across Accounting and Gallery domains into a single landing page (`/demo`) and JSON API endpoint (`/demo/status.json`).
 
 ---
 
@@ -55,51 +55,96 @@ JSON Gallery Import URL: http://127.0.0.1:<PORT>/demo/gallery-import.json
 
 ---
 
-## 4. 3–5 Minute Demonstration Order
+## 4. Unified Migration Readiness Decision Panel (B023)
+
+The Control Center contains a deterministic readiness decision surface near the top of `/demo` and within `/demo/status.json`:
+
+### Decision States
+- **`READY`**: All implemented-scope automated checks pass. No required data missing; no privacy, safety, restart, or replay boundary failed.
+- **`BLOCKED`**: One or more `BLOCKER` findings exist. Migration execution cannot proceed safely.
+- **`REVIEW_REQUIRED`**: Zero `BLOCKER` findings exist, but one or more `WARNING` findings require operator review (e.g. unresolved album/tag references or model retraining MAE regression).
+
+### Decision Precedence
+```text
+1 or more BLOCKER findings       → BLOCKED
+0 BLOCKERs, 1+ WARNING findings   → REVIEW_REQUIRED
+0 BLOCKERs, 0 WARNING findings    → READY
+```
+
+### Readiness Finding Schema (`readiness` in `/demo/status.json`)
+```json
+{
+  "readiness": {
+    "decision": "REVIEW_REQUIRED",
+    "blockerCount": 0,
+    "warningCount": 3,
+    "infoCount": 0,
+    "findings": [
+      {
+        "id": "gallery_migration_reference_integrity_album_references_resolved_failed",
+        "source": "gallery-migration",
+        "severity": "WARNING",
+        "title": "Gallery Preview Review Required: Album References Resolved",
+        "reason": "Gallery backup v2 preview check 'album_references_resolved' in section 'Reference Integrity' did not pass verification.",
+        "nextAction": "Review unresolved gallery album references resolved before executing import.",
+        "relatedCheck": "album_references_resolved",
+        "detailHtmlPath": "/demo/gallery-migration",
+        "detailJsonPath": "/demo/gallery-migration.json"
+      }
+    ]
+  }
+}
+```
+
+---
+
+## 5. 3–5 Minute Demonstration Order
 
 Follow these steps during the demonstration:
 
 1. **Start the Launcher**: Execute `npm run demo:accounting-outcomes` and verify startup logs.
 2. **Open Control Center**: Navigate browser or HTTP client to `http://127.0.0.1:<PORT>/demo`.
-3. **Explain Executive Summary**: Point out the distinction between **Implemented-Scope Completion (100%)** and **Declared-Roadmap Completion (63.6%)**.
-4. **Explain Accounting Migration**: Review accepted vs rejected transactions (e.g., 20 accepted) and SQLite committed ledger rows.
-5. **Explain Accounting Forecast**: Present selected exponential smoothing grid alpha (e.g. 0.30), forecast MAE, and sMAPE.
-6. **Explain Retraining Comparison**: Highlight 12-month original vs 18-month retrained holdout evaluation and retraining classification (`IMPROVED`).
-7. **Explain Gallery Backup Validation**: Review total media count (15 items), accepted/rejected counts, and privacy exclusions.
-8. **Explain Gallery Content-Addressed Commit**: Highlight SHA-256 object key addressing (`sha256/xx/xxxx...`), deduplicated object storage, and byte totals.
-9. **Explain Restart & Replay**: Demonstrate that SQLite database reopen and same-source replay execute with zero additional inserts.
-10. **Explain Rollback Audit**: Show durable audit status (`rolled_back`) and shared object retention during rollback.
-11. **Explain Capability Completion Matrix**: Review the 11 capability statuses, showing 7 `complete` and 4 `not_started` items.
-12. **Navigate Detailed Routes**:
-    - Open `/demo/accounting-outcomes` to inspect detailed Accounting charts/data.
+3. **Inspect Readiness Panel**: View the prominent readiness decision header (e.g., `[REVIEW REQUIRED] OPERATOR REVIEW NEEDED`), blocker/warning counts, and specific findings with concrete next actions.
+4. **Explain Executive Summary**: Point out the distinction between **Implemented-Scope Completion** and **Declared-Roadmap Completion**, noting that readiness does not authorize production deployment or imply 100% roadmap completion.
+5. **Explain Accounting Migration**: Review accepted vs rejected transactions and SQLite committed ledger rows.
+6. **Explain Accounting Forecast**: Present selected exponential smoothing grid alpha, forecast MAE, and sMAPE.
+7. **Explain Retraining Comparison**: Highlight 12-month original vs 18-month retrained holdout evaluation and retraining classification.
+8. **Explain Gallery Backup Validation**: Review total media count, accepted/rejected counts, and privacy exclusions.
+9. **Explain Gallery Content-Addressed Commit**: Highlight SHA-256 object key addressing, deduplicated object storage, and byte totals.
+10. **Explain Restart & Replay**: Demonstrate that SQLite database reopen and same-source replay execute with zero additional inserts.
+11. **Explain Rollback Audit**: Show durable audit status and shared object retention during rollback.
+12. **Explain Capability Completion Matrix**: Review the capability matrix showing completed vs not-started items.
+13. **Navigate Detailed Routes**:
+    - Open `/demo/accounting-outcomes` to inspect detailed Accounting outcomes.
     - Open `/demo/gallery-import` to inspect detailed Gallery import ledger and object hashes.
-13. **Stop Server Cleanly**: Press `Ctrl+C` (or send `SIGINT`/`SIGTERM`) to trigger graceful shutdown.
+14. **Stop Server Cleanly**: Press `Ctrl+C` (or send `SIGINT`/`SIGTERM`) to trigger graceful shutdown.
 
 ---
 
-## 5. Expected Key Metrics
+## 6. Expected Key Metrics
 
 Derived from runtime synthetic evaluation:
+- **Readiness Decision**: `REVIEW_REQUIRED` (0 blockers, 3 review warnings on synthetic reference/retraining edge cases)
 - **Accounting Accepted Transactions**: 20
 - **Accounting Forecast Selected Alpha**: 0.30
 - **Retraining Classification**: `IMPROVED`
 - **Gallery Total Media**: 15
 - **Gallery Accepted Media**: 12
 - **Gallery Import Unique Objects**: 12
-- **Implemented Scope Completion**: 100% (48/48 checks)
+- **Implemented Scope Completion**: ~86.8% (33/38 checks)
 - **Declared Roadmap Completion**: 63.6% (7/11 capabilities)
 
 ---
 
-## 6. Synthetic Data & Privacy Warning
+## 7. Synthetic Data & Privacy Warning
 
 > **Notice**: All inputs, accounts, media files, and hashes rendered in this Control Center are 100% synthetically generated in-memory. No real user data, financial credentials, personal photos, face descriptors, GPS coordinates, or filesystem roots are accessed or exposed.
 
 ---
 
-## 7. Graceful Shutdown
+## 8. Graceful Shutdown
 
-To stop the server, send `SIGINT` (`Ctrl+C`) or `SIGTERM`. The CLI will log:
+Server stops cleanly upon `SIGINT` / `SIGTERM`:
 
 ```text
 Received SIGINT, shutting down Accounting Outcome Lab Demo Server...
@@ -107,14 +152,13 @@ Received SIGINT, shutting down Accounting Outcome Lab Demo Server...
 
 ---
 
-## 8. Troubleshooting
+## 9. Troubleshooting
 
 ### Port Collision
 If `PORT` environment variable is set to a bound port:
 ```bash
 PORT=0 npm run demo:accounting-outcomes
 ```
-Setting `PORT=0` causes OS to assign a free ephemeral port automatically.
 
 ### Node Version Mismatch
 If `node:sqlite` or `DatabaseSync` is missing, ensure Node v24.18.0 is active:
