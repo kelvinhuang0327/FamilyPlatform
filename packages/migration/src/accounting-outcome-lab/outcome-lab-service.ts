@@ -197,103 +197,80 @@ export function createOutcomeLabServer(
       });
       const unifiedControlCenterHtml = renderUnifiedControlCenterHtml(unifiedControlCenterResult);
 
+      const sendHtml = (res: http.ServerResponse, body: string) => {
+        res.writeHead(200, {
+          'Content-Type': 'text/html; charset=utf-8',
+          'Cache-Control': 'no-store',
+        });
+        res.end(body);
+      };
+
+      const sendJson = (res: http.ServerResponse, payload: unknown) => {
+        res.writeHead(200, {
+          'Content-Type': 'application/json; charset=utf-8',
+          'Cache-Control': 'no-store',
+        });
+        res.end(JSON.stringify(payload, null, 2));
+      };
+
       server = http.createServer((req, res) => {
         const url = new URL(req.url ?? '/', `http://${req.headers.host}`);
 
         if (url.pathname === '/demo' || url.pathname === '/demo/') {
-          res.writeHead(200, {
-            'Content-Type': 'text/html; charset=utf-8',
-            'Cache-Control': 'no-store',
-          });
-          res.end(unifiedControlCenterHtml);
+          sendHtml(res, unifiedControlCenterHtml);
           return;
         }
 
         if (url.pathname === '/demo/status.json') {
-          res.writeHead(200, {
-            'Content-Type': 'application/json; charset=utf-8',
-            'Cache-Control': 'no-store',
-          });
-          res.end(JSON.stringify(unifiedControlCenterResult, null, 2));
+          sendJson(res, unifiedControlCenterResult);
           return;
         }
 
         if (url.pathname === '/demo/accounting-outcomes') {
-          res.writeHead(200, {
-            'Content-Type': 'text/html; charset=utf-8',
-            'Cache-Control': 'no-store',
-          });
-          res.end(outcomeLabData.htmlText);
+          sendHtml(res, outcomeLabData.htmlText);
           return;
         }
 
         if (url.pathname === '/demo/accounting-outcomes.json') {
-          res.writeHead(200, {
-            'Content-Type': 'application/json; charset=utf-8',
-            'Cache-Control': 'no-store',
-          });
-          const jsonPayload = JSON.stringify(outcomeLabData, null, 2);
-          res.end(jsonPayload);
+          sendJson(res, outcomeLabData);
           return;
         }
 
         if (url.pathname === '/demo/gallery-migration') {
-          res.writeHead(200, {
-            'Content-Type': 'text/html; charset=utf-8',
-            'Cache-Control': 'no-store',
-          });
-          res.end(galleryHtml);
+          sendHtml(res, galleryHtml);
           return;
         }
 
         if (url.pathname === '/demo/gallery-migration.json') {
-          res.writeHead(200, {
-            'Content-Type': 'application/json; charset=utf-8',
-            'Cache-Control': 'no-store',
-          });
-          const jsonPayload = JSON.stringify(galleryData, null, 2);
-          res.end(jsonPayload);
+          sendJson(res, galleryData);
           return;
         }
 
         if (url.pathname === '/demo/gallery-import') {
-          res.writeHead(200, {
-            'Content-Type': 'text/html; charset=utf-8',
-            'Cache-Control': 'no-store',
-          });
-          res.end(galleryCommitHtml);
+          sendHtml(res, galleryCommitHtml);
           return;
         }
 
         if (url.pathname === '/demo/gallery-import.json') {
-          res.writeHead(200, {
-            'Content-Type': 'application/json; charset=utf-8',
-            'Cache-Control': 'no-store',
+          sendJson(res, {
+            status: 'success',
+            isSyntheticEvaluation: true,
+            sourceHash: galleryCommitData1.sourceHash,
+            previewResult: galleryCommitData1.previewResult,
+            commitResult: galleryCommitData1.commitResult,
+            restartPersistenceResult: galleryCommitData1.restartPersistenceResult,
+            replayResult: galleryCommitData1.replayResult,
+            rollbackResult: galleryCommitData1.rollbackResult,
+            rollbackAuditResult: galleryCommitData1.rollbackAuditResult,
+            privacyBoundaryPassed: galleryCommitData1.privacyBoundaryPassed,
+            completion: galleryCommitCompletion,
+            isReproducible: isGalleryCommitReproducible,
+            isLoopbackOnly: host === '127.0.0.1',
           });
-          const jsonPayload = JSON.stringify(
-            {
-              status: 'success',
-              isSyntheticEvaluation: true,
-              sourceHash: galleryCommitData1.sourceHash,
-              previewResult: galleryCommitData1.previewResult,
-              commitResult: galleryCommitData1.commitResult,
-              restartPersistenceResult: galleryCommitData1.restartPersistenceResult,
-              replayResult: galleryCommitData1.replayResult,
-              rollbackResult: galleryCommitData1.rollbackResult,
-              rollbackAuditResult: galleryCommitData1.rollbackAuditResult,
-              privacyBoundaryPassed: galleryCommitData1.privacyBoundaryPassed,
-              completion: galleryCommitCompletion,
-              isReproducible: isGalleryCommitReproducible,
-              isLoopbackOnly: host === '127.0.0.1',
-            },
-            null,
-            2,
-          );
-          res.end(jsonPayload);
           return;
         }
 
-        res.writeHead(404, { 'Content-Type': 'application/json' });
+        res.writeHead(404, { 'Content-Type': 'application/json; charset=utf-8' });
         res.end(JSON.stringify({ ok: false, error: 'Not Found' }));
       });
 

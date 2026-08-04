@@ -238,20 +238,33 @@ describe('Unified Family Migration Control Center', () => {
     }
   });
 
-  it('16. Existing six routes remain compatible', async () => {
+  it('16. All eight demo routes remain compatible and adhere to media-type contracts', async () => {
     const launcher = await startAccountingOutcomeLabDemoLauncher({ silent: true });
     try {
       const routes = [
-        '/demo/accounting-outcomes',
-        '/demo/accounting-outcomes.json',
-        '/demo/gallery-migration',
-        '/demo/gallery-migration.json',
-        '/demo/gallery-import',
-        '/demo/gallery-import.json',
+        { path: '/demo', type: 'text/html' },
+        { path: '/demo/status.json', type: 'application/json' },
+        { path: '/demo/accounting-outcomes', type: 'text/html' },
+        { path: '/demo/accounting-outcomes.json', type: 'application/json' },
+        { path: '/demo/gallery-migration', type: 'text/html' },
+        { path: '/demo/gallery-migration.json', type: 'application/json' },
+        { path: '/demo/gallery-import', type: 'text/html' },
+        { path: '/demo/gallery-import.json', type: 'application/json' },
       ];
       for (const route of routes) {
-        const res = await fetch(`${launcher.baseUrl}${route}`);
+        const res = await fetch(`${launcher.baseUrl}${route.path}`);
         assert.equal(res.status, 200);
+        const contentType = res.headers.get('content-type') ?? '';
+        assert.ok(
+          contentType.includes(route.type),
+          `Route ${route.path} Content-Type '${contentType}' expected to include '${route.type}'`,
+        );
+        const text = await res.text();
+        if (route.type === 'application/json') {
+          assert.doesNotThrow(() => JSON.parse(text));
+        } else {
+          assert.ok(text.includes('<!DOCTYPE html>') || text.includes('<html'));
+        }
       }
     } finally {
       await launcher.stop();
