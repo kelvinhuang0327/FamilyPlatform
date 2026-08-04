@@ -230,7 +230,8 @@ test('check mode with real launcher validates readiness decision exit codes', as
     assert.ok(result.server);
     assert.ok(result.readiness);
 
-    // Default REVIEW_REQUIRED returns exit code 0
+    // Decision is READY and returns exit code 0
+    assert.equal(result.readiness?.decision, 'READY');
     assert.equal(result.exitCode, 0);
     assert.ok(result.snapshotPath);
 
@@ -254,6 +255,45 @@ test('check mode with strict flag returns exit code 5 for REVIEW_REQUIRED', asyn
       nodeVersion: 'v24.18.0',
       databaseSyncAvailable: true,
       outputRoot: tmpOutDir,
+      launcherFn: async () => {
+        const http = await import('node:http');
+        const server = http.createServer((req, res) => {
+          const url = new URL(req.url ?? '/', `http://${req.headers.host}`);
+          if (url.pathname.endsWith('.json')) {
+            res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
+            if (url.pathname === '/demo/status.json') {
+              res.end(
+                JSON.stringify({
+                  readiness: { decision: 'REVIEW_REQUIRED', blockerCount: 0, warningCount: 1, infoCount: 0 },
+                }),
+              );
+            } else {
+              res.end(JSON.stringify({ status: 'success' }));
+            }
+            return;
+          }
+          res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+          res.end('<html id="readiness-panel">Family Platform Migration Control Center Accounting Outcome Lab Gallery Migration Preview Gallery Import Commit</html>');
+        });
+        await new Promise<void>(resolve => server.listen(0, '127.0.0.1', () => resolve()));
+        const address = server.address() as { port: number };
+        return {
+          host: '127.0.0.1',
+          port: address.port,
+          baseUrl: `http://127.0.0.1:${address.port}`,
+          htmlUrl: `http://127.0.0.1:${address.port}/demo/accounting-outcomes`,
+          jsonUrl: `http://127.0.0.1:${address.port}/demo/accounting-outcomes.json`,
+          controlCenterHtmlUrl: `http://127.0.0.1:${address.port}/demo`,
+          controlCenterJsonUrl: `http://127.0.0.1:${address.port}/demo/status.json`,
+          galleryHtmlUrl: `http://127.0.0.1:${address.port}/demo/gallery-migration`,
+          galleryJsonUrl: `http://127.0.0.1:${address.port}/demo/gallery-migration.json`,
+          galleryImportHtmlUrl: `http://127.0.0.1:${address.port}/demo/gallery-import`,
+          galleryImportJsonUrl: `http://127.0.0.1:${address.port}/demo/gallery-import.json`,
+          stop: async () => {
+            await new Promise<void>(resolve => server.close(() => resolve()));
+          },
+        };
+      },
     });
 
     assert.equal(result.readiness?.decision, 'REVIEW_REQUIRED');

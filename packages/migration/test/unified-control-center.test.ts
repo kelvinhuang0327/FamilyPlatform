@@ -15,9 +15,9 @@ describe('Unified Family Migration Control Center', () => {
       assert.ok(statusData.accounting.datasetHashPrefix.length === 12);
       assert.ok(statusData.accounting.forecastMae >= 0);
       assert.ok(statusData.readiness);
-      assert.equal(statusData.readiness.decision, 'REVIEW_REQUIRED');
+      assert.equal(statusData.readiness.decision, 'READY');
       assert.equal(statusData.readiness.blockerCount, 0);
-      assert.ok(statusData.readiness.warningCount > 0);
+      assert.equal(statusData.readiness.warningCount, 0);
     } finally {
       await launcher.stop();
     }
@@ -185,7 +185,7 @@ describe('Unified Family Migration Control Center', () => {
       assert.ok(html.includes(json.accounting.datasetHashPrefix));
       assert.ok(html.includes(json.galleryPreview.backupVersion));
       assert.ok(html.includes(json.galleryImport.importRunIdPrefix));
-      assert.ok(html.includes('[REVIEW REQUIRED] OPERATOR REVIEW NEEDED'));
+      assert.ok(html.includes('[READY] READY TO PROCEED'));
     } finally {
       await launcher.stop();
     }

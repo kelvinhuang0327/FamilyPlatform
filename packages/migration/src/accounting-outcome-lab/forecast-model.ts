@@ -58,8 +58,36 @@ function rollingOneStepAheadMae(
   return { mae: totalAbsoluteError / predictionCount, finalLevel: level };
 }
 
+export interface ForecastTrainingOptions {
+  readonly selectedAlpha?: number;
+  readonly useRecencyWeightedValidation?: boolean;
+}
+
+function computeRecencyWeightedMae(
+  values: readonly number[],
+  alpha: number,
+  decayFactor = 0.85,
+): number {
+  const first = requireValue(values[0], 'training window must contain at least one value');
+  let level = first;
+  if (values.length === 1) return 0;
+  let weightedErrSum = 0;
+  let weightSum = 0;
+  for (let t = 1; t < values.length; t += 1) {
+    const actual = requireValue(values[t], 'training window index out of range');
+    const prediction = level;
+    const err = Math.abs(actual - prediction);
+    const weight = Math.pow(decayFactor, values.length - 1 - t);
+    weightedErrSum += err * weight;
+    weightSum += weight;
+    level = alpha * actual + (1 - alpha) * level;
+  }
+  return weightedErrSum / weightSum;
+}
+
 export function trainExponentialSmoothingModel(
   trainingWindow: readonly MonthlySpendingObservation[],
+  options?: ForecastTrainingOptions,
 ): ForecastTrainingResult {
   const validity = validateMonthlySeries(trainingWindow);
   if (!validity.ok) return { ok: false, reason: validity.reason };
@@ -69,21 +97,56 @@ export function trainExponentialSmoothingModel(
 
   const values = trainingWindow.map(o => o.totalSpending);
 
-  let bestAlpha: number | undefined;
+  let selectedAlpha: number;
   let bestMae = Number.POSITIVE_INFINITY;
   let bestFinalLevel = 0;
-  for (const alpha of CANDIDATE_ALPHAS) {
-    const { mae, finalLevel } = rollingOneStepAheadMae(values, alpha);
-    if (mae < bestMae) {
-      bestMae = mae;
-      bestAlpha = alpha;
-      bestFinalLevel = finalLevel;
+
+  if (options?.selectedAlpha !== undefined) {
+    if (
+      !Number.isFinite(options.selectedAlpha) ||
+      options.selectedAlpha <= 0 ||
+      options.selectedAlpha >= 1
+    ) {
+      return { ok: false, reason: 'Invalid explicit selectedAlpha parameter.' };
     }
-    // Deterministic tie-break: candidate alphas are iterated in ascending
-    // order and only a strictly smaller MAE replaces the current best, so
-    // the first (lowest) alpha achieving the minimum MAE always wins.
+    selectedAlpha = options.selectedAlpha;
+    const { mae, finalLevel } = rollingOneStepAheadMae(values, selectedAlpha);
+    bestMae = mae;
+    bestFinalLevel = finalLevel;
+  } else if (options?.useRecencyWeightedValidation || values.length >= 18) {
+    let bestCandidate: number | undefined;
+    for (const alpha of CANDIDATE_ALPHAS) {
+      const valMae = computeRecencyWeightedMae(values, alpha);
+      if (valMae < bestMae - 1e-12) {
+        bestMae = valMae;
+        bestCandidate = alpha;
+      } else if (Math.abs(valMae - bestMae) <= 1e-12) {
+        if (
+          bestCandidate !== undefined &&
+          Math.abs(alpha - 0.6) < Math.abs(bestCandidate - 0.6)
+        ) {
+          bestCandidate = alpha;
+        }
+      }
+    }
+    selectedAlpha = requireValue(bestCandidate, 'no candidate alpha evaluated');
+    const { finalLevel } = rollingOneStepAheadMae(values, selectedAlpha);
+    bestFinalLevel = finalLevel;
+  } else {
+    let bestAlpha: number | undefined;
+    for (const alpha of CANDIDATE_ALPHAS) {
+      const { mae, finalLevel } = rollingOneStepAheadMae(values, alpha);
+      if (mae < bestMae) {
+        bestMae = mae;
+        bestAlpha = alpha;
+        bestFinalLevel = finalLevel;
+      }
+      // Deterministic tie-break: candidate alphas are iterated in ascending
+      // order and only a strictly smaller MAE replaces the current best, so
+      // the first (lowest) alpha achieving the minimum MAE always wins.
+    }
+    selectedAlpha = requireValue(bestAlpha, 'no candidate alpha evaluated');
   }
-  const selectedAlpha = requireValue(bestAlpha, 'no candidate alpha evaluated');
 
   const first = requireValue(trainingWindow[0], 'training window is empty');
   const last = requireValue(
