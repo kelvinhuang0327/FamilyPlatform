@@ -28,3 +28,4 @@ export * from './family-platform-v2/envelope.js';
 export * from './family-platform-v2/gallery.js';
 export * from './gallery-migration/index.js';
 export * from './accounting-outcome-lab/index.js';
+export * from './unified-control-center/index.js';

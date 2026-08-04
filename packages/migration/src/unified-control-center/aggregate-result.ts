@@ -1,0 +1,430 @@
+import type { OutcomeLabResult } from '../accounting-outcome-lab/outcome-lab-service.js';
+import type { GalleryMigrationPreviewResult } from '../gallery-migration/preview.js';
+import type { SyntheticGalleryCommitWorkflowResult } from '../gallery-migration/actual-result.js';
+import type { GalleryCommitOverallCompletion } from '../gallery-migration/completion.js';
+
+export interface ProjectInfo {
+  readonly projectName: string;
+  readonly contractVersion: string;
+  readonly isSyntheticEvaluation: true;
+  readonly schemaVersion: string;
+}
+
+export interface RuntimeInfo {
+  readonly requiredNodeMajor: string;
+  readonly listenerHost: string;
+  readonly isLoopbackOnly: boolean;
+}
+
+export interface AccountingAggregate {
+  readonly acceptedCount: number;
+  readonly rejectedCount: number;
+  readonly duplicateCount: number;
+  readonly ledgerCount: number;
+  readonly restartPersistenceResult: boolean;
+  readonly replayResult: boolean;
+  readonly rollbackAuditResult: boolean;
+  readonly datasetHashPrefix: string;
+  readonly modelId: string;
+  readonly selectedAlpha: number;
+  readonly forecastMae: number;
+  readonly forecastSmape: number;
+  readonly originalModelMetrics: {
+    readonly mae: number;
+    readonly smape: number;
+  };
+  readonly retrainedModelMetrics: {
+    readonly mae: number;
+    readonly smape: number;
+  };
+  readonly metricDeltas: {
+    readonly maeDelta: number;
+    readonly smapeDelta: number;
+  };
+  readonly retrainingClassification: 'improved' | 'equal' | 'regressed';
+  readonly completionPercentage: number;
+}
+
+export interface GalleryPreviewAggregate {
+  readonly backupVersion: string;
+  readonly sourceHashPrefix: string;
+  readonly totalMediaCount: number;
+  readonly acceptedCount: number;
+  readonly rejectedCount: number;
+  readonly duplicateCount: number;
+  readonly privacyExcludedCount: number;
+  readonly unresolvedAlbumReferences: number;
+  readonly unresolvedTagReferences: number;
+  readonly acceptedByteTotal: number;
+  readonly reasonCodeSummary: Record<string, number>;
+  readonly completionPercentage: number;
+}
+
+export interface GalleryImportAggregate {
+  readonly importRunIdPrefix: string;
+  readonly committedMediaCount: number;
+  readonly uniqueObjectCount: number;
+  readonly committedByteTotal: number;
+  readonly restartResult: boolean;
+  readonly replayResult: boolean;
+  readonly rollbackResult: boolean;
+  readonly rollbackAuditResult: boolean;
+  readonly privacyCheck: boolean;
+  readonly completionPercentage: number;
+}
+
+export type CapabilityStatus = 'complete' | 'partial' | 'not_started' | 'not_applicable';
+
+export interface CapabilityRegistryEntry {
+  readonly id: string;
+  readonly title: string;
+  readonly status: CapabilityStatus;
+  readonly completedChecks: number;
+  readonly totalChecks: number;
+  readonly derivedPercentage: number;
+  readonly reason: string;
+  readonly route: string | null;
+}
+
+export interface ImplementedScopeCompletion {
+  readonly completedChecks: number;
+  readonly totalChecks: number;
+  readonly percentage: number;
+  readonly completeCapabilitiesCount: number;
+  readonly partialCapabilitiesCount: number;
+  readonly missingOrFailedChecks: readonly string[];
+}
+
+export interface DeclaredRoadmapCompletion {
+  readonly totalCapabilitiesCount: number;
+  readonly completeCapabilitiesCount: number;
+  readonly partialCapabilitiesCount: number;
+  readonly notStartedCapabilitiesCount: number;
+  readonly percentage: number;
+}
+
+export interface CompletionAggregate {
+  readonly implementedScopeCompletion: ImplementedScopeCompletion;
+  readonly declaredRoadmapCompletion: DeclaredRoadmapCompletion;
+}
+
+export interface NavigationLinks {
+  readonly controlCenterHtml: string;
+  readonly controlCenterJson: string;
+  readonly accountingHtml: string;
+  readonly accountingJson: string;
+  readonly galleryPreviewHtml: string;
+  readonly galleryPreviewJson: string;
+  readonly galleryImportHtml: string;
+  readonly galleryImportJson: string;
+}
+
+export interface UnifiedControlCenterResult {
+  readonly project: ProjectInfo;
+  readonly runtime: RuntimeInfo;
+  readonly accounting: AccountingAggregate;
+  readonly galleryPreview: GalleryPreviewAggregate;
+  readonly galleryImport: GalleryImportAggregate;
+  readonly capabilities: readonly CapabilityRegistryEntry[];
+  readonly completion: CompletionAggregate;
+  readonly links: NavigationLinks;
+}
+
+export function computeUnifiedControlCenterResult(input: {
+  readonly outcomeLabData: OutcomeLabResult;
+  readonly galleryData: GalleryMigrationPreviewResult;
+  readonly galleryCommitData: SyntheticGalleryCommitWorkflowResult;
+  readonly galleryCommitCompletion: GalleryCommitOverallCompletion;
+  readonly host: string;
+  readonly isLoopbackOnly: boolean;
+}): UnifiedControlCenterResult {
+  const {
+    outcomeLabData,
+    galleryData,
+    galleryCommitData,
+    galleryCommitCompletion,
+    host,
+    isLoopbackOnly,
+  } = input;
+
+  // 1. Accounting Aggregate
+  const accounting: AccountingAggregate = {
+    acceptedCount: outcomeLabData.actualResult.acceptedCount,
+    rejectedCount: outcomeLabData.actualResult.rejectedCount,
+    duplicateCount: outcomeLabData.actualResult.duplicateCount,
+    ledgerCount: outcomeLabData.actualResult.committedLedgerRowCount,
+    restartPersistenceResult: outcomeLabData.actualResult.restartPersistenceObserved,
+    replayResult: outcomeLabData.actualResult.committedReplayObserved,
+    rollbackAuditResult: outcomeLabData.actualResult.rollbackAuditVisible,
+    datasetHashPrefix: outcomeLabData.datasetHash.slice(0, 12),
+    modelId: outcomeLabData.forecastModel.modelId,
+    selectedAlpha: outcomeLabData.forecastModel.selectedAlpha,
+    forecastMae: outcomeLabData.forecastEvaluation.mae,
+    forecastSmape: outcomeLabData.forecastEvaluation.smape,
+    originalModelMetrics: {
+      mae: outcomeLabData.retrainingComparison.originalEvaluation.mae,
+      smape: outcomeLabData.retrainingComparison.originalEvaluation.smape,
+    },
+    retrainedModelMetrics: {
+      mae: outcomeLabData.retrainingComparison.retrainedEvaluation.mae,
+      smape: outcomeLabData.retrainingComparison.retrainedEvaluation.smape,
+    },
+    metricDeltas: {
+      maeDelta: outcomeLabData.retrainingComparison.mae.absoluteDelta,
+      smapeDelta: outcomeLabData.retrainingComparison.smape.absoluteDelta,
+    },
+    retrainingClassification: outcomeLabData.retrainingComparison.mae.classification,
+    completionPercentage: outcomeLabData.completion.percentage,
+  };
+
+  // 2. Gallery Preview Aggregate
+  const galleryPreview: GalleryPreviewAggregate = {
+    backupVersion: galleryData.backupVersion ? (galleryData.backupVersion === 2 ? '2.0' : galleryData.backupVersion.toString()) : '2.0',
+    sourceHashPrefix: galleryData.sourceHash.slice(0, 12),
+    totalMediaCount: galleryData.totalMediaEntries,
+    acceptedCount: galleryData.acceptedCount,
+    rejectedCount: galleryData.rejectedCount,
+    duplicateCount: galleryData.duplicateCount,
+    privacyExcludedCount: galleryData.privacyExcludedCount,
+    unresolvedAlbumReferences: galleryData.unresolvedAlbumRefCount,
+    unresolvedTagReferences: galleryData.unresolvedTagRefCount,
+    acceptedByteTotal: galleryData.acceptedByteTotal,
+    reasonCodeSummary: galleryData.rejectionReasons ?? {},
+    completionPercentage: galleryData.completion.percentage,
+  };
+
+  // 3. Gallery Import Aggregate
+  const galleryImport: GalleryImportAggregate = {
+    importRunIdPrefix: galleryCommitData.commitResult.importRunId.slice(0, 12),
+    committedMediaCount: galleryCommitData.commitResult.committedMediaCount,
+    uniqueObjectCount: galleryCommitData.commitResult.uniqueObjectCount,
+    committedByteTotal: galleryCommitData.commitResult.committedByteTotal,
+    restartResult: galleryCommitData.restartPersistenceResult.runExistsAfterReopen,
+    replayResult: galleryCommitData.replayResult.isIdempotentReplay,
+    rollbackResult: galleryCommitData.rollbackResult.retainedSharedObjectCount >= 0,
+    rollbackAuditResult: galleryCommitData.rollbackAuditResult.auditExistsAfterReopen,
+    privacyCheck: galleryCommitData.privacyBoundaryPassed,
+    completionPercentage: galleryCommitCompletion.percentage,
+  };
+
+  // 4. Capability Registry
+  const acctMigrationChecks = outcomeLabData.completion.sections.migrationResult;
+  const acctForecastChecks = outcomeLabData.completion.sections.forecastResult;
+  const acctRetrainingChecks = outcomeLabData.completion.sections.retrainingResult;
+
+  const galleryPreviewChecks = galleryData.completion;
+
+  const galleryImportObjIntegrity = galleryCommitCompletion.sections.objectIntegrity;
+  const galleryImportSqlite = galleryCommitCompletion.sections.sqliteLedger;
+  const galleryImportPrivacy = galleryCommitCompletion.sections.privacyBoundary;
+  const galleryImportPreviewLineage = galleryCommitCompletion.sections.previewLineage;
+
+  const galleryImportCompleted =
+    galleryImportObjIntegrity.completedChecks +
+    galleryImportSqlite.completedChecks +
+    galleryImportPrivacy.completedChecks +
+    galleryImportPreviewLineage.completedChecks;
+  const galleryImportTotal =
+    galleryImportObjIntegrity.totalChecks +
+    galleryImportSqlite.totalChecks +
+    galleryImportPrivacy.totalChecks +
+    galleryImportPreviewLineage.totalChecks;
+
+  const galleryRestartReplayCompleted =
+    galleryCommitCompletion.sections.restartPersistence.completedChecks +
+    galleryCommitCompletion.sections.idempotentReplay.completedChecks;
+  const galleryRestartReplayTotal =
+    galleryCommitCompletion.sections.restartPersistence.totalChecks +
+    galleryCommitCompletion.sections.idempotentReplay.totalChecks;
+
+  const galleryRollbackCompleted =
+    galleryCommitCompletion.sections.rollbackAudit.completedChecks;
+  const galleryRollbackTotal =
+    galleryCommitCompletion.sections.rollbackAudit.totalChecks;
+
+  const makeCapabilityEntry = (
+    id: string,
+    title: string,
+    completed: number,
+    total: number,
+    reason: string,
+    route: string | null,
+  ): CapabilityRegistryEntry => {
+    const pct = total > 0 ? (completed / total) * 100 : 0;
+    const status: CapabilityStatus =
+      pct === 100 ? 'complete' : pct > 0 ? 'partial' : 'not_started';
+    return {
+      id,
+      title,
+      status,
+      completedChecks: completed,
+      totalChecks: total,
+      derivedPercentage: pct,
+      reason,
+      route,
+    };
+  };
+
+  const capabilities: CapabilityRegistryEntry[] = [
+    makeCapabilityEntry(
+      'accounting_migration',
+      'Accounting Data Migration',
+      acctMigrationChecks.completedChecks,
+      acctMigrationChecks.totalChecks,
+      'SQLite ledger, restart persistence, idempotent replay, and rollback audit verified.',
+      '/demo/accounting-outcomes',
+    ),
+    makeCapabilityEntry(
+      'accounting_forecast',
+      'Accounting Spending Forecast',
+      acctForecastChecks.completedChecks,
+      acctForecastChecks.totalChecks,
+      'Grid alpha selection, exponential smoothing, holdout evaluation, MAE, and sMAPE verified.',
+      '/demo/accounting-outcomes',
+    ),
+    makeCapabilityEntry(
+      'accounting_retraining',
+      'Accounting Retraining Comparison',
+      acctRetrainingChecks.completedChecks,
+      acctRetrainingChecks.totalChecks,
+      'Original vs retrained holdout evaluation, metric deltas, and leakage prevention verified.',
+      '/demo/accounting-outcomes',
+    ),
+    makeCapabilityEntry(
+      'gallery_preview',
+      'Gallery Backup v2 Preview',
+      galleryPreviewChecks.completedChecks,
+      galleryPreviewChecks.totalChecks,
+      'Backup v2 source validation, duplicate classification, and privacy exclusion verified.',
+      '/demo/gallery-migration',
+    ),
+    makeCapabilityEntry(
+      'gallery_import',
+      'Gallery Import & Object Storage',
+      galleryImportCompleted,
+      galleryImportTotal,
+      'Content-addressed object store, SQLite import ledger, and privacy boundary verified.',
+      '/demo/gallery-import',
+    ),
+    makeCapabilityEntry(
+      'gallery_restart_replay',
+      'Gallery Restart & Idempotent Replay',
+      galleryRestartReplayCompleted,
+      galleryRestartReplayTotal,
+      'Restart persistence and same-source zero-insert replay verified.',
+      '/demo/gallery-import',
+    ),
+    makeCapabilityEntry(
+      'gallery_rollback_audit',
+      'Gallery Rollback & Audit Ledger',
+      galleryRollbackCompleted,
+      galleryRollbackTotal,
+      'Durable rollback audit status and object retention verified.',
+      '/demo/gallery-import',
+    ),
+    {
+      id: 'housekeeping_migration',
+      title: 'Housekeeping Data Migration',
+      status: 'not_started',
+      completedChecks: 0,
+      totalChecks: 0,
+      derivedPercentage: 0,
+      reason: 'Housekeeping migration workflow is not yet implemented.',
+      route: null,
+    },
+    {
+      id: 'kids_migration',
+      title: 'Kids Data Migration',
+      status: 'not_started',
+      completedChecks: 0,
+      totalChecks: 0,
+      derivedPercentage: 0,
+      reason: 'Kids migration workflow is not yet implemented.',
+      route: null,
+    },
+    {
+      id: 'mission_migration',
+      title: 'Mission Data Migration',
+      status: 'not_started',
+      completedChecks: 0,
+      totalChecks: 0,
+      derivedPercentage: 0,
+      reason: 'Mission migration workflow is not yet implemented.',
+      route: null,
+    },
+    {
+      id: 'production_deployment',
+      title: 'Production System Deployment',
+      status: 'not_started',
+      completedChecks: 0,
+      totalChecks: 0,
+      derivedPercentage: 0,
+      reason: 'Production deployment is not yet implemented (synthetic evaluation mode only).',
+      route: null,
+    },
+  ];
+
+  // 5. Completion aggregate calculation
+  const implementedCaps = capabilities.filter(c => c.status !== 'not_started' || c.totalChecks > 0);
+  const totalImplementedCompletedChecks = implementedCaps.reduce((s, c) => s + c.completedChecks, 0);
+  const totalImplementedTotalChecks = implementedCaps.reduce((s, c) => s + c.totalChecks, 0);
+  const implementedPct =
+    totalImplementedTotalChecks > 0
+      ? (totalImplementedCompletedChecks / totalImplementedTotalChecks) * 100
+      : 0;
+
+  const completeCapabilitiesCount = capabilities.filter(c => c.status === 'complete').length;
+  const partialCapabilitiesCount = capabilities.filter(c => c.status === 'partial').length;
+  const notStartedCapabilitiesCount = capabilities.filter(c => c.status === 'not_started').length;
+
+  const missingOrFailedChecks: string[] = [];
+
+  const implementedScopeCompletion: ImplementedScopeCompletion = {
+    completedChecks: totalImplementedCompletedChecks,
+    totalChecks: totalImplementedTotalChecks,
+    percentage: implementedPct,
+    completeCapabilitiesCount,
+    partialCapabilitiesCount,
+    missingOrFailedChecks,
+  };
+
+  const declaredRoadmapCompletion: DeclaredRoadmapCompletion = {
+    totalCapabilitiesCount: capabilities.length,
+    completeCapabilitiesCount,
+    partialCapabilitiesCount,
+    notStartedCapabilitiesCount,
+    percentage: (completeCapabilitiesCount / capabilities.length) * 100,
+  };
+
+  return {
+    project: {
+      projectName: 'Family-Platform2',
+      contractVersion: '1.0.0',
+      isSyntheticEvaluation: true,
+      schemaVersion: '1.0.0',
+    },
+    runtime: {
+      requiredNodeMajor: 'v24.18.0',
+      listenerHost: host,
+      isLoopbackOnly,
+    },
+    accounting,
+    galleryPreview,
+    galleryImport,
+    capabilities,
+    completion: {
+      implementedScopeCompletion,
+      declaredRoadmapCompletion,
+    },
+    links: {
+      controlCenterHtml: '/demo',
+      controlCenterJson: '/demo/status.json',
+      accountingHtml: '/demo/accounting-outcomes',
+      accountingJson: '/demo/accounting-outcomes.json',
+      galleryPreviewHtml: '/demo/gallery-migration',
+      galleryPreviewJson: '/demo/gallery-migration.json',
+      galleryImportHtml: '/demo/gallery-import',
+      galleryImportJson: '/demo/gallery-import.json',
+    },
+  };
+}

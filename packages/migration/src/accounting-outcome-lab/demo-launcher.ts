@@ -10,6 +10,8 @@ export interface AccountingOutcomeLabDemoLauncherInstance {
   readonly host: string;
   readonly port: number;
   readonly baseUrl: string;
+  readonly controlCenterHtmlUrl: string;
+  readonly controlCenterJsonUrl: string;
   readonly htmlUrl: string;
   readonly jsonUrl: string;
   readonly galleryHtmlUrl: string;
@@ -32,6 +34,8 @@ export async function startAccountingOutcomeLabDemoLauncher(
   const bound = await server.start();
 
   const baseUrl = `http://${bound.host}:${bound.port}`;
+  const controlCenterHtmlUrl = `${baseUrl}/demo`;
+  const controlCenterJsonUrl = `${baseUrl}/demo/status.json`;
   const htmlUrl = `${baseUrl}/demo/accounting-outcomes`;
   const jsonUrl = `${baseUrl}/demo/accounting-outcomes.json`;
   const galleryHtmlUrl = `${baseUrl}/demo/gallery-migration`;
@@ -40,8 +44,10 @@ export async function startAccountingOutcomeLabDemoLauncher(
   const galleryImportJsonUrl = `${baseUrl}/demo/gallery-import.json`;
 
   if (!options.silent) {
-    console.log('[Synthetic Evaluation] Accounting Outcome Lab Demo Server');
+    console.log('[Synthetic Evaluation] Family Migration Control Center Demo Server');
     console.log(`Server listening on loopback ${baseUrl}`);
+    console.log(`HTML Unified Control Center URL: ${controlCenterHtmlUrl}`);
+    console.log(`JSON Unified Status URL: ${controlCenterJsonUrl}`);
     console.log(`HTML Outcome Lab URL: ${htmlUrl}`);
     console.log(`JSON Outcome Lab URL: ${jsonUrl}`);
     console.log(`HTML Gallery Migration URL: ${galleryHtmlUrl}`);
@@ -54,6 +60,8 @@ export async function startAccountingOutcomeLabDemoLauncher(
     host: bound.host,
     port: bound.port,
     baseUrl,
+    controlCenterHtmlUrl,
+    controlCenterJsonUrl,
     htmlUrl,
     jsonUrl,
     galleryHtmlUrl,

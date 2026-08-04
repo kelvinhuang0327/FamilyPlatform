@@ -26,6 +26,11 @@ import {
 } from '../gallery-migration/index.js';
 import { syntheticGalleryBackupV2 } from '../../test/fixtures/synthetic-gallery-backup-v2.js';
 
+import {
+  computeUnifiedControlCenterResult,
+  renderUnifiedControlCenterHtml,
+} from '../unified-control-center/index.js';
+
 export interface OutcomeLabResult {
   readonly status: 'success';
   readonly isSyntheticEvaluation: true;
@@ -182,8 +187,36 @@ export function createOutcomeLabServer(
         completion: galleryCommitCompletion,
       });
 
+      const unifiedControlCenterResult = computeUnifiedControlCenterResult({
+        outcomeLabData,
+        galleryData,
+        galleryCommitData: galleryCommitData1,
+        galleryCommitCompletion,
+        host,
+        isLoopbackOnly: host === '127.0.0.1',
+      });
+      const unifiedControlCenterHtml = renderUnifiedControlCenterHtml(unifiedControlCenterResult);
+
       server = http.createServer((req, res) => {
         const url = new URL(req.url ?? '/', `http://${req.headers.host}`);
+
+        if (url.pathname === '/demo' || url.pathname === '/demo/') {
+          res.writeHead(200, {
+            'Content-Type': 'text/html; charset=utf-8',
+            'Cache-Control': 'no-store',
+          });
+          res.end(unifiedControlCenterHtml);
+          return;
+        }
+
+        if (url.pathname === '/demo/status.json') {
+          res.writeHead(200, {
+            'Content-Type': 'application/json; charset=utf-8',
+            'Cache-Control': 'no-store',
+          });
+          res.end(JSON.stringify(unifiedControlCenterResult, null, 2));
+          return;
+        }
 
         if (url.pathname === '/demo/accounting-outcomes') {
           res.writeHead(200, {
