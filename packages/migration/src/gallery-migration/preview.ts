@@ -9,6 +9,11 @@ import {
   type GalleryPhotoV2,
   type GalleryTagV2,
 } from '../family-platform-v2/gallery.js';
+import {
+  evaluateGalleryReferenceIntegrity,
+  type GalleryReferenceIntegrityResult,
+} from './reference-integrity.js';
+
 
 export interface GallerySectionCompletion {
   readonly completedChecks: number;
@@ -49,6 +54,7 @@ export interface GalleryMigrationPreviewResult {
   readonly completion: GalleryCompletionReport;
   readonly isReproducible: boolean;
   readonly isLoopbackOnly?: boolean;
+  readonly referenceIntegrityDetails?: GalleryReferenceIntegrityResult;
 }
 
 const isUnsafePath = (path: string): boolean => {
@@ -76,6 +82,7 @@ export function executeGalleryMigrationPreviewSinglePass(
   readonly albumCount: number;
   readonly tagCount: number;
   readonly privacyLeaksDetected: boolean;
+  readonly refIntegrityResult: GalleryReferenceIntegrityResult;
 } {
   const jsonString = typeof inputBackup === 'string' ? inputBackup : JSON.stringify(inputBackup);
   const sourceHash = sha256HexText(jsonString);
@@ -88,6 +95,7 @@ export function executeGalleryMigrationPreviewSinglePass(
     const rejectionReasons: Record<string, number> = {
       INVALID_BACKUP_VERSION: 1,
     };
+    const emptyRefResult = evaluateGalleryReferenceIntegrity([], [], []);
     return {
       envelopeResult,
       sourceHash,
@@ -104,6 +112,7 @@ export function executeGalleryMigrationPreviewSinglePass(
       albumCount: 0,
       tagCount: 0,
       privacyLeaksDetected: false,
+      refIntegrityResult: emptyRefResult,
     };
   }
 
@@ -113,15 +122,17 @@ export function executeGalleryMigrationPreviewSinglePass(
   const albums = Array.isArray(gallery.albums) ? (gallery.albums as GalleryAlbumV2[]) : [];
   const tags = Array.isArray(gallery.tags) ? (gallery.tags as GalleryTagV2[]) : [];
 
-  const albumIdsSet = new Set(albums.map(a => a.id).filter(Boolean));
-  const tagIdsSet = new Set(tags.map(t => t.id).filter(Boolean));
+  const refIntegrityResult = evaluateGalleryReferenceIntegrity(albums, tags, rawPhotos);
+  const unresolvedAlbumRefCount =
+    refIntegrityResult.unresolvedAlbumReferences.length + refIntegrityResult.duplicateAlbumIds.length;
+  const unresolvedTagRefCount =
+    refIntegrityResult.unresolvedTagReferences.length + refIntegrityResult.duplicateTagIds.length;
+
 
   let acceptedCount = 0;
   let rejectedCount = 0;
   let duplicateCount = 0;
   let privacyExcludedCount = 0;
-  let unresolvedAlbumRefCount = 0;
-  let unresolvedTagRefCount = 0;
   let acceptedByteTotal = 0;
   let privacyLeaksDetected = false;
 
@@ -226,22 +237,18 @@ export function executeGalleryMigrationPreviewSinglePass(
     }
 
     // 8. Album & Tag references
-    if (Array.isArray(photo.albumIds)) {
-      for (const albumId of photo.albumIds) {
-        if (!albumIdsSet.has(albumId)) {
-          unresolvedAlbumRefCount++;
-          addReason('UNRESOLVED_ALBUM_REFERENCE');
-        }
-      }
+    const photoAlbumUnresolvedCount = refIntegrityResult.unresolvedAlbumReferences.filter(
+      r => r.mediaId === photo.id,
+    ).length;
+    for (let i = 0; i < photoAlbumUnresolvedCount; i++) {
+      addReason('UNRESOLVED_ALBUM_REFERENCE');
     }
 
-    if (Array.isArray(photo.tagIds)) {
-      for (const tagId of photo.tagIds) {
-        if (!tagIdsSet.has(tagId)) {
-          unresolvedTagRefCount++;
-          addReason('UNRESOLVED_TAG_REFERENCE');
-        }
-      }
+    const photoTagUnresolvedCount = refIntegrityResult.unresolvedTagReferences.filter(
+      r => r.mediaId === photo.id,
+    ).length;
+    for (let i = 0; i < photoTagUnresolvedCount; i++) {
+      addReason('UNRESOLVED_TAG_REFERENCE');
     }
 
     // If photo reached here, it is accepted!
@@ -267,6 +274,7 @@ export function executeGalleryMigrationPreviewSinglePass(
     albumCount: albums.length,
     tagCount: tags.length,
     privacyLeaksDetected,
+    refIntegrityResult,
   };
 }
 
@@ -334,11 +342,11 @@ export function runGalleryMigrationPreview(
   const referenceIntegrity = computeSection([
     {
       name: 'album_references_resolved',
-      passed: pass1.unresolvedAlbumRefCount === 0,
+      passed: pass1.refIntegrityResult.albumReferencesResolved,
     },
     {
       name: 'tag_references_resolved',
-      passed: pass1.unresolvedTagRefCount === 0,
+      passed: pass1.refIntegrityResult.tagReferencesResolved,
     },
   ]);
 
@@ -427,5 +435,6 @@ export function runGalleryMigrationPreview(
     completion,
     isReproducible,
     isLoopbackOnly,
+    referenceIntegrityDetails: pass1.refIntegrityResult,
   };
 }

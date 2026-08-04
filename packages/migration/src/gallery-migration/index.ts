@@ -6,3 +6,4 @@ export * from './html-template.js';
 export * from './actual-result.js';
 export * from './completion.js';
 export * from './commit-html-template.js';
+export * from './reference-integrity.js';

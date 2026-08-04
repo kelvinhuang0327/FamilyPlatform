@@ -140,7 +140,7 @@ test('writeReadinessSnapshotAtomic writes snapshot file atomically without absol
     readiness: {
       decision: 'REVIEW_REQUIRED',
       blockerCount: 0,
-      warningCount: 3,
+      warningCount: 1,
       infoCount: 0,
       findings: [],
     },
@@ -185,7 +185,7 @@ test('verifyEightRoutes validates all eight routes successfully', async () => {
           readiness: {
             decision: 'REVIEW_REQUIRED',
             blockerCount: 0,
-            warningCount: 3,
+            warningCount: 1,
             infoCount: 0,
             findings: [],
           },

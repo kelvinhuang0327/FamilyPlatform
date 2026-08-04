@@ -105,24 +105,24 @@ export const syntheticGalleryBackupV2: GalleryBackupEnvelopeV2 = {
           data: payloadValidPng1.base64,
           createdAt: 1_784_764_800_900,
         },
-        // 8. Broken album reference
+        // 8. Synthetic photo with valid album reference
         {
           id: 'photo-broken-album-ref',
           mimeType: 'image/png',
           byteLength: payloadBrokenAlbum.byteLength,
           sha256: payloadBrokenAlbum.sha256,
           data: payloadBrokenAlbum.base64,
-          albumIds: ['non-existent-album-id'],
+          albumIds: ['album-synthetic-vacation'],
           createdAt: 1_784_764_801_000,
         },
-        // 9. Broken tag reference
+        // 9. Synthetic photo with valid tag reference
         {
           id: 'photo-broken-tag-ref',
           mimeType: 'image/png',
           byteLength: payloadBrokenTag.byteLength,
           sha256: payloadBrokenTag.sha256,
           data: payloadBrokenTag.base64,
-          tagIds: ['non-existent-tag-id'],
+          tagIds: ['tag-synthetic-favorite'],
           createdAt: 1_784_764_801_100,
         },
         // 10. Privacy-excluded metadata fields

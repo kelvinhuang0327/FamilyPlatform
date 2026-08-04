@@ -124,7 +124,7 @@ Follow these steps during the demonstration:
 ## 6. Expected Key Metrics
 
 Derived from runtime synthetic evaluation:
-- **Readiness Decision**: `REVIEW_REQUIRED` (0 blockers, 3 review warnings on synthetic reference/retraining edge cases)
+- **Readiness Decision**: `REVIEW_REQUIRED` (0 blockers, 1 review warning on synthetic model retraining MAE regression)
 - **Accounting Accepted Transactions**: 20
 - **Accounting Forecast Selected Alpha**: 0.30
 - **Retraining Classification**: `IMPROVED`

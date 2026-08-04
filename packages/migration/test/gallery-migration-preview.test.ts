@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import { deepStrictEqual, equal, match, notEqual, ok } from 'node:assert';
 import { describe, test } from 'node:test';
 import {
@@ -64,16 +65,48 @@ describe('Gallery Migration Preview', () => {
     ok((preview.rejectionReasons.DUPLICATE_CONTENT_HASH ?? 0) >= 1);
   });
 
-  test('10. broken album reference', () => {
-    const preview = runGalleryMigrationPreview(syntheticGalleryBackupV2);
+  test('10. broken album reference on invalid input', () => {
+    const badBackup = structuredClone(syntheticGalleryBackupV2);
+    const buf = Buffer.from('synthetic-image-payload-bad-album-test', 'utf8');
+    const sha256 = createHash('sha256').update(buf).digest('hex');
+    badBackup.domains.gallery.photos.push({
+      id: 'photo-bad-album',
+      mimeType: 'image/png',
+      byteLength: buf.length,
+      sha256,
+      data: buf.toString('base64'),
+      albumIds: ['non-existent-album-id'],
+    } as any);
+
+    const preview = runGalleryMigrationPreview(badBackup);
     ok(preview.unresolvedAlbumRefCount >= 1);
     ok((preview.rejectionReasons.UNRESOLVED_ALBUM_REFERENCE ?? 0) >= 1);
   });
 
-  test('11. broken tag reference', () => {
-    const preview = runGalleryMigrationPreview(syntheticGalleryBackupV2);
+  test('11. broken tag reference on invalid input', () => {
+    const badBackup = structuredClone(syntheticGalleryBackupV2);
+    const buf = Buffer.from('synthetic-image-payload-bad-tag-test', 'utf8');
+    const sha256 = createHash('sha256').update(buf).digest('hex');
+    badBackup.domains.gallery.photos.push({
+      id: 'photo-bad-tag',
+      mimeType: 'image/png',
+      byteLength: buf.length,
+      sha256,
+      data: buf.toString('base64'),
+      tagIds: ['non-existent-tag-id'],
+    } as any);
+
+    const preview = runGalleryMigrationPreview(badBackup);
     ok(preview.unresolvedTagRefCount >= 1);
     ok((preview.rejectionReasons.UNRESOLVED_TAG_REFERENCE ?? 0) >= 1);
+  });
+
+  test('10b. syntheticGalleryBackupV2 resolves all album and tag references', () => {
+    const preview = runGalleryMigrationPreview(syntheticGalleryBackupV2);
+    equal(preview.unresolvedAlbumRefCount, 0);
+    equal(preview.unresolvedTagRefCount, 0);
+    equal(preview.completion.sections.referenceIntegrity.completedChecks, 2);
+    equal(preview.completion.sections.referenceIntegrity.failedCheckNames.length, 0);
   });
 
   test('12. privacy-field exclusion and redaction', () => {
