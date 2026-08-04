@@ -14,6 +14,8 @@ export interface AccountingOutcomeLabDemoLauncherInstance {
   readonly jsonUrl: string;
   readonly galleryHtmlUrl: string;
   readonly galleryJsonUrl: string;
+  readonly galleryImportHtmlUrl: string;
+  readonly galleryImportJsonUrl: string;
   stop(): Promise<void>;
 }
 
@@ -34,6 +36,8 @@ export async function startAccountingOutcomeLabDemoLauncher(
   const jsonUrl = `${baseUrl}/demo/accounting-outcomes.json`;
   const galleryHtmlUrl = `${baseUrl}/demo/gallery-migration`;
   const galleryJsonUrl = `${baseUrl}/demo/gallery-migration.json`;
+  const galleryImportHtmlUrl = `${baseUrl}/demo/gallery-import`;
+  const galleryImportJsonUrl = `${baseUrl}/demo/gallery-import.json`;
 
   if (!options.silent) {
     console.log('[Synthetic Evaluation] Accounting Outcome Lab Demo Server');
@@ -42,6 +46,8 @@ export async function startAccountingOutcomeLabDemoLauncher(
     console.log(`JSON Outcome Lab URL: ${jsonUrl}`);
     console.log(`HTML Gallery Migration URL: ${galleryHtmlUrl}`);
     console.log(`JSON Gallery Migration URL: ${galleryJsonUrl}`);
+    console.log(`HTML Gallery Import URL: ${galleryImportHtmlUrl}`);
+    console.log(`JSON Gallery Import URL: ${galleryImportJsonUrl}`);
   }
 
   return {
@@ -52,6 +58,8 @@ export async function startAccountingOutcomeLabDemoLauncher(
     jsonUrl,
     galleryHtmlUrl,
     galleryJsonUrl,
+    galleryImportHtmlUrl,
+    galleryImportJsonUrl,
     stop: async () => {
       await server.stop();
     },

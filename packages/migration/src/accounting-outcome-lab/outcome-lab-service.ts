@@ -19,6 +19,11 @@ import {
   type RetrainingComparisonResult,
 } from './retraining.js';
 import { runGalleryMigrationPreview, renderGalleryMigrationHtml } from '../gallery-migration/index.js';
+import {
+  executeSyntheticGalleryMigrationCommitWorkflow,
+  computeGalleryCommitCompletion,
+  renderGalleryImportCommitHtml,
+} from '../gallery-migration/index.js';
 import { syntheticGalleryBackupV2 } from '../../test/fixtures/synthetic-gallery-backup-v2.js';
 
 export interface OutcomeLabResult {
@@ -159,6 +164,24 @@ export function createOutcomeLabServer(
       const galleryData = runGalleryMigrationPreview(syntheticGalleryBackupV2, host === '127.0.0.1');
       const galleryHtml = renderGalleryMigrationHtml(galleryData);
 
+      const galleryCommitData1 = executeSyntheticGalleryMigrationCommitWorkflow();
+      const galleryCommitData2 = executeSyntheticGalleryMigrationCommitWorkflow();
+      const isGalleryCommitReproducible =
+        galleryCommitData1.sourceHash === galleryCommitData2.sourceHash &&
+        galleryCommitData1.commitResult.importRunId === galleryCommitData2.commitResult.importRunId &&
+        galleryCommitData1.commitResult.committedMediaCount === galleryCommitData2.commitResult.committedMediaCount &&
+        galleryCommitData1.commitResult.committedByteTotal === galleryCommitData2.commitResult.committedByteTotal;
+
+      const galleryCommitCompletion = computeGalleryCommitCompletion({
+        workflowResult: galleryCommitData1,
+        isReproducible: isGalleryCommitReproducible,
+        isLoopbackOnly: host === '127.0.0.1',
+      });
+      const galleryCommitHtml = renderGalleryImportCommitHtml({
+        workflowResult: galleryCommitData1,
+        completion: galleryCommitCompletion,
+      });
+
       server = http.createServer((req, res) => {
         const url = new URL(req.url ?? '/', `http://${req.headers.host}`);
 
@@ -196,6 +219,43 @@ export function createOutcomeLabServer(
             'Cache-Control': 'no-store',
           });
           const jsonPayload = JSON.stringify(galleryData, null, 2);
+          res.end(jsonPayload);
+          return;
+        }
+
+        if (url.pathname === '/demo/gallery-import') {
+          res.writeHead(200, {
+            'Content-Type': 'text/html; charset=utf-8',
+            'Cache-Control': 'no-store',
+          });
+          res.end(galleryCommitHtml);
+          return;
+        }
+
+        if (url.pathname === '/demo/gallery-import.json') {
+          res.writeHead(200, {
+            'Content-Type': 'application/json; charset=utf-8',
+            'Cache-Control': 'no-store',
+          });
+          const jsonPayload = JSON.stringify(
+            {
+              status: 'success',
+              isSyntheticEvaluation: true,
+              sourceHash: galleryCommitData1.sourceHash,
+              previewResult: galleryCommitData1.previewResult,
+              commitResult: galleryCommitData1.commitResult,
+              restartPersistenceResult: galleryCommitData1.restartPersistenceResult,
+              replayResult: galleryCommitData1.replayResult,
+              rollbackResult: galleryCommitData1.rollbackResult,
+              rollbackAuditResult: galleryCommitData1.rollbackAuditResult,
+              privacyBoundaryPassed: galleryCommitData1.privacyBoundaryPassed,
+              completion: galleryCommitCompletion,
+              isReproducible: isGalleryCommitReproducible,
+              isLoopbackOnly: host === '127.0.0.1',
+            },
+            null,
+            2,
+          );
           res.end(jsonPayload);
           return;
         }
