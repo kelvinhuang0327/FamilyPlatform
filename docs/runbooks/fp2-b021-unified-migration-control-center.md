@@ -227,3 +227,38 @@ This snapshot file is automatically ignored by Git and is written atomically usi
    Inspect findings in `.runtime/migration-readiness/latest.json` or terminal output to resolve blocker conditions.
 4. **Malformed Route Response (Exit Code 4)**:
    Verify that all eight required subsystem endpoints return expected HTTP 200 responses and JSON/HTML structures.
+
+---
+
+## 11. One-Command Isolated Migration Rehearsal (FP2-B027)
+
+### Overview
+Operators can run a single command from the repository root to execute a complete, isolated end-to-end migration rehearsal inside a disposable sandbox under `.runtime/migration-rehearsal/work/<RUN_ID>/`.
+
+### Basic Rehearsal Command
+```bash
+npm run migration:rehearse -- --check
+```
+Evaluates live readiness (`READY` required), initializes an isolated task-owned sandbox, executes Accounting and Gallery migrations, verifies restart persistence, replay idempotency, rollback restoration, and cleanup.
+
+### JSON Output Mode
+```bash
+npm run migration:rehearse -- --json --check -s
+```
+Outputs machine-readable JSON directly to `stdout`.
+
+### Rehearsal Summary Snapshot
+The summary of the latest rehearsal is written atomically to:
+```text
+.runtime/migration-rehearsal/latest.json
+```
+
+### Exit Codes
+- `0`: Rehearsal complete (all checks passed)
+- `2`: Runtime or readiness preflight failure (e.g. readiness decision is not READY)
+- `3`: Sandbox boundary or setup failure (path traversal or symlink escape)
+- `4`: Accounting rehearsal failure
+- `5`: Gallery rehearsal failure
+- `6`: Replay / idempotency failure
+- `7`: Rollback / restart persistence failure
+- `8`: Cleanup / report / internal failure

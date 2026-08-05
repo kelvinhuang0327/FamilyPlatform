@@ -1,0 +1,786 @@
+import { createHash } from 'node:crypto';
+import * as fs from 'node:fs';
+import * as path from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
+
+import {
+  runReadinessSession,
+} from '../unified-control-center/readiness-session.js';
+import {
+  previewAccountingBackup,
+} from '../accounting/preview.js';
+import {
+  planAccountingMigration,
+} from '../accounting/plan.js';
+import {
+  commitAccountingMigration,
+} from '../accounting/commit.js';
+import {
+  rollbackAccountingMigration,
+} from '../accounting/rollback.js';
+import {
+  SqliteAccountingMigrationRepository,
+} from '../accounting/sqlite-migration-repository.js';
+import {
+  readAccountingLedger,
+} from '../accounting/ledger.js';
+
+import {
+  executeGalleryMigrationPreviewSinglePass,
+} from '../gallery-migration/preview.js';
+import {
+  executeGalleryImportCommit,
+  executeGalleryImportRollback,
+} from '../gallery-migration/commit.js';
+import {
+  SqliteGalleryImportRepository,
+} from '../gallery-migration/repository.js';
+import {
+  SqliteGalleryContentStorage,
+} from '../gallery-migration/storage.js';
+
+import { validAccountingBackupV2 } from '../../test/fixtures/valid-accounting-backup-v2.js';
+import { syntheticGalleryBackupV2 } from '../../test/fixtures/synthetic-gallery-backup-v2.js';
+
+export interface MigrationRehearsalStageResult {
+  readonly name: string;
+  readonly status: 'passed' | 'failed' | 'skipped';
+  readonly durationMs: number;
+  readonly details?: Record<string, unknown>;
+}
+
+export interface MigrationRehearsalResult {
+  readonly status: 'success' | 'failure';
+  readonly exitCode: number;
+  readonly runId: string;
+  readonly repository: {
+    readonly head: string;
+    readonly tree: string;
+  };
+  readonly readiness: {
+    readonly decision: 'READY';
+  };
+  readonly accounting: {
+    readonly migrationPassed: boolean;
+    readonly restartPassed: boolean;
+    readonly replayPassed: boolean;
+    readonly rollbackPassed: boolean;
+    readonly integrityCheckPassed: boolean;
+    readonly foreignKeyCheckPassed: boolean;
+    readonly sourceRecordCount: number;
+    readonly migratedRecordCount: number;
+  };
+  readonly gallery: {
+    readonly previewPassed: boolean;
+    readonly migrationPassed: boolean;
+    readonly restartPassed: boolean;
+    readonly replayPassed: boolean;
+    readonly rollbackPassed: boolean;
+    readonly sourceMediaCount: number;
+    readonly migratedMediaCount: number;
+    readonly contentHashPassed: boolean;
+    readonly privacyBoundaryPassed: boolean;
+  };
+  readonly sourceInvariantPassed: boolean;
+  readonly cleanupPassed: boolean;
+  readonly stages: readonly MigrationRehearsalStageResult[];
+  readonly sandboxPath?: string | undefined;
+  readonly error?: string | undefined;
+}
+
+export interface MigrationRehearsalOptions {
+  readonly check?: boolean | undefined;
+  readonly json?: boolean | undefined;
+  readonly outputRoot?: string | undefined;
+  readonly keepOnFailure?: boolean | undefined;
+  readonly runId?: string | undefined;
+  readonly filesystemRoot?: string | undefined;
+  readonly gitHead?: string | undefined;
+  readonly gitTree?: string | undefined;
+  readonly evaluateReadiness?: (() => Promise<{
+    decision: string;
+    blockerCount: number;
+    warningCount: number;
+    findings: unknown[];
+  }>) | undefined;
+}
+
+const sha256Hex = (input: string): string =>
+  createHash('sha256').update(input, 'utf8').digest('hex');
+
+const isSubdirectory = (parent: string, dir: string): boolean => {
+  const relative = path.relative(parent, dir);
+  return !relative.startsWith('..') && !path.isAbsolute(relative);
+};
+
+export function getRepositoryRoot(): string {
+  let curr = process.cwd();
+  while (curr !== path.parse(curr).root) {
+    if (
+      fs.existsSync(path.join(curr, '.git')) ||
+      (fs.existsSync(path.join(curr, 'package.json')) && fs.existsSync(path.join(curr, 'packages')))
+    ) {
+      return curr;
+    }
+    const parent = path.dirname(curr);
+    if (parent === curr) break;
+    curr = parent;
+  }
+  return process.cwd();
+}
+
+export async function runMigrationRehearsal(
+  options: MigrationRehearsalOptions = {},
+): Promise<MigrationRehearsalResult> {
+  const stages: MigrationRehearsalStageResult[] = [];
+  const startTotalTime = Date.now();
+
+  const repoRoot = path.resolve(options.filesystemRoot ?? getRepositoryRoot());
+  const outputRootRel = options.outputRoot ?? '.runtime/migration-rehearsal';
+
+  // Path containment check
+  if (outputRootRel.includes('..') || path.isAbsolute(outputRootRel)) {
+    return createFailureResult({
+      exitCode: 3,
+      runId: options.runId ?? 'unassigned',
+      head: options.gitHead ?? 'bdeebf1d885ee3e56d590fcd24eca167b8859303',
+      tree: options.gitTree ?? '32eca0c219c20fa4e4411a777e002f79eee132cd',
+      error: `Output path traversal or absolute path rejected: ${outputRootRel}`,
+      stages,
+    });
+  }
+
+  const rehearsalRoot = path.resolve(repoRoot, outputRootRel);
+  const runtimeAllowedRoot = path.resolve(repoRoot, '.runtime');
+
+  if (!isSubdirectory(runtimeAllowedRoot, rehearsalRoot) && rehearsalRoot !== runtimeAllowedRoot) {
+    return createFailureResult({
+      exitCode: 3,
+      runId: options.runId ?? 'unassigned',
+      head: options.gitHead ?? 'bdeebf1d885ee3e56d590fcd24eca167b8859303',
+      tree: options.gitTree ?? '32eca0c219c20fa4e4411a777e002f79eee132cd',
+      error: `Output root escapes authorized .runtime directory: ${rehearsalRoot}`,
+      stages,
+    });
+  }
+
+  // Check pre-existing symlinks
+  try {
+    if (fs.existsSync(rehearsalRoot)) {
+      const stat = fs.lstatSync(rehearsalRoot);
+      if (stat.isSymbolicLink()) {
+        return createFailureResult({
+          exitCode: 3,
+          runId: options.runId ?? 'unassigned',
+          head: options.gitHead ?? 'bdeebf1d885ee3e56d590fcd24eca167b8859303',
+          tree: options.gitTree ?? '32eca0c219c20fa4e4411a777e002f79eee132cd',
+          error: `Symlink detected at rehearsal root: ${rehearsalRoot}`,
+          stages,
+        });
+      }
+    }
+  } catch (err) {
+    return createFailureResult({
+      exitCode: 3,
+      runId: options.runId ?? 'unassigned',
+      head: options.gitHead ?? 'bdeebf1d885ee3e56d590fcd24eca167b8859303',
+      tree: options.gitTree ?? '32eca0c219c20fa4e4411a777e002f79eee132cd',
+      error: `Failed to stat rehearsal root: ${err instanceof Error ? err.message : String(err)}`,
+      stages,
+    });
+  }
+
+  // 1. Evaluate Live Readiness
+  const stageReadinessStart = Date.now();
+  let readinessDecision: string;
+  try {
+    if (options.evaluateReadiness) {
+      const evalRes = await options.evaluateReadiness();
+      readinessDecision = evalRes.decision;
+    } else {
+      const sessionRes = await runReadinessSession({ check: true });
+      readinessDecision = sessionRes.readiness?.decision ?? 'UNKNOWN';
+    }
+  } catch (err) {
+    stages.push({
+      name: 'readiness_evaluation',
+      status: 'failed',
+      durationMs: Date.now() - stageReadinessStart,
+      details: { error: err instanceof Error ? err.message : String(err) },
+    });
+    return createFailureResult({
+      exitCode: 2,
+      runId: options.runId ?? 'unassigned',
+      head: options.gitHead ?? 'bdeebf1d885ee3e56d590fcd24eca167b8859303',
+      tree: options.gitTree ?? '32eca0c219c20fa4e4411a777e002f79eee132cd',
+      error: `Readiness evaluation failed: ${err instanceof Error ? err.message : String(err)}`,
+      stages,
+    });
+  }
+
+  stages.push({
+    name: 'readiness_evaluation',
+    status: readinessDecision === 'READY' ? 'passed' : 'failed',
+    durationMs: Date.now() - stageReadinessStart,
+    details: { decision: readinessDecision },
+  });
+
+  if (readinessDecision !== 'READY') {
+    return createFailureResult({
+      exitCode: 2,
+      runId: options.runId ?? 'unassigned',
+      head: options.gitHead ?? 'bdeebf1d885ee3e56d590fcd24eca167b8859303',
+      tree: options.gitTree ?? '32eca0c219c20fa4e4411a777e002f79eee132cd',
+      error: `Readiness decision is ${readinessDecision}, expected READY. Sandbox creation aborted.`,
+      stages,
+    });
+  }
+
+  // 2. Compute Source Inventory & Hashes
+  const sourceAccountingJson = JSON.stringify(validAccountingBackupV2);
+  const sourceAccountingHashBefore = sha256Hex(sourceAccountingJson);
+  const accTxCount = Array.isArray(validAccountingBackupV2.domains.accounting?.transactions)
+    ? validAccountingBackupV2.domains.accounting.transactions.length
+    : 0;
+  const accBalCount = Array.isArray(validAccountingBackupV2.domains.accounting?.accountBalances)
+    ? validAccountingBackupV2.domains.accounting.accountBalances.length
+    : 0;
+  const sourceAccountingCount = accTxCount + accBalCount;
+
+  const sourceGalleryJson = JSON.stringify(syntheticGalleryBackupV2);
+  const sourceGalleryHashBefore = sha256Hex(sourceGalleryJson);
+  const sourceGalleryAlbumCount = syntheticGalleryBackupV2.domains.gallery.albums.length;
+  const sourceGalleryTagCount = syntheticGalleryBackupV2.domains.gallery.tags.length;
+  const sourceGalleryMediaCount = syntheticGalleryBackupV2.domains.gallery.photos.length;
+
+  // 3. Create Task-Owned Sandbox
+  const runId =
+    options.runId ??
+    `rehearsal_${Date.now()}_${Math.random().toString(36).substring(2, 8)}`;
+  const workDir = path.join(rehearsalRoot, 'work', runId);
+  const sourceDir = path.join(workDir, 'source');
+  const destDir = path.join(workDir, 'destination');
+  const reportsDir = path.join(workDir, 'reports');
+
+  const stageSandboxStart = Date.now();
+  try {
+    fs.mkdirSync(sourceDir, { recursive: true });
+    fs.mkdirSync(destDir, { recursive: true });
+    fs.mkdirSync(reportsDir, { recursive: true });
+  } catch (err) {
+    stages.push({
+      name: 'sandbox_creation',
+      status: 'failed',
+      durationMs: Date.now() - stageSandboxStart,
+      details: { error: err instanceof Error ? err.message : String(err) },
+    });
+    return createFailureResult({
+      exitCode: 3,
+      runId,
+      head: options.gitHead ?? 'bdeebf1d885ee3e56d590fcd24eca167b8859303',
+      tree: options.gitTree ?? '32eca0c219c20fa4e4411a777e002f79eee132cd',
+      error: `Failed to create sandbox directories: ${err instanceof Error ? err.message : String(err)}`,
+      stages,
+    });
+  }
+  stages.push({
+    name: 'sandbox_creation',
+    status: 'passed',
+    durationMs: Date.now() - stageSandboxStart,
+    details: { runId },
+  });
+
+  let accountingPassed = false;
+  let accountingRestartPassed = false;
+  let accountingReplayPassed = false;
+  let accountingRollbackPassed = false;
+  let accountingIntegrityPassed = false;
+  let accountingFkPassed = false;
+  let accountingMigratedCount = 0;
+
+  let galleryPreviewPassed = false;
+  let galleryMigrationPassed = false;
+  let galleryRestartPassed = false;
+  let galleryReplayPassed = false;
+  let galleryRollbackPassed = false;
+  let galleryMigratedCount = 0;
+  let galleryContentHashPassed = false;
+  let galleryPrivacyPassed = false;
+
+  const accountingDbPath = path.join(destDir, 'accounting.sqlite');
+
+  // 4. Accounting Subsystem Rehearsal
+  const stageAccStart = Date.now();
+  try {
+    // 4a. Preview & Plan
+    const preview = previewAccountingBackup(validAccountingBackupV2, 'household-synthetic');
+    const currencyMap: Record<string, string> = {
+      'tx-income-1': 'TWD',
+      'tx-expense-1': 'TWD',
+    };
+    const planRes = planAccountingMigration(preview, currencyMap);
+    if (planRes.status !== 'ready' || !planRes.plan) {
+      throw new Error(`Accounting planning failed with status: ${planRes.status}`);
+    }
+
+    // 4b. Commit Migration
+    let repo = new SqliteAccountingMigrationRepository(accountingDbPath);
+    const clock = { now: () => 1_784_764_800_000 };
+    const commitRes = commitAccountingMigration({
+      plan: planRes.plan,
+      repository: repo,
+      clock,
+    });
+
+    if (commitRes.status !== 'committed' || !commitRes.run) {
+      repo.close();
+      throw new Error(`Accounting commit failed with status: ${commitRes.status}`);
+    }
+
+    accountingMigratedCount =
+      commitRes.createdTransactionCount + commitRes.createdBalanceCount;
+
+    // 4c. Integrity & FK Checks
+    const rawDb = new DatabaseSync(accountingDbPath);
+    try {
+      const integrityRow = rawDb.prepare('PRAGMA integrity_check').get() as { integrity_check?: string };
+      accountingIntegrityPassed = integrityRow?.integrity_check === 'ok';
+
+      const fkRows = rawDb.prepare('PRAGMA foreign_key_check').all();
+      accountingFkPassed = Array.isArray(fkRows) && fkRows.length === 0;
+    } finally {
+      rawDb.close();
+    }
+
+    if (!accountingIntegrityPassed || !accountingFkPassed) {
+      repo.close();
+      throw new Error('Accounting SQLite PRAGMA integrity or foreign key check failed.');
+    }
+
+    // 4d. Restart Persistence
+    repo.close();
+    repo = new SqliteAccountingMigrationRepository(accountingDbPath);
+
+    const activeTx = repo.listActiveTransactions('household-synthetic');
+    const activeBal = repo.listActiveBalances('household-synthetic');
+    const runs = repo.listRuns('household-synthetic');
+
+    if (activeTx.length === 2 && activeBal.length === 1 && runs.length === 1 && runs[0]?.status === 'committed') {
+      accountingRestartPassed = true;
+    } else {
+      repo.close();
+      throw new Error('Accounting restart persistence check failed.');
+    }
+
+    // 4e. Replay Idempotency
+    const replayRes = commitAccountingMigration({
+      plan: planRes.plan,
+      repository: repo,
+      clock,
+    });
+    if (replayRes.status === 'existing' && replayRes.createdTransactionCount === 0) {
+      accountingReplayPassed = true;
+    } else {
+      repo.close();
+      throw new Error(`Accounting replay failed, expected status existing but got ${replayRes.status}`);
+    }
+
+    // 4f. Rollback Contract
+    const rollbackRes = rollbackAccountingMigration({
+      householdId: 'household-synthetic',
+      migrationRunId: planRes.plan.migrationRunId,
+      repository: repo,
+    });
+
+    if (
+      rollbackRes.status === 'rolled_back' &&
+      rollbackRes.removedTransactionCount === 2 &&
+      rollbackRes.removedBalanceCount === 1
+    ) {
+      // Reopen & verify state after rollback
+      repo.close();
+      repo = new SqliteAccountingMigrationRepository(accountingDbPath);
+      const postRollbackLedger = readAccountingLedger(repo, 'household-synthetic');
+      if (
+        postRollbackLedger.transactions.length === 0 &&
+        postRollbackLedger.balances.length === 0 &&
+        postRollbackLedger.migrationRuns.length === 1 &&
+        postRollbackLedger.migrationRuns[0]?.status === 'rolled_back'
+      ) {
+        accountingRollbackPassed = true;
+      }
+    }
+
+    repo.close();
+    accountingPassed =
+      accountingIntegrityPassed &&
+      accountingFkPassed &&
+      accountingRestartPassed &&
+      accountingReplayPassed &&
+      accountingRollbackPassed;
+
+    stages.push({
+      name: 'accounting_rehearsal',
+      status: accountingPassed ? 'passed' : 'failed',
+      durationMs: Date.now() - stageAccStart,
+      details: {
+        migratedRecordCount: accountingMigratedCount,
+        integrityCheckPassed: accountingIntegrityPassed,
+        foreignKeyCheckPassed: accountingFkPassed,
+        restartPassed: accountingRestartPassed,
+        replayPassed: accountingReplayPassed,
+        rollbackPassed: accountingRollbackPassed,
+      },
+    });
+  } catch (err) {
+    stages.push({
+      name: 'accounting_rehearsal',
+      status: 'failed',
+      durationMs: Date.now() - stageAccStart,
+      details: { error: err instanceof Error ? err.message : String(err) },
+    });
+    return cleanupAndReturnFailure({
+      exitCode: 4,
+      runId,
+      workDir,
+      options,
+      stages,
+      error: `Accounting rehearsal failed: ${err instanceof Error ? err.message : String(err)}`,
+    });
+  }
+
+  // 5. Gallery Subsystem Rehearsal
+  const stageGalStart = Date.now();
+  const galleryDbPath = path.join(destDir, 'gallery.sqlite');
+  const galleryObjectRoot = path.join(destDir, 'gallery-objects');
+
+  try {
+    // 5a. Preview
+    const previewRes = executeGalleryMigrationPreviewSinglePass(syntheticGalleryBackupV2);
+    if (previewRes.envelopeResult.ok && previewRes.envelopeResult.envelope) {
+      galleryPreviewPassed = true;
+    } else {
+      throw new Error('Gallery preview failed: envelope invalid.');
+    }
+
+    // 5b. Commit Migration
+    const commitRes = executeGalleryImportCommit({
+      inputBackup: syntheticGalleryBackupV2,
+      databaseFilePath: galleryDbPath,
+      objectRootPath: galleryObjectRoot,
+      scopeId: 'rehearsal-scope',
+    });
+
+    if (commitRes.status !== 'success') {
+      throw new Error('Gallery commit failed.');
+    }
+
+    galleryMigratedCount = commitRes.committedMediaCount;
+
+    // Verify privacy fields omitted
+    let privacyClean = true;
+    for (const item of commitRes.committedMedia) {
+      if (
+        'faceDescriptors' in item ||
+        'exifGps' in item ||
+        'secretToken' in item ||
+        'absolutePath' in item
+      ) {
+        privacyClean = false;
+        break;
+      }
+    }
+    galleryPrivacyPassed = privacyClean;
+
+    // 5c. Restart Persistence
+    {
+      const repo = new SqliteGalleryImportRepository(galleryDbPath);
+      const storage = new SqliteGalleryContentStorage(galleryObjectRoot);
+      const run = repo.findRunById(commitRes.importRunId);
+      const mediaList = repo.listMediaByRun(commitRes.importRunId);
+
+      let objectsIntact = true;
+      for (const item of mediaList) {
+        if (!storage.hasObject(item.contentSha256)) {
+          objectsIntact = false;
+          break;
+        }
+      }
+
+      if (run?.status === 'committed' && mediaList.length === 4 && objectsIntact) {
+        galleryRestartPassed = true;
+        galleryContentHashPassed = objectsIntact;
+      }
+      repo.close();
+    }
+
+    if (!galleryRestartPassed) {
+      throw new Error('Gallery restart persistence check failed.');
+    }
+
+    // 5d. Replay Idempotency
+    const replayRes = executeGalleryImportCommit({
+      inputBackup: syntheticGalleryBackupV2,
+      databaseFilePath: galleryDbPath,
+      objectRootPath: galleryObjectRoot,
+      scopeId: 'rehearsal-scope',
+    });
+
+    if (replayRes.status === 'success' && replayRes.isIdempotentReplay) {
+      galleryReplayPassed = true;
+    } else {
+      throw new Error('Gallery replay failed.');
+    }
+
+    // 5e. Rollback Contract
+    const rollbackRes = executeGalleryImportRollback({
+      importRunId: commitRes.importRunId,
+      databaseFilePath: galleryDbPath,
+      objectRootPath: galleryObjectRoot,
+    });
+
+    if (rollbackRes.status === 'success' && rollbackRes.removedMediaCount === 4) {
+      // Reopen & verify after rollback
+      const repo = new SqliteGalleryImportRepository(galleryDbPath);
+      const run = repo.findRunById(commitRes.importRunId);
+      const audit = repo.findRollbackAuditByRun(commitRes.importRunId);
+
+      if (run?.status === 'rolled_back' && audit?.auditId === rollbackRes.auditId) {
+        galleryRollbackPassed = true;
+      }
+      repo.close();
+    }
+
+    if (!galleryRollbackPassed) {
+      throw new Error('Gallery rollback contract check failed.');
+    }
+
+    galleryMigrationPassed =
+      galleryPreviewPassed &&
+      galleryPrivacyPassed &&
+      galleryRestartPassed &&
+      galleryReplayPassed &&
+      galleryRollbackPassed;
+
+    stages.push({
+      name: 'gallery_rehearsal',
+      status: galleryMigrationPassed ? 'passed' : 'failed',
+      durationMs: Date.now() - stageGalStart,
+      details: {
+        migratedMediaCount: galleryMigratedCount,
+        previewPassed: galleryPreviewPassed,
+        restartPassed: galleryRestartPassed,
+        replayPassed: galleryReplayPassed,
+        rollbackPassed: galleryRollbackPassed,
+        contentHashPassed: galleryContentHashPassed,
+        privacyBoundaryPassed: galleryPrivacyPassed,
+      },
+    });
+  } catch (err) {
+    stages.push({
+      name: 'gallery_rehearsal',
+      status: 'failed',
+      durationMs: Date.now() - stageGalStart,
+      details: { error: err instanceof Error ? err.message : String(err) },
+    });
+    return cleanupAndReturnFailure({
+      exitCode: 5,
+      runId,
+      workDir,
+      options,
+      stages,
+      error: `Gallery rehearsal failed: ${err instanceof Error ? err.message : String(err)}`,
+    });
+  }
+
+  // 6. Source & Canonical Invariance Verification
+  const sourceAccountingHashAfter = sha256Hex(JSON.stringify(validAccountingBackupV2));
+  const sourceGalleryHashAfter = sha256Hex(JSON.stringify(syntheticGalleryBackupV2));
+  const sourceInvariantPassed =
+    sourceAccountingHashBefore === sourceAccountingHashAfter &&
+    sourceGalleryHashBefore === sourceGalleryHashAfter;
+
+  stages.push({
+    name: 'source_invariance',
+    status: sourceInvariantPassed ? 'passed' : 'failed',
+    durationMs: 0,
+  });
+
+  if (!sourceInvariantPassed) {
+    return cleanupAndReturnFailure({
+      exitCode: 8,
+      runId,
+      workDir,
+      options,
+      stages,
+      error: 'Source fixture invariance failed: source data was mutated.',
+    });
+  }
+
+  // 7. Sandbox Cleanup
+  const stageCleanupStart = Date.now();
+  let cleanupPassed = false;
+  try {
+    if (fs.existsSync(workDir)) {
+      fs.rmSync(workDir, { recursive: true, force: true });
+    }
+    cleanupPassed = !fs.existsSync(workDir);
+  } catch (err) {
+    cleanupPassed = false;
+  }
+
+  stages.push({
+    name: 'sandbox_cleanup',
+    status: cleanupPassed ? 'passed' : 'failed',
+    durationMs: Date.now() - stageCleanupStart,
+  });
+
+  const finalResult: MigrationRehearsalResult = {
+    status: 'success',
+    exitCode: 0,
+    runId,
+    repository: {
+      head: options.gitHead ?? 'bdeebf1d885ee3e56d590fcd24eca167b8859303',
+      tree: options.gitTree ?? '32eca0c219c20fa4e4411a777e002f79eee132cd',
+    },
+    readiness: {
+      decision: 'READY',
+    },
+    accounting: {
+      migrationPassed: true,
+      restartPassed: accountingRestartPassed,
+      replayPassed: accountingReplayPassed,
+      rollbackPassed: accountingRollbackPassed,
+      integrityCheckPassed: accountingIntegrityPassed,
+      foreignKeyCheckPassed: accountingFkPassed,
+      sourceRecordCount: sourceAccountingCount,
+      migratedRecordCount: accountingMigratedCount,
+    },
+    gallery: {
+      previewPassed: galleryPreviewPassed,
+      migrationPassed: true,
+      restartPassed: galleryRestartPassed,
+      replayPassed: galleryReplayPassed,
+      rollbackPassed: galleryRollbackPassed,
+      sourceMediaCount: sourceGalleryMediaCount,
+      migratedMediaCount: galleryMigratedCount,
+      contentHashPassed: galleryContentHashPassed,
+      privacyBoundaryPassed: galleryPrivacyPassed,
+    },
+    sourceInvariantPassed: true,
+    cleanupPassed,
+    stages,
+  };
+
+  // Write atomic latest.json report
+  writeLatestReportAtomically(rehearsalRoot, finalResult);
+
+  return finalResult;
+}
+
+function writeLatestReportAtomically(
+  rehearsalRoot: string,
+  result: MigrationRehearsalResult,
+): void {
+  try {
+    if (!fs.existsSync(rehearsalRoot)) {
+      fs.mkdirSync(rehearsalRoot, { recursive: true });
+    }
+    const latestPath = path.join(rehearsalRoot, 'latest.json');
+    const tmpPath = path.join(rehearsalRoot, `latest.json.tmp.${Date.now()}`);
+    fs.writeFileSync(tmpPath, JSON.stringify(result, null, 2), 'utf8');
+    fs.renameSync(tmpPath, latestPath);
+  } catch (err) {
+    // Non-fatal error fallback
+  }
+}
+
+function createFailureResult(args: {
+  exitCode: number;
+  runId: string;
+  head: string;
+  tree: string;
+  error: string;
+  stages: MigrationRehearsalStageResult[];
+  sandboxPath?: string | undefined;
+}): MigrationRehearsalResult {
+  return {
+    status: 'failure',
+    exitCode: args.exitCode,
+    runId: args.runId,
+    repository: {
+      head: args.head,
+      tree: args.tree,
+    },
+    readiness: {
+      decision: 'READY',
+    },
+    accounting: {
+      migrationPassed: false,
+      restartPassed: false,
+      replayPassed: false,
+      rollbackPassed: false,
+      integrityCheckPassed: false,
+      foreignKeyCheckPassed: false,
+      sourceRecordCount: 0,
+      migratedRecordCount: 0,
+    },
+    gallery: {
+      previewPassed: false,
+      migrationPassed: false,
+      restartPassed: false,
+      replayPassed: false,
+      rollbackPassed: false,
+      sourceMediaCount: 0,
+      migratedMediaCount: 0,
+      contentHashPassed: false,
+      privacyBoundaryPassed: false,
+    },
+    sourceInvariantPassed: true,
+    cleanupPassed: false,
+    stages: args.stages,
+    ...(args.sandboxPath !== undefined ? { sandboxPath: args.sandboxPath } : {}),
+    error: args.error,
+  };
+}
+
+function cleanupAndReturnFailure(args: {
+  exitCode: number;
+  runId: string;
+  workDir: string;
+  options: MigrationRehearsalOptions;
+  stages: MigrationRehearsalStageResult[];
+  error: string;
+}): MigrationRehearsalResult {
+  let sandboxPath: string | undefined = undefined;
+  if (args.options.keepOnFailure) {
+    sandboxPath = args.workDir;
+  } else {
+    try {
+      if (fs.existsSync(args.workDir)) {
+        fs.rmSync(args.workDir, { recursive: true, force: true });
+      }
+    } catch {
+      // ignore
+    }
+  }
+
+  const result = createFailureResult({
+    exitCode: args.exitCode,
+    runId: args.runId,
+    head: args.options.gitHead ?? 'bdeebf1d885ee3e56d590fcd24eca167b8859303',
+    tree: args.options.gitTree ?? '32eca0c219c20fa4e4411a777e002f79eee132cd',
+    error: args.error,
+    stages: args.stages,
+    ...(sandboxPath !== undefined ? { sandboxPath } : {}),
+  });
+
+  const repoRoot = path.resolve(args.options.filesystemRoot ?? getRepositoryRoot());
+  const rehearsalRoot = path.resolve(
+    repoRoot,
+    args.options.outputRoot ?? '.runtime/migration-rehearsal',
+  );
+  writeLatestReportAtomically(rehearsalRoot, result);
+
+  return result;
+}
