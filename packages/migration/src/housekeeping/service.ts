@@ -62,7 +62,12 @@ export interface DeleteHousekeepingRecordInput {
 
 export type HousekeepingEditableSettings = Pick<
   HousekeepingSettingsV2,
-  'baseRate' | 'standardCheckoutCount' | 'roomTypes' | 'roomMapping'
+  | 'baseRate'
+  | 'defaultRates'
+  | 'roomBonusConfigs'
+  | 'standardCheckoutCount'
+  | 'roomTypes'
+  | 'roomMapping'
 >;
 
 export interface UpdateHousekeepingSettingsChanges

@@ -22,6 +22,10 @@ import {
   type HousekeepingCommandService,
   type UpdateHousekeepingRecordChanges,
 } from './service.js';
+import {
+  calculateHousekeepingBonus,
+  type HousekeepingBonusCalculation,
+} from './calculation.js';
 import type {
   HousekeepingBackupEnvelopeV2,
   HousekeepingCleaningType,
@@ -136,6 +140,7 @@ interface PublicHousekeepingRecord {
   readonly date: string;
   readonly rooms: readonly HousekeepingRoomDetailV2[];
   readonly totalBonus: number;
+  readonly calculation?: HousekeepingBonusCalculation;
   readonly status: HousekeepingRecordStatus;
   readonly dailySummary?: CommittedHousekeepingRecord['dailySummary'];
 }
@@ -173,12 +178,18 @@ const asString = (value: unknown): string => typeof value === 'string' ? value :
 
 const asNumber = (value: unknown): number => typeof value === 'number' ? value : Number.NaN;
 
-const publicRecord = (record: CommittedHousekeepingRecord): PublicHousekeepingRecord => ({
+const publicRecord = (
+  record: CommittedHousekeepingRecord,
+  settings?: HousekeepingSettingsV2,
+): PublicHousekeepingRecord => ({
   id: record.recordId,
   housekeeperName: record.housekeeperName,
   date: record.date,
   rooms: structuredClone(record.rooms),
   totalBonus: record.totalBonus,
+  ...(settings === undefined ? {} : {
+    calculation: calculateHousekeepingBonus({ record, settings }),
+  }),
   status: record.status,
   ...(record.dailySummary === undefined ? {} : {
     dailySummary: structuredClone(record.dailySummary),
@@ -499,6 +510,7 @@ const renderHousekeepingHtml = (): string => `<!doctype html>
     .record-form { display: grid; grid-template-columns: 1.1fr 1fr 1fr .8fr auto; gap: 12px; align-items: end; }
     .record-actions { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 14px; }
     .room-summary { margin: 0; padding: 12px; border-radius: 9px; background: #f0f5f6; }
+    .calculation-summary { margin: 12px 0 0; padding: 10px 12px; border-radius: 9px; background: #eef8f1; color: #1b5e31; }
     .state { color: #52606d; padding: 22px 0 6px; }
     .state.error { color: #8a2730; }
     .visually-hidden { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; }
@@ -524,7 +536,13 @@ const renderHousekeepingHtml = (): string => `<!doctype html>
           <label>Bonus per room <input id="settings-bonus-per-room" type="number" readonly inputmode="decimal"></label>
           <label>Standard checkout count <span class="required">*</span><input id="settings-standard-checkout-count" name="standardCheckoutCount" type="number" min="0" step="1" required inputmode="numeric"></label>
         </div>
-        <p class="settings-note">Bonus per room and default rates remain read-only in this slice because they are legacy-consumed fallback values, not part of the current user-edit workflow.</p>
+        <p class="settings-note">The calculated result uses the legacy room-specific rate first, then the matching default rate, followed by the standard-checkout deduction.</p>
+        <h3>Default rates <span class="required">*</span></h3>
+        <div id="default-rates-list"></div>
+        <h3>Room-specific rates</h3>
+        <div id="room-bonus-configs-state" class="state">Loading room-specific rates…</div>
+        <div id="room-bonus-configs-list"></div>
+        <div class="settings-actions"><button id="add-room-bonus-config-button" class="secondary" type="button">Add room-specific rate</button></div>
         <h3>Room types</h3>
         <div id="room-types-state" class="state">Loading room types…</div>
         <div id="room-types-list"></div>
@@ -572,11 +590,15 @@ const renderHousekeepingHtml = (): string => `<!doctype html>
       const reloadButton = document.getElementById('reload-button');
       const settingsForm = document.getElementById('settings-form');
       const settingsState = document.getElementById('settings-state');
+      const defaultRatesList = document.getElementById('default-rates-list');
+      const roomBonusConfigsState = document.getElementById('room-bonus-configs-state');
+      const roomBonusConfigsList = document.getElementById('room-bonus-configs-list');
       const roomTypesState = document.getElementById('room-types-state');
       const roomTypesList = document.getElementById('room-types-list');
       const roomMappingState = document.getElementById('room-mapping-state');
       const roomMappingList = document.getElementById('room-mapping-list');
       const settingsReloadButton = document.getElementById('settings-reload-button');
+      const addRoomBonusConfigButton = document.getElementById('add-room-bonus-config-button');
       const addRoomMappingButton = document.getElementById('add-room-mapping-button');
       let records = [];
       let loading = true;
@@ -607,6 +629,32 @@ const renderHousekeepingHtml = (): string => `<!doctype html>
         settingsState.className = isError ? 'state error' : 'state';
       };
 
+      const defaultRateFields = [
+        ['checkout', 'Checkout'],
+        ['vacant', 'Vacant'],
+        ['stay', 'Stay'],
+        ['stayDeep', 'Stay deep'],
+        ['stayBedding', 'Stay bedding'],
+        ['public', 'Public'],
+      ];
+
+      const defaultRateRows = (rates) => '<table class="settings-table"><thead><tr>' +
+        defaultRateFields.map(([, label]) => '<th>' + label + '</th>').join('') +
+        '</tr></thead><tbody><tr>' +
+        defaultRateFields.map(([field]) => '<td><label class="visually-hidden" for="settings-default-rate-' + field + '">' + field + '</label>' +
+          '<input id="settings-default-rate-' + field + '" data-default-rate="' + field + '" type="number" min="0" step="0.01" value="' + escapeHtml(rates[field]) + '" required></td>').join('') +
+        '</tr></tbody></table>';
+
+      const roomBonusConfigRow = (config) => '<div class="record-form" data-room-bonus-config-row>' +
+        '<label>Room number<input data-room-bonus-field="roomNumber" value="' + escapeHtml(config.roomNumber) + '" inputmode="numeric" required></label>' +
+        '<label>Checkout<input data-room-bonus-field="checkout" type="number" min="0" step="0.01" value="' + escapeHtml(config.checkout) + '" required></label>' +
+        '<label>Vacant<input data-room-bonus-field="vacant" type="number" min="0" step="0.01" value="' + escapeHtml(config.vacant) + '" required></label>' +
+        '<label>Stay<input data-room-bonus-field="stay" type="number" min="0" step="0.01" value="' + escapeHtml(config.stay) + '" required></label>' +
+        '<label>Stay deep<input data-room-bonus-field="stayDeep" type="number" min="0" step="0.01" value="' + escapeHtml(config.stayDeep) + '" required></label>' +
+        '<label>Stay bedding<input data-room-bonus-field="stayBedding" type="number" min="0" step="0.01" value="' + escapeHtml(config.stayBedding) + '" required></label>' +
+        '<label>Public<input data-room-bonus-field="public" type="number" min="0" step="0.01" value="' + escapeHtml(config.public) + '" required></label>' +
+        '<button type="button" class="secondary remove-room-bonus-config">Remove</button></div>';
+
       const roomTypeRow = (roomType, index) => {
         const ratios = roomType.ratios || {};
         return '<tr data-room-type-index="' + index + '">' +
@@ -632,6 +680,9 @@ const renderHousekeepingHtml = (): string => `<!doctype html>
         document.getElementById('settings-base-rate').value = settings.baseRate;
         document.getElementById('settings-bonus-per-room').value = settings.bonusPerRoom;
         document.getElementById('settings-standard-checkout-count').value = settings.standardCheckoutCount;
+        defaultRatesList.innerHTML = defaultRateRows(settings.defaultRates);
+        roomBonusConfigsState.textContent = settings.roomBonusConfigs.length === 0 ? 'No room-specific rates configured.' : '';
+        roomBonusConfigsList.innerHTML = settings.roomBonusConfigs.map(roomBonusConfigRow).join('');
         roomTypesState.textContent = settings.roomTypes.length === 0 ? 'No room types configured.' : '';
         roomTypesList.innerHTML = settings.roomTypes.length === 0 ? '' :
           '<table class="settings-table"><thead><tr><th>Name</th><th>Checkout</th><th>Stay</th><th>Simple stay</th><th>Maintenance</th><th>ID</th></tr></thead><tbody>' +
@@ -643,6 +694,18 @@ const renderHousekeepingHtml = (): string => `<!doctype html>
       };
 
       const collectSettingsChanges = () => {
+        const defaultRates = {};
+        for (const [field] of defaultRateFields) {
+          defaultRates[field] = Number(document.getElementById('settings-default-rate-' + field).value);
+        }
+        const roomBonusConfigs = Array.from(roomBonusConfigsList.querySelectorAll('[data-room-bonus-config-row]')).map((row) => {
+          const value = {};
+          for (const field of ['roomNumber', 'checkout', 'vacant', 'stay', 'stayDeep', 'stayBedding', 'public']) {
+            const input = row.querySelector('[data-room-bonus-field="' + field + '"]');
+            value[field] = field === 'roomNumber' ? input.value.trim() : Number(input.value);
+          }
+          return value;
+        });
         const roomTypes = Array.from(roomTypesList.querySelectorAll('[data-room-type-index]')).map((row) => {
           const index = Number(row.dataset.roomTypeIndex);
           const current = structuredClone(settings.roomTypes[index]);
@@ -660,6 +723,8 @@ const renderHousekeepingHtml = (): string => `<!doctype html>
         }
         return {
           baseRate: Number(document.getElementById('settings-base-rate').value),
+          defaultRates,
+          roomBonusConfigs,
           standardCheckoutCount: Number(document.getElementById('settings-standard-checkout-count').value),
           roomTypes,
           roomMapping,
@@ -693,6 +758,7 @@ const renderHousekeepingHtml = (): string => `<!doctype html>
           renderSettings();
           setSettingsState('Housekeeping settings saved.');
           setFeedback('Housekeeping settings saved.');
+          await loadRecords(false);
         } catch (error) {
           setSettingsState(error instanceof Error ? error.message : 'Housekeeping settings could not be saved.', true);
           setFeedback(error instanceof Error ? error.message : 'Housekeeping settings could not be saved.', true);
@@ -702,6 +768,22 @@ const renderHousekeepingHtml = (): string => `<!doctype html>
       });
 
       settingsReloadButton.addEventListener('click', () => { void loadSettings(); });
+      addRoomBonusConfigButton.addEventListener('click', () => {
+        roomBonusConfigsState.textContent = '';
+        roomBonusConfigsList.insertAdjacentHTML('beforeend', roomBonusConfigRow({
+          roomNumber: '',
+          checkout: 0,
+          vacant: 0,
+          stay: 0,
+          stayDeep: 0,
+          stayBedding: 0,
+          public: 0,
+        }));
+      });
+      roomBonusConfigsList.addEventListener('click', (event) => {
+        const target = event.target.closest('.remove-room-bonus-config');
+        if (target) target.closest('[data-room-bonus-config-row]').remove();
+      });
       addRoomMappingButton.addEventListener('click', () => {
         if (!settings) return;
         roomMappingState.textContent = '';
@@ -721,11 +803,13 @@ const renderHousekeepingHtml = (): string => `<!doctype html>
         const firstRoom = record.rooms?.[0] || { roomNumber: '', cleaningType: 'checkout' };
         const nextStatus = record.status === 'pending' ? 'confirmed' : 'pending';
         const nextStatusLabel = record.status === 'pending' ? 'Mark complete' : 'Mark incomplete';
+        const calculation = record.calculation;
         return '<article class="record-card" data-record-id="' + escapeHtml(record.id) + '">' +
           '<div class="record-header"><div><h3>' + escapeHtml(record.housekeeperName) + '</h3>' +
           '<p class="record-meta">' + escapeHtml(record.date) + ' · $' + escapeHtml(record.totalBonus) + ' · ' + escapeHtml(roomSummary(record)) + '</p></div>' +
           '<span class="status">' + escapeHtml(record.status) + '</span></div>' +
           '<p class="room-summary"><strong>Room work:</strong> ' + escapeHtml(roomSummary(record)) + '</p>' +
+          (calculation === undefined ? '' : '<p class="calculation-summary" data-calculated-bonus="' + escapeHtml(record.id) + '"><strong>Legacy calculated bonus:</strong> $' + escapeHtml(calculation.netBonus) + ' · Gross $' + escapeHtml(calculation.grossBonus) + ' − standard deduction $' + escapeHtml(calculation.standardDeduction) + '</p>') +
           '<form class="record-form" data-edit-form="' + escapeHtml(record.id) + '">' +
           '<label>Housekeeper<input name="housekeeperName" required value="' + escapeHtml(record.housekeeperName) + '"></label>' +
           '<label>Date<input name="date" type="date" required value="' + escapeHtml(record.date) + '"></label>' +
@@ -937,9 +1021,10 @@ export function createHousekeepingUserSurface(
     if (url.pathname === HOUSEKEEPING_USER_SURFACE_API_PATH) {
       if (req.method === 'GET') {
         const readModel = readHousekeepingData(repository, householdId);
+        const settings = readModel.settings === undefined ? undefined : publicSettings(readModel.settings);
         sendJson(res, 200, {
           ok: true,
-          records: readModel.records.map(publicRecord),
+          records: readModel.records.map(record => publicRecord(record, settings)),
         });
         return;
       }

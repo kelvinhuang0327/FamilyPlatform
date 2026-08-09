@@ -99,6 +99,10 @@ describe('Housekeeping user-facing surface', () => {
       assert.match(page.bodyText, /create-form/);
       assert.match(page.bodyText, /settings-form/);
       assert.match(page.bodyText, /settings-base-rate/);
+      assert.match(page.bodyText, /settings-default-rate-/);
+      assert.match(page.bodyText, /data-default-rate/);
+      assert.match(page.bodyText, /room-bonus-configs-list/);
+      assert.match(page.bodyText, /data-calculated-bonus/);
       assert.match(page.bodyText, /room-mapping-list/);
       assert.match(page.bodyText, /No Housekeeping records yet/);
 
@@ -133,8 +137,32 @@ describe('Housekeeping user-facing surface', () => {
       assert.equal(initial.json.records.length, 1);
       assert.equal(initial.json.records[0].id, 'imported-housekeeping-record');
       assert.equal(initial.json.records[0].housekeeperName, '王小美');
+      assert.equal(initial.json.records[0].calculation.grossBonus, 125);
+      assert.equal(initial.json.records[0].calculation.standardDeduction, 1500);
+      assert.equal(initial.json.records[0].calculation.netBonus, 0);
       assert.equal(Object.hasOwn(initial.json.records[0], 'migrationRunId'), false);
       assert.equal(Object.hasOwn(initial.json.records[0], 'idempotencyKey'), false);
+
+      const updatedRoomRate = await request(settingsUrl, jsonInit('PATCH', {
+        roomBonusConfigs: [{
+          ...initialSettings.json.settings.roomBonusConfigs[0],
+          checkout: 1700,
+        }],
+      }));
+      assert.equal(updatedRoomRate.status, 200);
+      assert.equal(updatedRoomRate.json.value.roomBonusConfigs[0].checkout, 1700);
+      const recalculated = await request(
+        launcher.housekeepingApiUrl ?? `${launcher.baseUrl}/housekeeping/api/records`,
+      );
+      assert.equal(recalculated.json.records[0].calculation.grossBonus, 1700);
+      assert.equal(recalculated.json.records[0].calculation.netBonus, 200);
+
+      const reloadedRateSettings = await request(settingsUrl);
+      assert.equal(reloadedRateSettings.json.settings.roomBonusConfigs[0].checkout, 1700);
+      const reopenedRecords = await request(
+        launcher.housekeepingApiUrl ?? `${launcher.baseUrl}/housekeeping/api/records`,
+      );
+      assert.equal(reopenedRecords.json.records[0].calculation.netBonus, 200);
 
       const invalid = await request(
         launcher.housekeepingApiUrl ?? `${launcher.baseUrl}/housekeeping/api/records`,

@@ -286,6 +286,27 @@ describe('Housekeeping canonical command service', () => {
       assert.equal(malformed.status, 'invalid');
       assert.deepEqual(readHousekeepingData(repository, householdId).settings, settingsSnapshot);
 
+      const malformedDefaultRate = service.updateSettings({
+        householdId,
+        changes: {
+          defaultRates: { ...beforeSettings.defaultRates, checkout: Number.NaN },
+        },
+      });
+      assert.equal(malformedDefaultRate.status, 'invalid');
+      assert.deepEqual(readHousekeepingData(repository, householdId).settings, settingsSnapshot);
+
+      const malformedRoomRate = service.updateSettings({
+        householdId,
+        changes: {
+          roomBonusConfigs: beforeSettings.roomBonusConfigs.map(config => ({
+            ...config,
+            checkout: -1,
+          })),
+        },
+      });
+      assert.equal(malformedRoomRate.status, 'invalid');
+      assert.deepEqual(readHousekeepingData(repository, householdId).settings, settingsSnapshot);
+
       repository.close();
       const reopened = new SqliteHousekeepingMigrationRepository(databaseFilePath);
       try {
