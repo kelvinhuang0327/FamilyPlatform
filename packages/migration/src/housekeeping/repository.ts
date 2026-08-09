@@ -121,6 +121,7 @@ export interface HousekeepingMigrationRepositoryTransaction {
     householdId: string,
     sourceFingerprint: string,
   ): HousekeepingMigrationRun | undefined;
+  readSettings(householdId: string): CommittedHousekeepingSettings | undefined;
   findRecord(
     householdId: string,
     recordId: string,
@@ -270,6 +271,15 @@ implements HousekeepingMigrationRepository {
           'LIMIT 1',
         ].join(' ')).get(householdId, sourceFingerprint) as Record<string, unknown> | undefined;
         return row === undefined ? undefined : decodeRun(row);
+      }),
+      readSettings: householdId => databaseCall(() => {
+        const row = this.#database.prepare([
+          'SELECT payload',
+          'FROM housekeeping_settings',
+          "WHERE household_id = ? AND settings_key = 'config'",
+          'LIMIT 1',
+        ].join(' ')).get(householdId) as Record<string, unknown> | undefined;
+        return row === undefined ? undefined : decodeSettings(row);
       }),
       findRecord: (householdId, recordId) => databaseCall(() => {
         const row = this.#database.prepare([

@@ -97,7 +97,35 @@ describe('Housekeeping user-facing surface', () => {
       assert.match(page.contentType, /text\/html/);
       assert.match(page.bodyText, /Housekeeping/);
       assert.match(page.bodyText, /create-form/);
+      assert.match(page.bodyText, /settings-form/);
+      assert.match(page.bodyText, /settings-base-rate/);
+      assert.match(page.bodyText, /room-mapping-list/);
       assert.match(page.bodyText, /No Housekeeping records yet/);
+
+      const settingsUrl = `${launcher.baseUrl}/housekeeping/api/settings`;
+      const initialSettings = await request(settingsUrl);
+      assert.equal(initialSettings.status, 200);
+      assert.equal(initialSettings.json.ok, true);
+      assert.equal(initialSettings.json.settings.baseRate, 150);
+      assert.equal(initialSettings.json.settings.roomMapping['101'], 'standard');
+      assert.equal(Object.hasOwn(initialSettings.json.settings, 'migrationRunId'), false);
+
+      const invalidSettings = await request(settingsUrl, jsonInit('PATCH', { baseRate: -1 }));
+      assert.equal(invalidSettings.status, 400);
+      assert.equal(invalidSettings.json.error.code, 'validation_error');
+      const unchangedSettings = await request(settingsUrl);
+      assert.equal(unchangedSettings.json.settings.baseRate, 150);
+
+      const savedSettings = await request(settingsUrl, jsonInit('PATCH', { baseRate: 175 }));
+      assert.equal(savedSettings.status, 200);
+      assert.equal(savedSettings.json.operation, 'settings_updated');
+      assert.equal(savedSettings.json.value.baseRate, 175);
+
+      const reopenedPage = await request(`${launcher.baseUrl}/housekeeping`);
+      assert.equal(reopenedPage.status, 200);
+      assert.match(reopenedPage.bodyText, /Housekeeping settings/);
+      const reloadedSettings = await request(settingsUrl);
+      assert.equal(reloadedSettings.json.settings.baseRate, 175);
 
       const initial = await request(launcher.housekeepingApiUrl ?? `${launcher.baseUrl}/housekeeping/api/records`);
       assert.equal(initial.status, 200);
@@ -252,6 +280,20 @@ describe('Housekeeping user-facing surface', () => {
     const server = await startSurfaceServer(surface);
 
     try {
+      const settingsUrl = `${server.baseUrl}/housekeeping/api/settings`;
+      const settingsBeforeSpoof = await request(settingsUrl);
+      assert.equal(settingsBeforeSpoof.status, 200);
+      assert.equal(settingsBeforeSpoof.json.settings.baseRate, 150);
+
+      const spoofedSettingsUpdate = await request(
+        settingsUrl,
+        jsonInit('PATCH', { householdId: 'household-b', baseRate: 999 }),
+      );
+      assert.equal(spoofedSettingsUpdate.status, 400);
+      assert.equal(spoofedSettingsUpdate.json.error.code, 'validation_error');
+      const settingsAfterSpoof = await request(settingsUrl);
+      assert.equal(settingsAfterSpoof.json.settings.baseRate, 150);
+
       const initial = await request(`${server.baseUrl}/housekeeping/api/records`);
       assert.equal(initial.status, 200);
       assert.deepEqual(initial.json.records.map((record: { id: string }) => record.id), [

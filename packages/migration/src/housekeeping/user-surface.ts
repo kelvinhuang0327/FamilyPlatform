@@ -27,11 +27,17 @@ import type {
   HousekeepingCleaningType,
   HousekeepingRecordStatus,
   HousekeepingRoomDetailV2,
+  HousekeepingSettingsV2,
 } from '../family-platform-v2/housekeeping.js';
-import type { CommittedHousekeepingRecord } from './types.js';
+import type {
+  CommittedHousekeepingRecord,
+  CommittedHousekeepingSettings,
+} from './types.js';
+import type { UpdateHousekeepingSettingsChanges } from './service.js';
 
 export const HOUSEKEEPING_USER_SURFACE_PATH = '/housekeeping';
 export const HOUSEKEEPING_USER_SURFACE_API_PATH = '/housekeeping/api/records';
+export const HOUSEKEEPING_USER_SURFACE_SETTINGS_API_PATH = '/housekeeping/api/settings';
 
 const DEFAULT_DATABASE_FILE_PATH = path.join(
   process.cwd(),
@@ -178,6 +184,25 @@ const publicRecord = (record: CommittedHousekeepingRecord): PublicHousekeepingRe
     dailySummary: structuredClone(record.dailySummary),
   }),
 });
+
+const publicSettings = (settings: CommittedHousekeepingSettings): HousekeepingSettingsV2 => ({
+  baseRate: settings.baseRate,
+  bonusPerRoom: settings.bonusPerRoom,
+  defaultRates: structuredClone(settings.defaultRates),
+  roomBonusConfigs: structuredClone(settings.roomBonusConfigs),
+  roomTypes: structuredClone(settings.roomTypes),
+  roomMapping: structuredClone(settings.roomMapping),
+  standardCheckoutCount: settings.standardCheckoutCount,
+});
+
+const isCommittedSettings = (value: unknown): value is CommittedHousekeepingSettings => (
+  isRecord(value)
+  && typeof value.householdId === 'string'
+  && typeof value.migrationRunId === 'string'
+  && typeof value.baseRate === 'number'
+  && Array.isArray(value.roomTypes)
+  && isRecord(value.roomMapping)
+);
 
 const sendJson = (res: http.ServerResponse, statusCode: number, payload: unknown): void => {
   if (res.headersSent || !res.writable) return;
@@ -358,16 +383,21 @@ const changesFromBody = (body: Record<string, unknown>): UpdateHousekeepingRecor
   return changes;
 };
 
+const settingsChangesFromBody = (
+  body: Record<string, unknown>,
+): UpdateHousekeepingSettingsChanges => structuredClone(body) as UpdateHousekeepingSettingsChanges;
+
 const sendCommandResult = <T>(
   res: http.ServerResponse,
   result: HousekeepingCommandResult<T>,
 ): void => {
   if (result.status === 'success') {
-    const value = isRecord(result.value)
-      && typeof result.value.recordId === 'string'
+    const value = isRecord(result.value) && typeof result.value.recordId === 'string'
       && typeof result.value.householdId === 'string'
       ? publicRecord(result.value as unknown as CommittedHousekeepingRecord)
-      : result.value;
+      : isCommittedSettings(result.value)
+        ? publicSettings(result.value)
+        : result.value;
     sendJson(res, 200, { ok: true, operation: result.operation, value });
     return;
   }
@@ -441,6 +471,14 @@ const renderHousekeepingHtml = (): string => `<!doctype html>
     .lede { max-width: 720px; color: #52606d; margin-bottom: 24px; }
     .panel { background: #fff; border: 1px solid #d7e0e5; border-radius: 16px; box-shadow: 0 8px 24px rgb(28 48 64 / 6%); padding: 22px; margin-top: 18px; }
     .form-grid { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 16px; align-items: end; }
+    .settings-grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 16px; align-items: end; }
+    .settings-table { width: 100%; border-collapse: collapse; margin-top: 16px; }
+    .settings-table th, .settings-table td { padding: 9px 8px; border-bottom: 1px solid #e3eaee; text-align: left; vertical-align: middle; }
+    .settings-table th { color: #52606d; font-size: .78rem; text-transform: uppercase; letter-spacing: .04em; }
+    .settings-table input, .settings-table select { min-height: 36px; padding: 6px 8px; }
+    .settings-table .compact-number { min-width: 82px; }
+    .settings-actions { display: flex; flex-wrap: wrap; gap: 8px; justify-content: flex-end; margin-top: 18px; }
+    .settings-note { color: #52606d; font-size: .88rem; margin-bottom: 12px; }
     label { display: grid; gap: 7px; color: #364152; font-size: .9rem; font-weight: 650; }
     input, select, button { font: inherit; }
     input, select { width: 100%; min-height: 42px; border: 1px solid #b8c7d1; border-radius: 9px; padding: 8px 10px; background: #fff; color: #17202a; }
@@ -464,8 +502,8 @@ const renderHousekeepingHtml = (): string => `<!doctype html>
     .state { color: #52606d; padding: 22px 0 6px; }
     .state.error { color: #8a2730; }
     .visually-hidden { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; }
-    @media (max-width: 850px) { .form-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); } .record-form { grid-template-columns: repeat(2, minmax(0, 1fr)); } .record-form button { grid-column: span 2; } }
-    @media (max-width: 560px) { main { width: min(100% - 20px, 1120px); padding-top: 20px; } .panel { padding: 16px; border-radius: 12px; } .form-grid, .record-form { grid-template-columns: 1fr; } .record-form button { grid-column: auto; } .record-header { display: grid; } }
+    @media (max-width: 850px) { .form-grid, .settings-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); } .record-form { grid-template-columns: repeat(2, minmax(0, 1fr)); } .record-form button { grid-column: span 2; } }
+    @media (max-width: 560px) { main { width: min(100% - 20px, 1120px); padding-top: 20px; } .panel { padding: 16px; border-radius: 12px; } .form-grid, .settings-grid, .record-form { grid-template-columns: 1fr; } .record-form button { grid-column: auto; } .record-header { display: grid; } }
   </style>
 </head>
 <body>
@@ -476,6 +514,26 @@ const renderHousekeepingHtml = (): string => `<!doctype html>
     </header>
 
     <div id="feedback" class="panel feedback" role="status" aria-live="polite" hidden></div>
+
+    <section class="panel" aria-labelledby="settings-title">
+      <div class="record-header"><div><h2 id="settings-title">Housekeeping settings</h2><p class="settings-note">Edit the legacy-confirmed rate and room configuration values for the trusted household.</p></div><button id="settings-reload-button" class="secondary" type="button">Reload settings</button></div>
+      <div id="settings-state" class="state">Loading Housekeeping settings…</div>
+      <form id="settings-form" hidden>
+        <div class="settings-grid">
+          <label>Base rate <span class="required">*</span><input id="settings-base-rate" name="baseRate" type="number" min="0" step="0.01" required inputmode="decimal"></label>
+          <label>Bonus per room <input id="settings-bonus-per-room" type="number" readonly inputmode="decimal"></label>
+          <label>Standard checkout count <span class="required">*</span><input id="settings-standard-checkout-count" name="standardCheckoutCount" type="number" min="0" step="1" required inputmode="numeric"></label>
+        </div>
+        <p class="settings-note">Bonus per room and default rates remain read-only in this slice because they are legacy-consumed fallback values, not part of the current user-edit workflow.</p>
+        <h3>Room types</h3>
+        <div id="room-types-state" class="state">Loading room types…</div>
+        <div id="room-types-list"></div>
+        <h3>Room mapping</h3>
+        <div id="room-mapping-state" class="state">Loading room mappings…</div>
+        <div id="room-mapping-list"></div>
+        <div class="settings-actions"><button id="add-room-mapping-button" class="secondary" type="button">Add room mapping</button><button id="settings-save-button" type="submit">Save settings</button></div>
+      </form>
+    </section>
 
     <section class="panel" aria-labelledby="create-title">
       <h2 id="create-title">Add a record</h2>
@@ -512,9 +570,18 @@ const renderHousekeepingHtml = (): string => `<!doctype html>
       const createForm = document.getElementById('create-form');
       const feedback = document.getElementById('feedback');
       const reloadButton = document.getElementById('reload-button');
+      const settingsForm = document.getElementById('settings-form');
+      const settingsState = document.getElementById('settings-state');
+      const roomTypesState = document.getElementById('room-types-state');
+      const roomTypesList = document.getElementById('room-types-list');
+      const roomMappingState = document.getElementById('room-mapping-state');
+      const roomMappingList = document.getElementById('room-mapping-list');
+      const settingsReloadButton = document.getElementById('settings-reload-button');
+      const addRoomMappingButton = document.getElementById('add-room-mapping-button');
       let records = [];
       let loading = true;
       let loadError = '';
+      let settings = null;
 
       const escapeHtml = (value) => String(value ?? '').replace(/[&<>'"]/g, (character) => ({
         '&': '&amp;', '<': '&lt;', '>': '&gt;', "'": '&#39;', '"': '&quot;'
@@ -534,6 +601,116 @@ const renderHousekeepingHtml = (): string => `<!doctype html>
         }
         return payload;
       };
+
+      const setSettingsState = (message, isError = false) => {
+        settingsState.textContent = message;
+        settingsState.className = isError ? 'state error' : 'state';
+      };
+
+      const roomTypeRow = (roomType, index) => {
+        const ratios = roomType.ratios || {};
+        return '<tr data-room-type-index="' + index + '">' +
+          '<td><input data-room-type-name value="' + escapeHtml(roomType.name) + '" required></td>' +
+          '<td><input class="compact-number" data-room-type-ratio="checkout" type="number" min="0" step="0.1" value="' + escapeHtml(ratios.checkout) + '" required></td>' +
+          '<td><input class="compact-number" data-room-type-ratio="stay" type="number" min="0" step="0.1" value="' + escapeHtml(ratios.stay) + '" required></td>' +
+          '<td><input class="compact-number" data-room-type-ratio="simple_stay" type="number" min="0" step="0.1" value="' + escapeHtml(ratios.simple_stay) + '" required></td>' +
+          '<td><input class="compact-number" data-room-type-ratio="maintenance" type="number" min="0" step="0.1" value="' + escapeHtml(ratios.maintenance) + '" required></td>' +
+          '<td><span class="record-meta">' + escapeHtml(roomType.id) + '</span></td></tr>';
+      };
+
+      const roomMappingRow = (roomNumber, roomTypeId) => {
+        const options = settings.roomTypes.map((roomType) => '<option value="' + escapeHtml(roomType.id) + '"' +
+          (roomType.id === roomTypeId ? ' selected' : '') + '>' + escapeHtml(roomType.name) + '</option>').join('');
+        return '<div class="record-form" data-mapping-row>' +
+          '<label>Room number<input data-mapping-room value="' + escapeHtml(roomNumber) + '" inputmode="numeric"></label>' +
+          '<label>Room type<select data-mapping-type><option value="">Select a room type</option>' + options + '</select></label>' +
+          '<button type="button" class="secondary remove-mapping">Remove</button></div>';
+      };
+
+      const renderSettings = () => {
+        if (!settings) return;
+        document.getElementById('settings-base-rate').value = settings.baseRate;
+        document.getElementById('settings-bonus-per-room').value = settings.bonusPerRoom;
+        document.getElementById('settings-standard-checkout-count').value = settings.standardCheckoutCount;
+        roomTypesState.textContent = settings.roomTypes.length === 0 ? 'No room types configured.' : '';
+        roomTypesList.innerHTML = settings.roomTypes.length === 0 ? '' :
+          '<table class="settings-table"><thead><tr><th>Name</th><th>Checkout</th><th>Stay</th><th>Simple stay</th><th>Maintenance</th><th>ID</th></tr></thead><tbody>' +
+          settings.roomTypes.map(roomTypeRow).join('') + '</tbody></table>';
+        const mappings = Object.entries(settings.roomMapping);
+        roomMappingState.textContent = mappings.length === 0 ? 'No room mappings configured.' : '';
+        roomMappingList.innerHTML = mappings.map(([roomNumber, roomTypeId]) => roomMappingRow(roomNumber, roomTypeId)).join('');
+        settingsForm.hidden = false;
+      };
+
+      const collectSettingsChanges = () => {
+        const roomTypes = Array.from(roomTypesList.querySelectorAll('[data-room-type-index]')).map((row) => {
+          const index = Number(row.dataset.roomTypeIndex);
+          const current = structuredClone(settings.roomTypes[index]);
+          current.name = row.querySelector('[data-room-type-name]').value;
+          for (const field of ['checkout', 'stay', 'simple_stay', 'maintenance']) {
+            current.ratios[field] = Number(row.querySelector('[data-room-type-ratio="' + field + '"]').value);
+          }
+          return current;
+        });
+        const roomMapping = {};
+        for (const row of roomMappingList.querySelectorAll('[data-mapping-row]')) {
+          const roomNumber = row.querySelector('[data-mapping-room]').value.trim();
+          const roomTypeId = row.querySelector('[data-mapping-type]').value;
+          if (roomNumber !== '' && roomTypeId !== '') roomMapping[roomNumber] = roomTypeId;
+        }
+        return {
+          baseRate: Number(document.getElementById('settings-base-rate').value),
+          standardCheckoutCount: Number(document.getElementById('settings-standard-checkout-count').value),
+          roomTypes,
+          roomMapping,
+        };
+      };
+
+      const loadSettings = async () => {
+        settingsForm.hidden = true;
+        setSettingsState('Loading Housekeeping settings…');
+        try {
+          const payload = await requestJson('/housekeeping/api/settings', { method: 'GET' });
+          settings = payload.settings;
+          renderSettings();
+          setSettingsState('Housekeeping settings loaded from canonical storage.');
+        } catch (error) {
+          setSettingsState(error instanceof Error ? error.message : 'Housekeeping settings could not be loaded.', true);
+        }
+      };
+
+      settingsForm.addEventListener('submit', async (event) => {
+        event.preventDefault();
+        const button = document.getElementById('settings-save-button');
+        button.disabled = true;
+        setSettingsState('Saving Housekeeping settings…');
+        try {
+          const payload = await requestJson('/housekeeping/api/settings', {
+            method: 'PATCH',
+            body: JSON.stringify(collectSettingsChanges()),
+          });
+          settings = payload.value;
+          renderSettings();
+          setSettingsState('Housekeeping settings saved.');
+          setFeedback('Housekeeping settings saved.');
+        } catch (error) {
+          setSettingsState(error instanceof Error ? error.message : 'Housekeeping settings could not be saved.', true);
+          setFeedback(error instanceof Error ? error.message : 'Housekeeping settings could not be saved.', true);
+        } finally {
+          button.disabled = false;
+        }
+      });
+
+      settingsReloadButton.addEventListener('click', () => { void loadSettings(); });
+      addRoomMappingButton.addEventListener('click', () => {
+        if (!settings) return;
+        roomMappingState.textContent = '';
+        roomMappingList.insertAdjacentHTML('beforeend', roomMappingRow('', ''));
+      });
+      roomMappingList.addEventListener('click', (event) => {
+        const target = event.target.closest('.remove-mapping');
+        if (target) target.closest('[data-mapping-row]').remove();
+      });
 
       const roomSummary = (record) => {
         if (!record.rooms || record.rooms.length === 0) return 'No room details';
@@ -695,6 +872,7 @@ const renderHousekeepingHtml = (): string => `<!doctype html>
       });
 
       reloadButton.addEventListener('click', () => { void loadRecords(true); });
+      void loadSettings();
       void loadRecords(true);
     })();
   </script>
@@ -732,6 +910,28 @@ export function createHousekeepingUserSurface(
         'internal_error',
         'Housekeeping trusted household context is unavailable.',
       );
+    }
+
+    if (url.pathname === HOUSEKEEPING_USER_SURFACE_SETTINGS_API_PATH) {
+      if (req.method === 'GET') {
+        const settings = repository.readSettings(householdId);
+        if (settings === undefined) {
+          sendJson(res, 404, { ok: false, error: { code: 'not_found', message: 'Housekeeping settings not found.' } });
+          return;
+        }
+        sendJson(res, 200, { ok: true, settings: publicSettings(settings) });
+        return;
+      }
+      if (req.method === 'PATCH') {
+        const body = await readRequestBody(req);
+        sendCommandResult(res, service.updateSettings({
+          householdId,
+          changes: settingsChangesFromBody(body),
+        }));
+        return;
+      }
+      sendMethodNotAllowed(res, 'GET, PATCH');
+      return;
     }
 
     if (url.pathname === HOUSEKEEPING_USER_SURFACE_API_PATH) {
@@ -801,7 +1001,9 @@ export function createHousekeepingUserSurface(
         sendHtml(res, pageHtml);
         return;
       }
-      if (url.pathname === HOUSEKEEPING_USER_SURFACE_API_PATH || url.pathname.startsWith(HOUSEKEEPING_USER_SURFACE_API_PATH + '/')) {
+      if (url.pathname === HOUSEKEEPING_USER_SURFACE_SETTINGS_API_PATH
+        || url.pathname === HOUSEKEEPING_USER_SURFACE_API_PATH
+        || url.pathname.startsWith(HOUSEKEEPING_USER_SURFACE_API_PATH + '/')) {
         try {
           await handleApiRequest(req, res, url);
         } catch (error) {

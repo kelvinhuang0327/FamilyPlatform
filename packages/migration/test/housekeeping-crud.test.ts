@@ -237,6 +237,71 @@ describe('Housekeeping canonical command service', () => {
     }
   });
 
+  test('updates only trusted household settings, rejects malformed changes, and survives reopen', () => {
+    const { repository, databaseFilePath, dispose } = createRepository();
+    try {
+      seedImportedRecord(repository);
+      const householdBPreview = previewHousekeepingBackup(backup, 'household-2');
+      const householdBCommit = commitHousekeepingMigration({
+        preview: householdBPreview,
+        repository,
+        clock,
+      });
+      assert.equal(householdBCommit.status, 'committed');
+
+      const service = createService(repository, 'unused-id');
+      const beforeRecords = readHousekeepingData(repository, householdId).records;
+      const beforeHouseholdB = readHousekeepingData(repository, 'household-2');
+      const beforeSettings = readHousekeepingData(repository, householdId).settings;
+      assert.ok(beforeSettings);
+
+      const updated = unwrap(service.updateSettings({
+        householdId,
+        changes: {
+          baseRate: 175,
+          standardCheckoutCount: 10,
+          roomTypes: beforeSettings.roomTypes.map(roomType => ({
+            ...roomType,
+            name: roomType.id === 'standard' ? 'Standard Plus' : roomType.name,
+          })),
+          roomMapping: { ...beforeSettings.roomMapping, '102': 'standard' },
+        },
+      }));
+      assert.equal(updated.baseRate, 175);
+      assert.equal(updated.standardCheckoutCount, 10);
+      assert.equal(updated.roomTypes[0]?.name, 'Standard Plus');
+      assert.equal(updated.roomMapping['102'], 'standard');
+
+      const afterUpdate = readHousekeepingData(repository, householdId);
+      assert.deepEqual(afterUpdate.records, beforeRecords);
+      assert.equal(afterUpdate.settings?.baseRate, 175);
+      assert.equal(afterUpdate.settings?.standardCheckoutCount, 10);
+      assert.equal(readHousekeepingData(repository, 'household-2').settings?.baseRate, beforeHouseholdB.settings?.baseRate);
+
+      const settingsSnapshot = structuredClone(afterUpdate.settings);
+      const malformed = service.updateSettings({
+        householdId,
+        changes: { roomMapping: { '102': 'missing-room-type' } },
+      });
+      assert.equal(malformed.status, 'invalid');
+      assert.deepEqual(readHousekeepingData(repository, householdId).settings, settingsSnapshot);
+
+      repository.close();
+      const reopened = new SqliteHousekeepingMigrationRepository(databaseFilePath);
+      try {
+        const reopenedModel = readHousekeepingData(reopened, householdId);
+        assert.equal(reopenedModel.settings?.baseRate, 175);
+        assert.equal(reopenedModel.settings?.roomMapping['102'], 'standard');
+        assert.deepEqual(reopenedModel.records, beforeRecords);
+        assert.equal(readHousekeepingData(reopened, 'household-2').settings?.baseRate, beforeHouseholdB.settings?.baseRate);
+      } finally {
+        reopened.close();
+      }
+    } finally {
+      dispose();
+    }
+  });
+
   test('persists status and room-audit transitions with legacy promotion semantics', () => {
     const { repository, databaseFilePath, dispose } = createRepository();
     try {

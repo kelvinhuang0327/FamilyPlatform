@@ -2,15 +2,18 @@ import { randomUUID } from 'node:crypto';
 import type { Clock } from '@family-platform/domain';
 import {
   validateLegacyHousekeepingRecord,
+  validateLegacyHousekeepingSettings,
   type HousekeepingDailySummaryV2,
   type HousekeepingRecordStatus,
   type HousekeepingRecordV2,
   type HousekeepingRoomDetailV2,
+  type HousekeepingSettingsV2,
 } from '../family-platform-v2/housekeeping.js';
 import {
   HOUSEKEEPING_SOURCE_SYSTEM,
   HOUSEKEEPING_SOURCE_VERSION,
   type CommittedHousekeepingRecord,
+  type CommittedHousekeepingSettings,
 } from './types.js';
 import type { HousekeepingMigrationRepository } from './repository.js';
 
@@ -57,12 +60,26 @@ export interface DeleteHousekeepingRecordInput {
   readonly recordId: string;
 }
 
+export type HousekeepingEditableSettings = Pick<
+  HousekeepingSettingsV2,
+  'baseRate' | 'standardCheckoutCount' | 'roomTypes' | 'roomMapping'
+>;
+
+export interface UpdateHousekeepingSettingsChanges
+  extends Partial<HousekeepingEditableSettings> {}
+
+export interface UpdateHousekeepingSettingsInput {
+  readonly householdId: string;
+  readonly changes: UpdateHousekeepingSettingsChanges;
+}
+
 export type HousekeepingCommandOperation =
   | 'created'
   | 'updated'
   | 'status_updated'
   | 'audit_updated'
-  | 'deleted';
+  | 'deleted'
+  | 'settings_updated';
 
 export type HousekeepingCommandResult<T> =
   | {
@@ -108,6 +125,9 @@ export interface HousekeepingCommandService {
   deleteRecord(
     input: DeleteHousekeepingRecordInput,
   ): HousekeepingCommandResult<{ readonly recordId: string }>;
+  updateSettings(
+    input: UpdateHousekeepingSettingsInput,
+  ): HousekeepingCommandResult<CommittedHousekeepingSettings>;
 }
 
 const invalid = <T>(issues: readonly string[]): HousekeepingCommandResult<T> => ({
@@ -132,6 +152,95 @@ const normalizeRecordId = (value: string): string | undefined => {
 
 const isRecordStatus = (value: unknown): value is HousekeepingRecordStatus =>
   value === 'pending' || value === 'confirmed' || value === 'audited';
+
+const isFiniteNonNegative = (value: number): boolean => Number.isFinite(value) && value >= 0;
+
+const legacySettingsFromCommitted = (
+  settings: CommittedHousekeepingSettings,
+): HousekeepingSettingsV2 => ({
+  baseRate: settings.baseRate,
+  bonusPerRoom: settings.bonusPerRoom,
+  defaultRates: structuredClone(settings.defaultRates),
+  roomBonusConfigs: structuredClone(settings.roomBonusConfigs),
+  roomTypes: structuredClone(settings.roomTypes),
+  roomMapping: structuredClone(settings.roomMapping),
+  standardCheckoutCount: settings.standardCheckoutCount,
+});
+
+const committedSettingsFromValidated = (
+  settings: HousekeepingSettingsV2,
+  metadata: Pick<CommittedHousekeepingSettings, 'householdId' | 'migrationRunId'>,
+): CommittedHousekeepingSettings => ({
+  ...structuredClone(settings),
+  ...metadata,
+  sourceSystem: HOUSEKEEPING_SOURCE_SYSTEM,
+  sourceVersion: HOUSEKEEPING_SOURCE_VERSION,
+});
+
+const validateHousekeepingSettingsForUpdate = (
+  input: HousekeepingSettingsV2,
+): { ok: true; value: HousekeepingSettingsV2 } | { ok: false; messages: readonly string[] } => {
+  const baseValidation = validateLegacyHousekeepingSettings(input);
+  if (!baseValidation.ok) return { ok: false, messages: baseValidation.messages };
+
+  const messages: string[] = [];
+  for (const [field, value] of [
+    ['baseRate', input.baseRate],
+    ['bonusPerRoom', input.bonusPerRoom],
+    ['standardCheckoutCount', input.standardCheckoutCount],
+  ] as const) {
+    if (!isFiniteNonNegative(value)) messages.push(field + ' must be a non-negative finite number.');
+  }
+  if (!Number.isInteger(input.standardCheckoutCount)) {
+    messages.push('standardCheckoutCount must be an integer.');
+  }
+
+  const validateRates = (
+    rates: object,
+    path: string,
+  ): void => {
+    for (const [field, value] of Object.entries(rates)) {
+      if (typeof value !== 'number' || !isFiniteNonNegative(value)) {
+        messages.push(path + '.' + field + ' must be a non-negative finite number.');
+      }
+    }
+  };
+  validateRates(input.defaultRates, 'defaultRates');
+
+  const roomNumbers = new Set<string>();
+  for (const [index, config] of input.roomBonusConfigs.entries()) {
+    if (roomNumbers.has(config.roomNumber)) {
+      messages.push('roomBonusConfigs[' + index + '].roomNumber must be unique.');
+    }
+    roomNumbers.add(config.roomNumber);
+    validateRates({
+      checkout: config.checkout,
+      vacant: config.vacant,
+      stay: config.stay,
+      stayDeep: config.stayDeep,
+      stayBedding: config.stayBedding,
+      public: config.public,
+    }, 'roomBonusConfigs[' + index + ']');
+  }
+
+  const roomTypeIds = new Set<string>();
+  for (const [index, roomType] of input.roomTypes.entries()) {
+    if (roomTypeIds.has(roomType.id)) messages.push('roomTypes[' + index + '].id must be unique.');
+    roomTypeIds.add(roomType.id);
+    if (roomType.name.trim().length === 0) messages.push('roomTypes[' + index + '].name must be non-empty.');
+    validateRates(roomType.ratios, 'roomTypes[' + index + '].ratios');
+  }
+
+  for (const [roomNumber, roomTypeId] of Object.entries(input.roomMapping)) {
+    if (!roomTypeIds.has(roomTypeId)) {
+      messages.push('roomMapping.' + roomNumber + ' must refer to an existing room type.');
+    }
+  }
+
+  return messages.length === 0
+    ? { ok: true, value: structuredClone(input) }
+    : { ok: false, messages };
+};
 
 const operationalMigrationRunIdFor = (householdId: string): string =>
   [
@@ -361,6 +470,34 @@ export function createHousekeepingCommandService({
             return { status: 'not_found' } as const;
           }
           return success('deleted', { recordId });
+        });
+      } catch {
+        return failed();
+      }
+    },
+
+    updateSettings(input) {
+      const householdId = normalizeHouseholdId(input.householdId);
+      if (householdId === undefined) return invalid(['householdId must be a non-empty string.']);
+
+      try {
+        return repository.transaction(transaction => {
+          const existing = transaction.readSettings(householdId);
+          if (existing === undefined) return { status: 'not_found' } as const;
+
+          const candidate = {
+            ...legacySettingsFromCommitted(existing),
+            ...input.changes,
+          } as HousekeepingSettingsV2;
+          const validation = validateHousekeepingSettingsForUpdate(candidate);
+          if (!validation.ok) return invalid(validation.messages);
+
+          const settings = committedSettingsFromValidated(validation.value, {
+            householdId,
+            migrationRunId: existing.migrationRunId,
+          });
+          transaction.saveSettings(settings);
+          return success('settings_updated', settings);
         });
       } catch {
         return failed();
