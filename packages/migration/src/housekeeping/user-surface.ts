@@ -1,0 +1,776 @@
+import * as fs from 'node:fs';
+import * as http from 'node:http';
+import * as path from 'node:path';
+import type { Clock } from '@family-platform/domain';
+import {
+  commitHousekeepingMigration,
+} from './commit.js';
+import { previewHousekeepingBackup } from './preview.js';
+import { readHousekeepingData } from './read.js';
+import {
+  SqliteHousekeepingMigrationRepository,
+  type HousekeepingMigrationRepository,
+} from './repository.js';
+import {
+  createHousekeepingCommandService,
+  type CreateHousekeepingRecordInput,
+  type HousekeepingCommandResult,
+  type HousekeepingCommandService,
+  type UpdateHousekeepingRecordChanges,
+} from './service.js';
+import type {
+  HousekeepingBackupEnvelopeV2,
+  HousekeepingCleaningType,
+  HousekeepingRecordStatus,
+  HousekeepingRoomDetailV2,
+} from '../family-platform-v2/housekeeping.js';
+import type { CommittedHousekeepingRecord } from './types.js';
+
+export const HOUSEKEEPING_USER_SURFACE_PATH = '/housekeeping';
+export const HOUSEKEEPING_USER_SURFACE_API_PATH = '/housekeeping/api/records';
+export const DEFAULT_HOUSEKEEPING_HOUSEHOLD_ID = 'household-1';
+
+const DEFAULT_DATABASE_FILE_PATH = path.join(
+  process.cwd(),
+  '.runtime',
+  'fp2-b031-housekeeping',
+  'housekeeping.sqlite',
+);
+const MAX_JSON_BODY_BYTES = 256 * 1024;
+
+const defaultRoom = (roomNumber: string, audited: boolean): HousekeepingRoomDetailV2 => ({
+  no: '1',
+  roomNumber,
+  disinfectionTime: '09:10',
+  entryTime: '09:15',
+  exitTime: '09:45',
+  pillowcase: 2,
+  bedSheet: 2,
+  duvetCover: 1,
+  largeTowel: 2,
+  mediumTowel: 2,
+  footCloth: 1,
+  blanket: 1,
+  audited,
+  cleaningType: 'checkout',
+});
+
+const DEFAULT_HOUSEKEEPING_BACKUP: HousekeepingBackupEnvelopeV2 = {
+  format: 'family-platform-local-backup',
+  version: 2,
+  createdAt: 1_784_764_800_000,
+  includedDomains: ['accounting', 'gallery', 'housekeeping'],
+  domains: {
+    housekeeping: {
+      records: [{
+        id: 'imported-housekeeping-record',
+        housekeeperName: '王小美',
+        date: '2026-07-20',
+        rooms: [defaultRoom('101', true)],
+        totalBonus: 275,
+        status: 'confirmed',
+        imageUrl: 'blob:http://localhost/session-only-image',
+        dailySummary: {
+          checkout: 1,
+          stay: 0,
+          simple_stay: 0,
+          maintenance: 0,
+          notes: 'Imported Housekeeping record',
+        },
+        createdAt: 1_784_764_800_200,
+        updatedAt: '2026-07-20T10:00:00.000Z',
+      }],
+      settings: {
+        baseRate: 150,
+        bonusPerRoom: 150,
+        defaultRates: {
+          checkout: 125,
+          vacant: 125,
+          stay: 75,
+          stayDeep: 75,
+          stayBedding: 75,
+          public: 50,
+        },
+        roomBonusConfigs: [{
+          roomNumber: '101',
+          checkout: 125,
+          vacant: 125,
+          stay: 75,
+          stayDeep: 75,
+          stayBedding: 75,
+          public: 50,
+        }],
+        roomTypes: [{
+          id: 'standard',
+          name: 'Standard',
+          ratios: {
+            checkout: 1,
+            vacant: 1,
+            stay: 0.5,
+            stay_deep: 0.5,
+            stay_bedding: 0.5,
+            public: 0.3,
+            simple_stay: 0.1,
+            maintenance: 1,
+          },
+        }],
+        roomMapping: { '101': 'standard' },
+        standardCheckoutCount: 12,
+      },
+    },
+  },
+};
+
+interface PublicHousekeepingRecord {
+  readonly id: string;
+  readonly housekeeperName: string;
+  readonly date: string;
+  readonly rooms: readonly HousekeepingRoomDetailV2[];
+  readonly totalBonus: number;
+  readonly status: HousekeepingRecordStatus;
+  readonly dailySummary?: CommittedHousekeepingRecord['dailySummary'];
+}
+
+export interface HousekeepingUserSurfaceOptions {
+  readonly databaseFilePath?: string | undefined;
+  readonly householdId?: string | undefined;
+  readonly clock?: Clock | undefined;
+}
+
+export interface HousekeepingUserSurface {
+  readonly pageHtml: string;
+  readonly householdId: string;
+  handleRequest(req: http.IncomingMessage, res: http.ServerResponse): Promise<void>;
+  close(): void;
+}
+
+class HousekeepingRequestError extends Error {
+  readonly statusCode: number;
+  readonly code: string;
+
+  constructor(statusCode: number, code: string, message: string) {
+    super(message);
+    this.name = 'HousekeepingRequestError';
+    this.statusCode = statusCode;
+    this.code = code;
+  }
+}
+
+const isRecord = (value: unknown): value is Record<string, unknown> => (
+  typeof value === 'object' && value !== null && !Array.isArray(value)
+);
+
+const asString = (value: unknown): string => typeof value === 'string' ? value : '';
+
+const asNumber = (value: unknown): number => typeof value === 'number' ? value : Number.NaN;
+
+const publicRecord = (record: CommittedHousekeepingRecord): PublicHousekeepingRecord => ({
+  id: record.recordId,
+  housekeeperName: record.housekeeperName,
+  date: record.date,
+  rooms: structuredClone(record.rooms),
+  totalBonus: record.totalBonus,
+  status: record.status,
+  ...(record.dailySummary === undefined ? {} : {
+    dailySummary: structuredClone(record.dailySummary),
+  }),
+});
+
+const sendJson = (res: http.ServerResponse, statusCode: number, payload: unknown): void => {
+  if (res.headersSent || !res.writable) return;
+  const bodyText = JSON.stringify(payload);
+  res.writeHead(statusCode, {
+    'Content-Type': 'application/json; charset=utf-8',
+    'Cache-Control': 'no-store',
+    'Content-Length': Buffer.byteLength(bodyText, 'utf8'),
+  });
+  res.end(bodyText);
+};
+
+const sendHtml = (res: http.ServerResponse, bodyText: string): void => {
+  if (res.headersSent || !res.writable) return;
+  res.writeHead(200, {
+    'Content-Type': 'text/html; charset=utf-8',
+    'Cache-Control': 'no-store',
+    'Content-Length': Buffer.byteLength(bodyText, 'utf8'),
+  });
+  res.end(bodyText);
+};
+
+const sendNotFound = (res: http.ServerResponse): void => {
+  sendJson(res, 404, { ok: false, error: { code: 'not_found', message: 'Housekeeping route not found.' } });
+};
+
+const sendMethodNotAllowed = (res: http.ServerResponse, allow: string): void => {
+  res.setHeader('Allow', allow);
+  sendJson(res, 405, { ok: false, error: { code: 'method_not_allowed', message: 'Method not allowed.' } });
+};
+
+const readRequestBody = (req: http.IncomingMessage): Promise<Record<string, unknown>> => {
+  const declaredLength = req.headers['content-length'];
+  if (typeof declaredLength === 'string') {
+    const parsedLength = Number(declaredLength);
+    if (Number.isFinite(parsedLength) && parsedLength > MAX_JSON_BODY_BYTES) {
+      return Promise.reject(new HousekeepingRequestError(
+        413,
+        'payload_too_large',
+        'The Housekeeping request is too large.',
+      ));
+    }
+  }
+
+  return new Promise<Record<string, unknown>>((resolve, reject) => {
+    const chunks: Buffer[] = [];
+    let totalBytes = 0;
+    let settled = false;
+
+    const rejectOnce = (error: Error): void => {
+      if (settled) return;
+      settled = true;
+      reject(error);
+    };
+
+    req.on('data', (chunk: Buffer) => {
+      if (settled) return;
+      totalBytes += chunk.length;
+      if (totalBytes > MAX_JSON_BODY_BYTES) {
+        rejectOnce(new HousekeepingRequestError(
+          413,
+          'payload_too_large',
+          'The Housekeeping request is too large.',
+        ));
+        return;
+      }
+      chunks.push(chunk);
+    });
+    req.on('aborted', () => rejectOnce(new HousekeepingRequestError(
+      400,
+      'invalid_request',
+      'The Housekeeping request was interrupted.',
+    )));
+    req.on('error', () => rejectOnce(new HousekeepingRequestError(
+      400,
+      'invalid_request',
+      'The Housekeeping request could not be read.',
+    )));
+    req.on('end', () => {
+      if (settled) return;
+      settled = true;
+      const bodyText = Buffer.concat(chunks).toString('utf8');
+      if (bodyText.trim().length === 0) {
+        reject(new HousekeepingRequestError(400, 'invalid_request', 'A JSON request body is required.'));
+        return;
+      }
+      try {
+        const parsed: unknown = JSON.parse(bodyText);
+        if (!isRecord(parsed)) throw new Error('not an object');
+        resolve(parsed);
+      } catch {
+        reject(new HousekeepingRequestError(
+          400,
+          'invalid_request',
+          'The Housekeeping request body must be a JSON object.',
+        ));
+      }
+    });
+  });
+};
+
+const roomFromBody = (body: Record<string, unknown>): HousekeepingRoomDetailV2 => ({
+  no: '1',
+  roomNumber: asString(body.roomNumber),
+  disinfectionTime: asString(body.disinfectionTime),
+  entryTime: asString(body.entryTime),
+  exitTime: asString(body.exitTime),
+  pillowcase: asNumber(body.pillowcase ?? 0),
+  bedSheet: asNumber(body.bedSheet ?? 0),
+  duvetCover: asNumber(body.duvetCover ?? 0),
+  largeTowel: asNumber(body.largeTowel ?? 0),
+  mediumTowel: asNumber(body.mediumTowel ?? 0),
+  footCloth: asNumber(body.footCloth ?? 0),
+  blanket: asNumber(body.blanket ?? 0),
+  audited: typeof body.audited === 'boolean' ? body.audited : false,
+  cleaningType: (typeof body.cleaningType === 'string'
+    ? body.cleaningType
+    : 'checkout') as HousekeepingCleaningType,
+});
+
+const roomsFromBody = (body: Record<string, unknown>): readonly HousekeepingRoomDetailV2[] => (
+  Array.isArray(body.rooms)
+    ? body.rooms as readonly HousekeepingRoomDetailV2[]
+    : [roomFromBody(body)]
+);
+
+const createInputFromBody = (
+  householdId: string,
+  body: Record<string, unknown>,
+): CreateHousekeepingRecordInput => ({
+  householdId,
+  housekeeperName: asString(body.housekeeperName),
+  date: asString(body.date),
+  rooms: roomsFromBody(body),
+  totalBonus: asNumber(body.totalBonus),
+});
+
+const changesFromBody = (body: Record<string, unknown>): UpdateHousekeepingRecordChanges => {
+  const changes: {
+    housekeeperName?: string;
+    date?: string;
+    rooms?: readonly HousekeepingRoomDetailV2[];
+    totalBonus?: number;
+  } = {};
+  if (Object.hasOwn(body, 'housekeeperName')) changes.housekeeperName = asString(body.housekeeperName);
+  if (Object.hasOwn(body, 'date')) changes.date = asString(body.date);
+  if (Object.hasOwn(body, 'rooms')) changes.rooms = roomsFromBody(body);
+  if (Object.hasOwn(body, 'totalBonus')) changes.totalBonus = asNumber(body.totalBonus);
+  return changes;
+};
+
+const sendCommandResult = <T>(
+  res: http.ServerResponse,
+  result: HousekeepingCommandResult<T>,
+): void => {
+  if (result.status === 'success') {
+    const value = isRecord(result.value)
+      && typeof result.value.recordId === 'string'
+      && typeof result.value.householdId === 'string'
+      ? publicRecord(result.value as unknown as CommittedHousekeepingRecord)
+      : result.value;
+    sendJson(res, 200, { ok: true, operation: result.operation, value });
+    return;
+  }
+  if (result.status === 'invalid') {
+    sendJson(res, 400, {
+      ok: false,
+      error: {
+        code: 'validation_error',
+        message: result.issues.join(' '),
+        issues: result.issues,
+      },
+    });
+    return;
+  }
+  if (result.status === 'not_found') {
+    sendJson(res, 404, { ok: false, error: { code: 'not_found', message: 'Housekeeping record not found.' } });
+    return;
+  }
+  if (result.status === 'conflict') {
+    sendJson(res, 409, { ok: false, error: { code: 'conflict', message: result.message } });
+    return;
+  }
+  sendJson(res, 500, { ok: false, error: { code: 'operation_failed', message: result.message } });
+};
+
+const recordIdFromPath = (pathname: string, suffix: string): string | undefined => {
+  if (!pathname.startsWith(HOUSEKEEPING_USER_SURFACE_API_PATH + '/')) return undefined;
+  const raw = pathname.slice((HOUSEKEEPING_USER_SURFACE_API_PATH + '/').length);
+  if (!raw.endsWith(suffix)) return undefined;
+  const value = raw.slice(0, raw.length - suffix.length);
+  if (value.length === 0 || value.includes('/')) return undefined;
+  try {
+    return decodeURIComponent(value);
+  } catch {
+    return undefined;
+  }
+};
+
+const seedHousekeepingRepository = (
+  repository: HousekeepingMigrationRepository,
+  householdId: string,
+  clock: Clock,
+): void => {
+  if (repository.listRuns(householdId).length > 0 || repository.listActiveRecords(householdId).length > 0) {
+    return;
+  }
+  const preview = previewHousekeepingBackup(DEFAULT_HOUSEKEEPING_BACKUP, householdId);
+  const result = commitHousekeepingMigration({ preview, repository, clock });
+  if (result.status === 'blocked') {
+    throw new Error('The default Housekeeping record could not be validated.');
+  }
+  if (result.status === 'failed') {
+    throw new Error('The default Housekeeping record could not be persisted.');
+  }
+};
+
+const renderHousekeepingHtml = (): string => `<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Housekeeping | Family Platform</title>
+  <style>
+    :root { color-scheme: light; font-family: Inter, ui-sans-serif, system-ui, sans-serif; color: #17202a; background: #f4f7f8; }
+    * { box-sizing: border-box; }
+    body { margin: 0; }
+    main { width: min(1120px, calc(100% - 32px)); margin: 0 auto; padding: 32px 0 56px; }
+    h1, h2, p { margin-top: 0; }
+    h1 { margin-bottom: 8px; font-size: clamp(1.75rem, 4vw, 2.5rem); }
+    h2 { margin-bottom: 16px; font-size: 1.2rem; }
+    .lede { max-width: 720px; color: #52606d; margin-bottom: 24px; }
+    .panel { background: #fff; border: 1px solid #d7e0e5; border-radius: 16px; box-shadow: 0 8px 24px rgb(28 48 64 / 6%); padding: 22px; margin-top: 18px; }
+    .form-grid { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 16px; align-items: end; }
+    label { display: grid; gap: 7px; color: #364152; font-size: .9rem; font-weight: 650; }
+    input, select, button { font: inherit; }
+    input, select { width: 100%; min-height: 42px; border: 1px solid #b8c7d1; border-radius: 9px; padding: 8px 10px; background: #fff; color: #17202a; }
+    input:focus, select:focus, button:focus-visible { outline: 3px solid #9ed8e5; outline-offset: 2px; }
+    button { min-height: 42px; border: 0; border-radius: 9px; padding: 8px 14px; background: #126782; color: #fff; cursor: pointer; font-weight: 700; }
+    button.secondary { background: #e9f1f4; color: #18556a; }
+    button.danger { background: #a33a42; }
+    button:disabled { cursor: wait; opacity: .62; }
+    .required { color: #a33a42; }
+    .feedback { border-color: #8bc7a0; background: #f1fbf4; color: #1b5e31; }
+    .feedback.error { border-color: #e2a1a6; background: #fff4f4; color: #8a2730; }
+    .record-list { display: grid; gap: 16px; }
+    .record-card { border: 1px solid #d7e0e5; border-radius: 13px; padding: 18px; background: #fbfdfd; }
+    .record-header { display: flex; justify-content: space-between; gap: 16px; align-items: flex-start; margin-bottom: 14px; }
+    .record-header h3 { margin: 0 0 5px; font-size: 1.08rem; }
+    .record-meta, .room-meta { color: #52606d; font-size: .9rem; }
+    .status { display: inline-flex; border-radius: 999px; padding: 5px 10px; background: #e9f1f4; color: #18556a; font-size: .82rem; font-weight: 750; white-space: nowrap; }
+    .record-form { display: grid; grid-template-columns: 1.1fr 1fr 1fr .8fr auto; gap: 12px; align-items: end; }
+    .record-actions { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 14px; }
+    .room-summary { margin: 0; padding: 12px; border-radius: 9px; background: #f0f5f6; }
+    .state { color: #52606d; padding: 22px 0 6px; }
+    .state.error { color: #8a2730; }
+    .visually-hidden { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; }
+    @media (max-width: 850px) { .form-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); } .record-form { grid-template-columns: repeat(2, minmax(0, 1fr)); } .record-form button { grid-column: span 2; } }
+    @media (max-width: 560px) { main { width: min(100% - 20px, 1120px); padding-top: 20px; } .panel { padding: 16px; border-radius: 12px; } .form-grid, .record-form { grid-template-columns: 1fr; } .record-form button { grid-column: auto; } .record-header { display: grid; } }
+  </style>
+</head>
+<body>
+  <main id="app">
+    <header>
+      <h1>Housekeeping</h1>
+      <p class="lede">Manage canonical Housekeeping records. Changes are saved through the Family Platform domain service and reloaded from the persisted read model.</p>
+    </header>
+
+    <div id="feedback" class="panel feedback" role="status" aria-live="polite" hidden></div>
+
+    <section class="panel" aria-labelledby="create-title">
+      <h2 id="create-title">Add a record</h2>
+      <form id="create-form" class="form-grid">
+        <label>Housekeeper <span class="required">*</span><input name="housekeeperName" required autocomplete="name"></label>
+        <label>Date <span class="required">*</span><input name="date" type="date" required></label>
+        <label>Room number <span class="required">*</span><input name="roomNumber" required inputmode="numeric"></label>
+        <label>Cleaning type <select name="cleaningType">
+          <option value="checkout">Checkout</option>
+          <option value="vacant">Vacant</option>
+          <option value="stay">Stay</option>
+          <option value="stay_deep">Stay deep</option>
+          <option value="stay_bedding">Stay bedding</option>
+          <option value="public">Public</option>
+          <option value="simple_stay">Simple stay</option>
+          <option value="maintenance">Maintenance</option>
+        </select></label>
+        <label>Bonus <span class="required">*</span><input name="totalBonus" type="number" min="0" step="0.01" required inputmode="decimal"></label>
+        <button type="submit">Create record</button>
+      </form>
+    </section>
+
+    <section class="panel" aria-labelledby="records-title">
+      <div class="record-header"><div><h2 id="records-title">Records</h2><p class="record-meta">Imported and newly created records use the same canonical list.</p></div><button id="reload-button" class="secondary" type="button">Refresh</button></div>
+      <div id="record-list" class="record-list" aria-live="polite">
+        <p id="loading-state" class="state">Loading Housekeeping records…</p>
+      </div>
+    </section>
+  </main>
+
+  <script>
+    (() => {
+      const recordList = document.getElementById('record-list');
+      const createForm = document.getElementById('create-form');
+      const feedback = document.getElementById('feedback');
+      const reloadButton = document.getElementById('reload-button');
+      let records = [];
+      let loading = true;
+      let loadError = '';
+
+      const escapeHtml = (value) => String(value ?? '').replace(/[&<>'"]/g, (character) => ({
+        '&': '&amp;', '<': '&lt;', '>': '&gt;', "'": '&#39;', '"': '&quot;'
+      })[character]);
+
+      const setFeedback = (message, isError = false) => {
+        feedback.textContent = message;
+        feedback.className = isError ? 'panel feedback error' : 'panel feedback';
+        feedback.hidden = !message;
+      };
+
+      const requestJson = async (url, options = {}) => {
+        const response = await fetch(url, { ...options, headers: { 'Content-Type': 'application/json', ...(options.headers || {}) } });
+        const payload = await response.json().catch(() => ({}));
+        if (!response.ok || payload.ok === false) {
+          throw new Error(payload.error?.message || 'Housekeeping request failed.');
+        }
+        return payload;
+      };
+
+      const roomSummary = (record) => {
+        if (!record.rooms || record.rooms.length === 0) return 'No room details';
+        return record.rooms.map((room) => String(room.roomNumber ?? '') + ' · ' + String(room.cleaningType ?? '')).join(', ');
+      };
+
+      const recordCard = (record) => {
+        const firstRoom = record.rooms?.[0] || { roomNumber: '', cleaningType: 'checkout' };
+        const nextStatus = record.status === 'pending' ? 'confirmed' : 'pending';
+        const nextStatusLabel = record.status === 'pending' ? 'Mark complete' : 'Mark incomplete';
+        return '<article class="record-card" data-record-id="' + escapeHtml(record.id) + '">' +
+          '<div class="record-header"><div><h3>' + escapeHtml(record.housekeeperName) + '</h3>' +
+          '<p class="record-meta">' + escapeHtml(record.date) + ' · $' + escapeHtml(record.totalBonus) + ' · ' + escapeHtml(roomSummary(record)) + '</p></div>' +
+          '<span class="status">' + escapeHtml(record.status) + '</span></div>' +
+          '<p class="room-summary"><strong>Room work:</strong> ' + escapeHtml(roomSummary(record)) + '</p>' +
+          '<form class="record-form" data-edit-form="' + escapeHtml(record.id) + '">' +
+          '<label>Housekeeper<input name="housekeeperName" required value="' + escapeHtml(record.housekeeperName) + '"></label>' +
+          '<label>Date<input name="date" type="date" required value="' + escapeHtml(record.date) + '"></label>' +
+          '<label>Room number<input name="roomNumber" required value="' + escapeHtml(firstRoom.roomNumber) + '"></label>' +
+          '<label>Bonus<input name="totalBonus" type="number" min="0" step="0.01" required value="' + escapeHtml(record.totalBonus) + '"></label>' +
+          '<button type="submit">Save changes</button></form>' +
+          '<div class="record-actions">' +
+          '<button type="button" class="secondary status-action" data-record-id="' + escapeHtml(record.id) + '" data-next-status="' + nextStatus + '">' + nextStatusLabel + '</button>' +
+          '<button type="button" class="danger delete-action" data-record-id="' + escapeHtml(record.id) + '">Delete</button>' +
+          '</div></article>';
+      };
+
+      const render = () => {
+        if (loading) {
+          recordList.innerHTML = '<p id="loading-state" class="state">Loading Housekeeping records…</p>';
+          return;
+        }
+        if (loadError) {
+          recordList.innerHTML = '<div class="state error"><p>' + escapeHtml(loadError) + '</p><button type="button" class="secondary retry-action">Retry</button></div>';
+          return;
+        }
+        if (records.length === 0) {
+          recordList.innerHTML = '<p class="state" data-empty-state>No Housekeeping records yet. Add the first record above.</p>';
+          return;
+        }
+        recordList.innerHTML = records.map(recordCard).join('');
+      };
+
+      const loadRecords = async (showLoading = true) => {
+        loading = showLoading;
+        loadError = '';
+        render();
+        try {
+          const payload = await requestJson('/housekeeping/api/records', { method: 'GET', headers: {} });
+          records = Array.isArray(payload.records) ? payload.records : [];
+        } catch (error) {
+          loadError = error instanceof Error ? error.message : 'Housekeeping records could not be loaded.';
+        } finally {
+          loading = false;
+          render();
+        }
+      };
+
+      createForm.addEventListener('submit', async (event) => {
+        event.preventDefault();
+        const button = createForm.querySelector('button[type="submit"]');
+        button.disabled = true;
+        setFeedback('Saving Housekeeping record…');
+        const formData = new FormData(createForm);
+        try {
+          await requestJson('/housekeeping/api/records', {
+            method: 'POST',
+            body: JSON.stringify({
+              housekeeperName: formData.get('housekeeperName'),
+              date: formData.get('date'),
+              roomNumber: formData.get('roomNumber'),
+              cleaningType: formData.get('cleaningType'),
+              totalBonus: Number(formData.get('totalBonus'))
+            })
+          });
+          createForm.reset();
+          setFeedback('Housekeeping record created.');
+          await loadRecords(false);
+        } catch (error) {
+          setFeedback(error instanceof Error ? error.message : 'Housekeeping record could not be created.', true);
+        } finally {
+          button.disabled = false;
+        }
+      });
+
+      recordList.addEventListener('submit', async (event) => {
+        const form = event.target.closest('[data-edit-form]');
+        if (!form) return;
+        event.preventDefault();
+        const recordId = form.dataset.editForm;
+        const record = records.find((item) => item.id === recordId);
+        if (!record) return;
+        const button = form.querySelector('button[type="submit"]');
+        button.disabled = true;
+        const formData = new FormData(form);
+        const rooms = (record.rooms || []).map((room, index) => index === 0 ? {
+          ...room,
+          roomNumber: formData.get('roomNumber'),
+        } : room);
+        try {
+          await requestJson('/housekeeping/api/records/' + encodeURIComponent(recordId), {
+            method: 'PATCH',
+            body: JSON.stringify({
+              housekeeperName: formData.get('housekeeperName'),
+              date: formData.get('date'),
+              totalBonus: Number(formData.get('totalBonus')),
+              rooms
+            })
+          });
+          setFeedback('Housekeeping record updated.');
+          await loadRecords(false);
+        } catch (error) {
+          setFeedback(error instanceof Error ? error.message : 'Housekeeping record could not be updated.', true);
+        } finally {
+          button.disabled = false;
+        }
+      });
+
+      recordList.addEventListener('click', async (event) => {
+        const target = event.target.closest('button');
+        if (!target) return;
+        if (target.classList.contains('retry-action')) {
+          await loadRecords(true);
+          return;
+        }
+        const recordId = target.dataset.recordId;
+        if (!recordId) return;
+        if (target.classList.contains('status-action')) {
+          target.disabled = true;
+          try {
+            await requestJson('/housekeeping/api/records/' + encodeURIComponent(recordId) + '/status', {
+              method: 'PATCH',
+              body: JSON.stringify({ status: target.dataset.nextStatus })
+            });
+            setFeedback('Housekeeping status updated.');
+            await loadRecords(false);
+          } catch (error) {
+            setFeedback(error instanceof Error ? error.message : 'Housekeeping status could not be updated.', true);
+            target.disabled = false;
+          }
+          return;
+        }
+        if (target.classList.contains('delete-action')) {
+          if (target.dataset.confirmed !== 'true') {
+            target.dataset.confirmed = 'true';
+            target.textContent = 'Confirm delete';
+            return;
+          }
+          target.disabled = true;
+          try {
+            await requestJson('/housekeeping/api/records/' + encodeURIComponent(recordId), { method: 'DELETE' });
+            setFeedback('Housekeeping record deleted.');
+            await loadRecords(false);
+          } catch (error) {
+            setFeedback(error instanceof Error ? error.message : 'Housekeeping record could not be deleted.', true);
+            target.disabled = false;
+          }
+        }
+      });
+
+      reloadButton.addEventListener('click', () => { void loadRecords(true); });
+      void loadRecords(true);
+    })();
+  </script>
+</body>
+</html>`;
+
+export function createHousekeepingUserSurface(
+  options: HousekeepingUserSurfaceOptions = {},
+): HousekeepingUserSurface {
+  const householdId = options.householdId ?? DEFAULT_HOUSEKEEPING_HOUSEHOLD_ID;
+  if (householdId.trim().length === 0) throw new Error('Housekeeping householdId must be non-empty.');
+  const databaseFilePath = options.databaseFilePath ?? DEFAULT_DATABASE_FILE_PATH;
+  fs.mkdirSync(path.dirname(databaseFilePath), { recursive: true });
+  const repository = new SqliteHousekeepingMigrationRepository(databaseFilePath);
+  const clock: Clock = options.clock ?? { now: () => Date.now() };
+  seedHousekeepingRepository(repository, householdId, clock);
+  const service = createHousekeepingCommandService({ repository, clock });
+  const pageHtml = renderHousekeepingHtml();
+
+  const handleApiRequest = async (
+    req: http.IncomingMessage,
+    res: http.ServerResponse,
+    url: URL,
+  ): Promise<void> => {
+    if (url.pathname === HOUSEKEEPING_USER_SURFACE_API_PATH) {
+      if (req.method === 'GET') {
+        const readModel = readHousekeepingData(repository, householdId);
+        sendJson(res, 200, {
+          ok: true,
+          records: readModel.records.map(publicRecord),
+        });
+        return;
+      }
+      if (req.method === 'POST') {
+        const body = await readRequestBody(req);
+        sendCommandResult(res, service.createRecord(createInputFromBody(householdId, body)));
+        return;
+      }
+      sendMethodNotAllowed(res, 'GET, POST');
+      return;
+    }
+
+    const statusRecordId = recordIdFromPath(url.pathname, '/status');
+    if (statusRecordId !== undefined) {
+      if (req.method !== 'PATCH') {
+        sendMethodNotAllowed(res, 'PATCH');
+        return;
+      }
+      const body = await readRequestBody(req);
+      const statusValue = typeof body.status === 'string' ? body.status : '';
+      sendCommandResult(res, service.updateRecordStatus({
+        householdId,
+        recordId: statusRecordId,
+        status: statusValue as HousekeepingRecordStatus,
+      }));
+      return;
+    }
+
+    const recordId = recordIdFromPath(url.pathname, '');
+    if (recordId === undefined) {
+      sendNotFound(res);
+      return;
+    }
+    if (req.method === 'PATCH') {
+      const body = await readRequestBody(req);
+      sendCommandResult(res, service.updateRecord({
+        householdId,
+        recordId,
+        changes: changesFromBody(body),
+      }));
+      return;
+    }
+    if (req.method === 'DELETE') {
+      sendCommandResult(res, service.deleteRecord({ householdId, recordId }));
+      return;
+    }
+    sendMethodNotAllowed(res, 'PATCH, DELETE');
+  };
+
+  return {
+    pageHtml,
+    householdId,
+    async handleRequest(req, res) {
+      const url = new URL(req.url ?? '/', `http://${req.headers.host ?? 'localhost'}`);
+      if (url.pathname === HOUSEKEEPING_USER_SURFACE_PATH || url.pathname === HOUSEKEEPING_USER_SURFACE_PATH + '/') {
+        if (req.method !== 'GET') {
+          sendMethodNotAllowed(res, 'GET');
+          return;
+        }
+        sendHtml(res, pageHtml);
+        return;
+      }
+      if (url.pathname === HOUSEKEEPING_USER_SURFACE_API_PATH || url.pathname.startsWith(HOUSEKEEPING_USER_SURFACE_API_PATH + '/')) {
+        try {
+          await handleApiRequest(req, res, url);
+        } catch (error) {
+          if (error instanceof HousekeepingRequestError) {
+            sendJson(res, error.statusCode, { ok: false, error: { code: error.code, message: error.message } });
+          } else {
+            sendJson(res, 500, { ok: false, error: { code: 'internal_error', message: 'Housekeeping request failed.' } });
+          }
+        }
+        return;
+      }
+      sendNotFound(res);
+    },
+    close() {
+      repository.close();
+    },
+  };
+}

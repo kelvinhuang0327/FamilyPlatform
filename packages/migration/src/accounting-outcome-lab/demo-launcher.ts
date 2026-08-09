@@ -4,6 +4,7 @@ export interface AccountingOutcomeLabDemoLauncherOptions {
   readonly host?: string;
   readonly port?: number;
   readonly silent?: boolean;
+  readonly housekeepingDatabaseFilePath?: string | undefined;
 }
 
 export interface AccountingOutcomeLabDemoLauncherInstance {
@@ -18,6 +19,8 @@ export interface AccountingOutcomeLabDemoLauncherInstance {
   readonly galleryJsonUrl: string;
   readonly galleryImportHtmlUrl: string;
   readonly galleryImportJsonUrl: string;
+  readonly housekeepingHtmlUrl?: string;
+  readonly housekeepingApiUrl?: string;
   stop(): Promise<void>;
 }
 
@@ -30,7 +33,11 @@ export async function startAccountingOutcomeLabDemoLauncher(
   }
 
   const port = options.port ?? (process.env.PORT ? parseInt(process.env.PORT, 10) : 0);
-  const server = createOutcomeLabServer({ host, port });
+  const server = createOutcomeLabServer({
+    host,
+    port,
+    housekeepingDatabaseFilePath: options.housekeepingDatabaseFilePath,
+  });
   const bound = await server.start();
 
   const baseUrl = `http://${bound.host}:${bound.port}`;
@@ -42,6 +49,8 @@ export async function startAccountingOutcomeLabDemoLauncher(
   const galleryJsonUrl = `${baseUrl}/demo/gallery-migration.json`;
   const galleryImportHtmlUrl = `${baseUrl}/demo/gallery-import`;
   const galleryImportJsonUrl = `${baseUrl}/demo/gallery-import.json`;
+  const housekeepingHtmlUrl = `${baseUrl}/housekeeping`;
+  const housekeepingApiUrl = `${baseUrl}/housekeeping/api/records`;
 
   if (!options.silent) {
     console.log('[Synthetic Evaluation] Family Migration Control Center Demo Server');
@@ -54,6 +63,8 @@ export async function startAccountingOutcomeLabDemoLauncher(
     console.log(`JSON Gallery Migration URL: ${galleryJsonUrl}`);
     console.log(`HTML Gallery Import URL: ${galleryImportHtmlUrl}`);
     console.log(`JSON Gallery Import URL: ${galleryImportJsonUrl}`);
+    console.log(`HTML Housekeeping URL: ${housekeepingHtmlUrl}`);
+    console.log(`Housekeeping API URL: ${housekeepingApiUrl}`);
   }
 
   return {
@@ -68,6 +79,8 @@ export async function startAccountingOutcomeLabDemoLauncher(
     galleryJsonUrl,
     galleryImportHtmlUrl,
     galleryImportJsonUrl,
+    housekeepingHtmlUrl,
+    housekeepingApiUrl,
     stop: async () => {
       await server.stop();
     },

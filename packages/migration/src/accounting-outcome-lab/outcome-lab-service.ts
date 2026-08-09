@@ -30,6 +30,11 @@ import {
   computeUnifiedControlCenterResult,
   renderUnifiedControlCenterHtml,
 } from '../unified-control-center/index.js';
+import {
+  createHousekeepingUserSurface,
+  HOUSEKEEPING_USER_SURFACE_PATH,
+  type HousekeepingUserSurface,
+} from '../housekeeping/user-surface.js';
 
 export interface OutcomeLabResult {
   readonly status: 'success';
@@ -141,6 +146,7 @@ export async function runAccountingOutcomeLab(
 export interface OutcomeLabServerOptions {
   readonly host?: string;
   readonly port?: number;
+  readonly housekeepingDatabaseFilePath?: string | undefined;
 }
 
 export interface OutcomeLabServer {
@@ -159,6 +165,7 @@ export function createOutcomeLabServer(
 
   let server: http.Server | null = null;
   let activePort: number | undefined = undefined;
+  let housekeepingSurface: HousekeepingUserSurface | null = null;
 
   return {
     get baseUrl() {
@@ -196,6 +203,9 @@ export function createOutcomeLabServer(
         isLoopbackOnly: host === '127.0.0.1',
       });
       const unifiedControlCenterHtml = renderUnifiedControlCenterHtml(unifiedControlCenterResult);
+      housekeepingSurface = createHousekeepingUserSurface({
+        databaseFilePath: options.housekeepingDatabaseFilePath,
+      });
 
       const sendHtml = (res: http.ServerResponse, body: string) => {
         res.writeHead(200, {
@@ -215,6 +225,12 @@ export function createOutcomeLabServer(
 
       server = http.createServer((req, res) => {
         const url = new URL(req.url ?? '/', `http://${req.headers.host}`);
+
+        if (url.pathname === HOUSEKEEPING_USER_SURFACE_PATH
+          || url.pathname.startsWith(HOUSEKEEPING_USER_SURFACE_PATH + '/')) {
+          void housekeepingSurface?.handleRequest(req, res);
+          return;
+        }
 
         if (url.pathname === '/demo' || url.pathname === '/demo/') {
           sendHtml(res, unifiedControlCenterHtml);
@@ -295,6 +311,10 @@ export function createOutcomeLabServer(
         });
         server = null;
         activePort = undefined;
+      }
+      if (housekeepingSurface) {
+        housekeepingSurface.close();
+        housekeepingSurface = null;
       }
     },
   };
