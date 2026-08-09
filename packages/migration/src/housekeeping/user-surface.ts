@@ -1,7 +1,11 @@
 import * as fs from 'node:fs';
 import * as http from 'node:http';
 import * as path from 'node:path';
-import type { Clock } from '@family-platform/domain';
+import type { AccountingHttpHeaderValue, Clock } from '@family-platform/domain';
+import type {
+  AccountingHttpRequestInfo,
+  AccountingTrustedContextResolver,
+} from '../accounting/node-http-server.js';
 import {
   commitHousekeepingMigration,
 } from './commit.js';
@@ -28,7 +32,6 @@ import type { CommittedHousekeepingRecord } from './types.js';
 
 export const HOUSEKEEPING_USER_SURFACE_PATH = '/housekeeping';
 export const HOUSEKEEPING_USER_SURFACE_API_PATH = '/housekeeping/api/records';
-export const DEFAULT_HOUSEKEEPING_HOUSEHOLD_ID = 'household-1';
 
 const DEFAULT_DATABASE_FILE_PATH = path.join(
   process.cwd(),
@@ -133,13 +136,13 @@ interface PublicHousekeepingRecord {
 
 export interface HousekeepingUserSurfaceOptions {
   readonly databaseFilePath?: string | undefined;
-  readonly householdId?: string | undefined;
+  readonly resolveTrustedContext: AccountingTrustedContextResolver;
+  readonly seedHouseholdId?: string | undefined;
   readonly clock?: Clock | undefined;
 }
 
 export interface HousekeepingUserSurface {
   readonly pageHtml: string;
-  readonly householdId: string;
   handleRequest(req: http.IncomingMessage, res: http.ServerResponse): Promise<void>;
   close(): void;
 }
@@ -275,6 +278,35 @@ const readRequestBody = (req: http.IncomingMessage): Promise<Record<string, unkn
     });
   });
 };
+
+const reconstructHeaders = (
+  rawHeaders: readonly string[],
+): Record<string, AccountingHttpHeaderValue> => {
+  const result: Record<string, AccountingHttpHeaderValue> = {};
+
+  for (let index = 0; index + 1 < rawHeaders.length; index += 2) {
+    const name = rawHeaders[index];
+    const value = rawHeaders[index + 1];
+    if (name === undefined || value === undefined) continue;
+
+    const existing = result[name];
+    if (existing === undefined) {
+      result[name] = value;
+    } else if (typeof existing === 'string') {
+      result[name] = [existing, value];
+    } else {
+      result[name] = [...existing, value];
+    }
+  }
+
+  return result;
+};
+
+const requestInfoFrom = (req: http.IncomingMessage): AccountingHttpRequestInfo => ({
+  method: req.method ?? '',
+  path: req.url ?? '',
+  headers: reconstructHeaders(req.rawHeaders),
+});
 
 const roomFromBody = (body: Record<string, unknown>): HousekeepingRoomDetailV2 => ({
   no: '1',
@@ -670,15 +702,20 @@ const renderHousekeepingHtml = (): string => `<!doctype html>
 </html>`;
 
 export function createHousekeepingUserSurface(
-  options: HousekeepingUserSurfaceOptions = {},
+  options: HousekeepingUserSurfaceOptions,
 ): HousekeepingUserSurface {
-  const householdId = options.householdId ?? DEFAULT_HOUSEKEEPING_HOUSEHOLD_ID;
-  if (householdId.trim().length === 0) throw new Error('Housekeeping householdId must be non-empty.');
+  if (typeof options.resolveTrustedContext !== 'function') {
+    throw new TypeError('Housekeeping trusted household context is required.');
+  }
+  const seedHouseholdId = options.seedHouseholdId?.trim();
+  if (options.seedHouseholdId !== undefined && !seedHouseholdId) {
+    throw new Error('Housekeeping seedHouseholdId must be non-empty.');
+  }
   const databaseFilePath = options.databaseFilePath ?? DEFAULT_DATABASE_FILE_PATH;
   fs.mkdirSync(path.dirname(databaseFilePath), { recursive: true });
   const repository = new SqliteHousekeepingMigrationRepository(databaseFilePath);
   const clock: Clock = options.clock ?? { now: () => Date.now() };
-  seedHousekeepingRepository(repository, householdId, clock);
+  if (seedHouseholdId !== undefined) seedHousekeepingRepository(repository, seedHouseholdId, clock);
   const service = createHousekeepingCommandService({ repository, clock });
   const pageHtml = renderHousekeepingHtml();
 
@@ -687,6 +724,16 @@ export function createHousekeepingUserSurface(
     res: http.ServerResponse,
     url: URL,
   ): Promise<void> => {
+    const trustedContext = await options.resolveTrustedContext(requestInfoFrom(req));
+    const householdId = trustedContext.actor.householdId.trim();
+    if (!householdId) {
+      throw new HousekeepingRequestError(
+        500,
+        'internal_error',
+        'Housekeeping trusted household context is unavailable.',
+      );
+    }
+
     if (url.pathname === HOUSEKEEPING_USER_SURFACE_API_PATH) {
       if (req.method === 'GET') {
         const readModel = readHousekeepingData(repository, householdId);
@@ -744,7 +791,6 @@ export function createHousekeepingUserSurface(
 
   return {
     pageHtml,
-    householdId,
     async handleRequest(req, res) {
       const url = new URL(req.url ?? '/', `http://${req.headers.host ?? 'localhost'}`);
       if (url.pathname === HOUSEKEEPING_USER_SURFACE_PATH || url.pathname === HOUSEKEEPING_USER_SURFACE_PATH + '/') {

@@ -1,8 +1,16 @@
 import { after, describe, test } from 'node:test';
 import assert from 'node:assert/strict';
 import * as fs from 'node:fs';
+import * as http from 'node:http';
 import * as path from 'node:path';
-import { startAccountingOutcomeLabDemoLauncher } from '../src/index.js';
+import {
+  createAccountingTrustedSessionResolver,
+  createHousekeepingCommandService,
+  createHousekeepingUserSurface,
+  readHousekeepingData,
+  SqliteHousekeepingMigrationRepository,
+  startAccountingOutcomeLabDemoLauncher,
+} from '../src/index.js';
 
 const runtimeRoot = path.join(process.cwd(), '.runtime', 'fp2-b031-housekeeping-test');
 fs.mkdirSync(runtimeRoot, { recursive: true });
@@ -40,6 +48,39 @@ const jsonInit = (method: string, body: unknown): RequestInit => ({
   headers: { 'content-type': 'application/json' },
   body: JSON.stringify(body),
 });
+
+const trustedContextFor = (householdId: string) => createAccountingTrustedSessionResolver({
+  resolveVerifiedSession: () => ({
+    subjectId: `subject-${householdId}`,
+    actor: {
+      subjectId: `subject-${householdId}`,
+      householdId,
+    },
+    authorizedHouseholdId: householdId,
+    authorizationEpoch: `epoch-${householdId}`,
+    active: true,
+    revoked: false,
+  }),
+});
+
+const startSurfaceServer = async (surface: ReturnType<typeof createHousekeepingUserSurface>) => {
+  const server = http.createServer((req, res) => {
+    void surface.handleRequest(req, res);
+  });
+  await new Promise<void>((resolve, reject) => {
+    server.once('error', reject);
+    server.listen(0, '127.0.0.1', () => resolve());
+  });
+  const address = server.address();
+  if (address === null || typeof address === 'string') throw new Error('Expected a TCP server address.');
+  return {
+    baseUrl: `http://127.0.0.1:${address.port}`,
+    close: async () => {
+      await new Promise<void>((resolve, reject) => server.close(error => (error ? reject(error) : resolve())));
+      surface.close();
+    },
+  };
+};
 
 describe('Housekeeping user-facing surface', () => {
   test('renders canonical records and completes the bounded CRUD journey', async () => {
@@ -161,6 +202,117 @@ describe('Housekeeping user-facing surface', () => {
       );
     } finally {
       await launcher.stop();
+    }
+  });
+
+  test('uses trusted household context for reads and mutations and ignores client household input', async () => {
+    const directory = fs.mkdtempSync(path.join(runtimeRoot, 'isolation-'));
+    const databaseFilePath = path.join(directory, 'housekeeping.sqlite');
+    const clock = { now: () => 1_784_937_600_000 };
+    const seedRepository = new SqliteHousekeepingMigrationRepository(databaseFilePath);
+    try {
+      const seedService = createHousekeepingCommandService({
+        repository: seedRepository,
+        clock,
+        idGenerator: () => 'household-b-record',
+      });
+      const seeded = seedService.createRecord({
+        householdId: 'household-b',
+        housekeeperName: 'Household B',
+        date: '2026-08-03',
+        rooms: [{
+          no: '1',
+          roomNumber: '201',
+          disinfectionTime: '',
+          entryTime: '',
+          exitTime: '',
+          pillowcase: 0,
+          bedSheet: 0,
+          duvetCover: 0,
+          largeTowel: 0,
+          mediumTowel: 0,
+          footCloth: 0,
+          blanket: 0,
+          audited: false,
+          cleaningType: 'checkout',
+        }],
+        totalBonus: 180,
+      });
+      assert.equal(seeded.status, 'success');
+    } finally {
+      seedRepository.close();
+    }
+
+    const surface = createHousekeepingUserSurface({
+      databaseFilePath,
+      resolveTrustedContext: trustedContextFor('household-a'),
+      seedHouseholdId: 'household-a',
+      clock,
+    });
+    const server = await startSurfaceServer(surface);
+
+    try {
+      const initial = await request(`${server.baseUrl}/housekeeping/api/records`);
+      assert.equal(initial.status, 200);
+      assert.deepEqual(initial.json.records.map((record: { id: string }) => record.id), [
+        'imported-housekeeping-record',
+      ]);
+
+      const created = await request(
+        `${server.baseUrl}/housekeeping/api/records`,
+        jsonInit('POST', {
+          householdId: 'household-b',
+          housekeeperName: 'Household A',
+          date: '2026-08-04',
+          roomNumber: '102',
+          cleaningType: 'checkout',
+          totalBonus: 200,
+        }),
+      );
+      assert.equal(created.status, 200);
+      assert.equal(created.json.ok, true);
+      const createdId = created.json.value.id;
+      assert.equal(typeof createdId, 'string');
+
+      const crossHouseholdUpdate = await request(
+        `${server.baseUrl}/housekeeping/api/records/household-b-record`,
+        jsonInit('PATCH', { householdId: 'household-b', housekeeperName: 'Should not change' }),
+      );
+      assert.equal(crossHouseholdUpdate.status, 404);
+
+      const crossHouseholdStatus = await request(
+        `${server.baseUrl}/housekeeping/api/records/household-b-record/status`,
+        jsonInit('PATCH', { householdId: 'household-b', status: 'audited' }),
+      );
+      assert.equal(crossHouseholdStatus.status, 404);
+
+      const crossHouseholdDelete = await request(
+        `${server.baseUrl}/housekeeping/api/records/household-b-record`,
+        { method: 'DELETE' },
+      );
+      assert.equal(crossHouseholdDelete.status, 404);
+
+      const visible = await request(`${server.baseUrl}/housekeeping/api/records`);
+      assert.deepEqual(visible.json.records.map((record: { id: string }) => record.id), [
+        'imported-housekeeping-record',
+        createdId,
+      ]);
+    } finally {
+      await server.close();
+    }
+
+    const reopened = new SqliteHousekeepingMigrationRepository(databaseFilePath);
+    try {
+      const householdA = readHousekeepingData(reopened, 'household-a');
+      const householdB = readHousekeepingData(reopened, 'household-b');
+      assert.equal(householdA.records.length, 2);
+      assert.equal(householdA.records.some(record => record.housekeeperName === 'Household A'), true);
+      assert.deepEqual(householdB.records.map(record => record.recordId), ['household-b-record']);
+      assert.equal(householdB.records[0]?.housekeeperName, 'Household B');
+      assert.equal(householdB.records[0]?.status, 'pending');
+    } finally {
+      reopened.close();
+      fs.rmSync(directory, { recursive: true, force: true });
     }
   });
 });

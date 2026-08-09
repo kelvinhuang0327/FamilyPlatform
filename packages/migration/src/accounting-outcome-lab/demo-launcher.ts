@@ -1,10 +1,13 @@
 import { createOutcomeLabServer } from './outcome-lab-service.js';
+import type { AccountingTrustedContextResolver } from '../accounting/node-http-server.js';
 
 export interface AccountingOutcomeLabDemoLauncherOptions {
   readonly host?: string;
   readonly port?: number;
   readonly silent?: boolean;
   readonly housekeepingDatabaseFilePath?: string | undefined;
+  readonly resolveHousekeepingTrustedContext?: AccountingTrustedContextResolver;
+  readonly housekeepingSeedHouseholdId?: string | undefined;
 }
 
 export interface AccountingOutcomeLabDemoLauncherInstance {
@@ -37,6 +40,8 @@ export async function startAccountingOutcomeLabDemoLauncher(
     host,
     port,
     housekeepingDatabaseFilePath: options.housekeepingDatabaseFilePath,
+    resolveHousekeepingTrustedContext: options.resolveHousekeepingTrustedContext,
+    housekeepingSeedHouseholdId: options.housekeepingSeedHouseholdId,
   });
   const bound = await server.start();
 

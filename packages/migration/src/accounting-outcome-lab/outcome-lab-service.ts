@@ -1,4 +1,9 @@
 import * as http from 'node:http';
+import type { AccountingTrustedContextResolver } from '../accounting/node-http-server.js';
+import {
+  createAccountingTrustedSessionResolver,
+  type AccountingVerifiedSession,
+} from '../accounting/trusted-session-resolver.js';
 import { executeSyntheticAccountingMigrationWorkflow, type ActualMigrationResult } from './actual-result.js';
 import { computeOutcomeLabCompletion, type OverallCompletion } from './completion.js';
 import {
@@ -35,6 +40,28 @@ import {
   HOUSEKEEPING_USER_SURFACE_PATH,
   type HousekeepingUserSurface,
 } from '../housekeeping/user-surface.js';
+
+const DEFAULT_DEMO_HOUSEKEEPING_HOUSEHOLD_ID = 'household-1';
+const DEFAULT_DEMO_HOUSEKEEPING_SUBJECT_ID = 'subject-housekeeping-demo';
+const DEFAULT_DEMO_HOUSEKEEPING_AUTHORIZATION_EPOCH = 'authorization-epoch-housekeeping-demo';
+
+const createDefaultDemoHousekeepingTrustedContextResolver = (): AccountingTrustedContextResolver => {
+  const session: AccountingVerifiedSession = {
+    subjectId: DEFAULT_DEMO_HOUSEKEEPING_SUBJECT_ID,
+    actor: {
+      subjectId: DEFAULT_DEMO_HOUSEKEEPING_SUBJECT_ID,
+      householdId: DEFAULT_DEMO_HOUSEKEEPING_HOUSEHOLD_ID,
+    },
+    authorizedHouseholdId: DEFAULT_DEMO_HOUSEKEEPING_HOUSEHOLD_ID,
+    authorizationEpoch: DEFAULT_DEMO_HOUSEKEEPING_AUTHORIZATION_EPOCH,
+    active: true,
+    revoked: false,
+  };
+
+  return createAccountingTrustedSessionResolver({
+    resolveVerifiedSession: () => structuredClone(session),
+  });
+};
 
 export interface OutcomeLabResult {
   readonly status: 'success';
@@ -147,6 +174,8 @@ export interface OutcomeLabServerOptions {
   readonly host?: string;
   readonly port?: number;
   readonly housekeepingDatabaseFilePath?: string | undefined;
+  readonly resolveHousekeepingTrustedContext?: AccountingTrustedContextResolver | undefined;
+  readonly housekeepingSeedHouseholdId?: string | undefined;
 }
 
 export interface OutcomeLabServer {
@@ -205,6 +234,9 @@ export function createOutcomeLabServer(
       const unifiedControlCenterHtml = renderUnifiedControlCenterHtml(unifiedControlCenterResult);
       housekeepingSurface = createHousekeepingUserSurface({
         databaseFilePath: options.housekeepingDatabaseFilePath,
+        resolveTrustedContext: options.resolveHousekeepingTrustedContext
+          ?? createDefaultDemoHousekeepingTrustedContextResolver(),
+        seedHouseholdId: options.housekeepingSeedHouseholdId ?? DEFAULT_DEMO_HOUSEKEEPING_HOUSEHOLD_ID,
       });
 
       const sendHtml = (res: http.ServerResponse, body: string) => {
