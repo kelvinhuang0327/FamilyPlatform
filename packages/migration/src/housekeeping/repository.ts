@@ -121,8 +121,14 @@ export interface HousekeepingMigrationRepositoryTransaction {
     householdId: string,
     sourceFingerprint: string,
   ): HousekeepingMigrationRun | undefined;
+  findRecord(
+    householdId: string,
+    recordId: string,
+  ): CommittedHousekeepingRecord | undefined;
   saveRun(run: HousekeepingMigrationRun): void;
   saveRecords(records: readonly CommittedHousekeepingRecord[]): void;
+  saveRecord(record: CommittedHousekeepingRecord): void;
+  deleteRecord(householdId: string, recordId: string): boolean;
   saveSettings(settings: CommittedHousekeepingSettings): void;
 }
 
@@ -265,6 +271,15 @@ implements HousekeepingMigrationRepository {
         ].join(' ')).get(householdId, sourceFingerprint) as Record<string, unknown> | undefined;
         return row === undefined ? undefined : decodeRun(row);
       }),
+      findRecord: (householdId, recordId) => databaseCall(() => {
+        const row = this.#database.prepare([
+          'SELECT payload',
+          'FROM housekeeping_records',
+          'WHERE household_id = ? AND record_id = ?',
+          'LIMIT 1',
+        ].join(' ')).get(householdId, recordId) as Record<string, unknown> | undefined;
+        return row === undefined ? undefined : decodeRecord(row);
+      }),
       saveRun: run => databaseCall(() => {
         this.#database.prepare([
           'INSERT INTO housekeeping_migration_runs',
@@ -291,6 +306,35 @@ implements HousekeepingMigrationRepository {
         for (const record of records) {
           insert.run(record.householdId, record.migrationRunId, record.recordId, serialize(record));
         }
+      }),
+      saveRecord: record => databaseCall(() => {
+        this.#database.prepare([
+          'INSERT INTO housekeeping_records',
+          '(household_id, migration_run_id, record_id, payload)',
+          'VALUES (?, ?, ?, ?)',
+          'ON CONFLICT (household_id, record_id) DO UPDATE SET',
+          'migration_run_id = excluded.migration_run_id,',
+          'payload = excluded.payload',
+        ].join(' ')).run(
+          record.householdId,
+          record.migrationRunId,
+          record.recordId,
+          serialize(record),
+        );
+      }),
+      deleteRecord: (householdId, recordId) => databaseCall(() => {
+        const existing = this.#database.prepare([
+          'SELECT 1',
+          'FROM housekeeping_records',
+          'WHERE household_id = ? AND record_id = ?',
+          'LIMIT 1',
+        ].join(' ')).get(householdId, recordId);
+        if (existing === undefined) return false;
+        this.#database.prepare([
+          'DELETE FROM housekeeping_records',
+          'WHERE household_id = ? AND record_id = ?',
+        ].join(' ')).run(householdId, recordId);
+        return true;
       }),
       saveSettings: settings => databaseCall(() => {
         this.#database.prepare([
