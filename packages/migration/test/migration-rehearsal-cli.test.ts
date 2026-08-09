@@ -30,8 +30,8 @@ describe('Migration Rehearsal CLI Module', () => {
       exitCode: 0,
       runId: 'rehearsal_mock_123',
       repository: {
-        head: 'bdeebf1d885ee3e56d590fcd24eca167b8859303',
-        tree: '32eca0c219c20fa4e4411a777e002f79eee132cd',
+        head: 'mock-head',
+        tree: 'mock-tree',
       },
       readiness: {
         decision: 'READY',

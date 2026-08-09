@@ -1,10 +1,17 @@
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 import {
+  getRepositoryRoot as getRehearsalRepositoryRoot,
   runMigrationRehearsal,
 } from '../src/migration-rehearsal/rehearsal.js';
+
+const injectedRepositoryIdentity = {
+  gitHead: 'test-head',
+  gitTree: 'test-tree',
+};
 
 describe('Migration Rehearsal Core Module', () => {
   it('permits sandbox creation when readiness decision is READY', async () => {
@@ -14,6 +21,7 @@ describe('Migration Rehearsal Core Module', () => {
 
     try {
       const res = await runMigrationRehearsal({
+        ...injectedRepositoryIdentity,
         filesystemRoot: tmpDir,
         outputRoot: '.runtime/migration-rehearsal',
         runId: 'test_run_ready',
@@ -61,6 +69,59 @@ describe('Migration Rehearsal Core Module', () => {
     }
   });
 
+  it('reports the current repository identity when no identity is injected', async () => {
+    const repositoryRoot = getRehearsalRepositoryRoot();
+    const outputRoot = '.runtime/fp2-b028-lite-rehearsal';
+    const expectedHead = execFileSync('git', ['rev-parse', 'HEAD'], {
+      cwd: repositoryRoot,
+      encoding: 'utf8',
+    }).trim();
+    const expectedTree = execFileSync('git', ['rev-parse', 'HEAD^{tree}'], {
+      cwd: repositoryRoot,
+      encoding: 'utf8',
+    }).trim();
+
+    try {
+      const res = await runMigrationRehearsal({
+        outputRoot,
+        runId: 'test_run_current_identity',
+        evaluateReadiness: async () => ({
+          decision: 'READY',
+          blockerCount: 0,
+          warningCount: 0,
+          findings: [],
+        }),
+      });
+
+      assert.equal(res.status, 'success');
+      assert.equal(res.repository.head, expectedHead);
+      assert.equal(res.repository.tree, expectedTree);
+    } finally {
+      fs.rmSync(path.join(repositoryRoot, outputRoot), { recursive: true, force: true });
+    }
+  });
+
+  it('fails closed with explicit unresolved identity outside a repository', async () => {
+    const tmpDir = path.join('/private/tmp', `fp2-b028-test-unresolved-${Date.now()}`);
+    fs.mkdirSync(tmpDir, { recursive: true });
+
+    try {
+      const res = await runMigrationRehearsal({
+        filesystemRoot: tmpDir,
+        outputRoot: '.runtime/migration-rehearsal',
+        runId: 'test_run_unresolved_identity',
+      });
+
+      assert.equal(res.status, 'failure');
+      assert.equal(res.exitCode, 3);
+      assert.equal(res.repository.head, 'unresolved');
+      assert.equal(res.repository.tree, 'unresolved');
+      assert.match(res.error ?? '', /Repository identity could not be resolved/);
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
   it('aborts without writing when readiness decision is NOT READY', async () => {
     const tmpDir = path.join('/private/tmp', `fp2-b027-test-notready-${Date.now()}`);
     const outputRoot = path.join(tmpDir, '.runtime/migration-rehearsal');
@@ -68,6 +129,7 @@ describe('Migration Rehearsal Core Module', () => {
 
     try {
       const res = await runMigrationRehearsal({
+        ...injectedRepositoryIdentity,
         filesystemRoot: tmpDir,
         outputRoot: '.runtime/migration-rehearsal',
         runId: 'test_run_notready',
@@ -97,6 +159,7 @@ describe('Migration Rehearsal Core Module', () => {
 
     try {
       const res = await runMigrationRehearsal({
+        ...injectedRepositoryIdentity,
         filesystemRoot: tmpDir,
         outputRoot: '../outside-runtime',
         runId: 'test_traversal',
@@ -117,6 +180,7 @@ describe('Migration Rehearsal Core Module', () => {
 
     try {
       const res = await runMigrationRehearsal({
+        ...injectedRepositoryIdentity,
         filesystemRoot: tmpDir,
         outputRoot: '.runtime/migration-rehearsal',
         runId: 'test_run_keep',
@@ -140,6 +204,7 @@ describe('Migration Rehearsal Core Module', () => {
 
     try {
       const res = await runMigrationRehearsal({
+        ...injectedRepositoryIdentity,
         filesystemRoot: tmpDir,
         outputRoot: '.runtime/migration-rehearsal',
         runId: 'test_run_json',

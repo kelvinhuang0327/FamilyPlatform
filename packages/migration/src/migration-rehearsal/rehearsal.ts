@@ -1,4 +1,5 @@
 import { createHash } from 'node:crypto';
+import { execFileSync } from 'node:child_process';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
@@ -105,6 +106,16 @@ export interface MigrationRehearsalOptions {
   }>) | undefined;
 }
 
+type RepositoryIdentity = {
+  readonly head: string;
+  readonly tree: string;
+};
+
+const UNRESOLVED_REPOSITORY_IDENTITY: RepositoryIdentity = {
+  head: 'unresolved',
+  tree: 'unresolved',
+};
+
 const sha256Hex = (input: string): string =>
   createHash('sha256').update(input, 'utf8').digest('hex');
 
@@ -112,6 +123,37 @@ const isSubdirectory = (parent: string, dir: string): boolean => {
   const relative = path.relative(parent, dir);
   return !relative.startsWith('..') && !path.isAbsolute(relative);
 };
+
+function resolveRepositoryIdentity(
+  repoRoot: string,
+  options: MigrationRehearsalOptions,
+): RepositoryIdentity | undefined {
+  const hasInjectedHead = options.gitHead !== undefined;
+  const hasInjectedTree = options.gitTree !== undefined;
+
+  if (hasInjectedHead || hasInjectedTree) {
+    if (!options.gitHead || !options.gitTree) return undefined;
+    return { head: options.gitHead, tree: options.gitTree };
+  }
+
+  try {
+    const head = execFileSync('git', ['rev-parse', 'HEAD'], {
+      cwd: repoRoot,
+      encoding: 'utf8',
+      stdio: ['ignore', 'pipe', 'ignore'],
+    }).trim();
+    const tree = execFileSync('git', ['rev-parse', 'HEAD^{tree}'], {
+      cwd: repoRoot,
+      encoding: 'utf8',
+      stdio: ['ignore', 'pipe', 'ignore'],
+    }).trim();
+
+    if (!head || !tree) return undefined;
+    return { head, tree };
+  } catch {
+    return undefined;
+  }
+}
 
 export function getRepositoryRoot(): string {
   let curr = process.cwd();
@@ -136,15 +178,26 @@ export async function runMigrationRehearsal(
   const startTotalTime = Date.now();
 
   const repoRoot = path.resolve(options.filesystemRoot ?? getRepositoryRoot());
+  const repository = resolveRepositoryIdentity(repoRoot, options);
+  const failureRepository = repository ?? UNRESOLVED_REPOSITORY_IDENTITY;
   const outputRootRel = options.outputRoot ?? '.runtime/migration-rehearsal';
+
+  if (!repository) {
+    return createFailureResult({
+      exitCode: 3,
+      runId: options.runId ?? 'unassigned',
+      repository: failureRepository,
+      error: `Repository identity could not be resolved for ${repoRoot}.`,
+      stages,
+    });
+  }
 
   // Path containment check
   if (outputRootRel.includes('..') || path.isAbsolute(outputRootRel)) {
     return createFailureResult({
       exitCode: 3,
       runId: options.runId ?? 'unassigned',
-      head: options.gitHead ?? 'bdeebf1d885ee3e56d590fcd24eca167b8859303',
-      tree: options.gitTree ?? '32eca0c219c20fa4e4411a777e002f79eee132cd',
+      repository: failureRepository,
       error: `Output path traversal or absolute path rejected: ${outputRootRel}`,
       stages,
     });
@@ -157,8 +210,7 @@ export async function runMigrationRehearsal(
     return createFailureResult({
       exitCode: 3,
       runId: options.runId ?? 'unassigned',
-      head: options.gitHead ?? 'bdeebf1d885ee3e56d590fcd24eca167b8859303',
-      tree: options.gitTree ?? '32eca0c219c20fa4e4411a777e002f79eee132cd',
+      repository: failureRepository,
       error: `Output root escapes authorized .runtime directory: ${rehearsalRoot}`,
       stages,
     });
@@ -172,8 +224,7 @@ export async function runMigrationRehearsal(
         return createFailureResult({
           exitCode: 3,
           runId: options.runId ?? 'unassigned',
-          head: options.gitHead ?? 'bdeebf1d885ee3e56d590fcd24eca167b8859303',
-          tree: options.gitTree ?? '32eca0c219c20fa4e4411a777e002f79eee132cd',
+          repository: failureRepository,
           error: `Symlink detected at rehearsal root: ${rehearsalRoot}`,
           stages,
         });
@@ -183,8 +234,7 @@ export async function runMigrationRehearsal(
     return createFailureResult({
       exitCode: 3,
       runId: options.runId ?? 'unassigned',
-      head: options.gitHead ?? 'bdeebf1d885ee3e56d590fcd24eca167b8859303',
-      tree: options.gitTree ?? '32eca0c219c20fa4e4411a777e002f79eee132cd',
+      repository: failureRepository,
       error: `Failed to stat rehearsal root: ${err instanceof Error ? err.message : String(err)}`,
       stages,
     });
@@ -211,8 +261,7 @@ export async function runMigrationRehearsal(
     return createFailureResult({
       exitCode: 2,
       runId: options.runId ?? 'unassigned',
-      head: options.gitHead ?? 'bdeebf1d885ee3e56d590fcd24eca167b8859303',
-      tree: options.gitTree ?? '32eca0c219c20fa4e4411a777e002f79eee132cd',
+      repository,
       error: `Readiness evaluation failed: ${err instanceof Error ? err.message : String(err)}`,
       stages,
     });
@@ -229,8 +278,7 @@ export async function runMigrationRehearsal(
     return createFailureResult({
       exitCode: 2,
       runId: options.runId ?? 'unassigned',
-      head: options.gitHead ?? 'bdeebf1d885ee3e56d590fcd24eca167b8859303',
-      tree: options.gitTree ?? '32eca0c219c20fa4e4411a777e002f79eee132cd',
+      repository,
       error: `Readiness decision is ${readinessDecision}, expected READY. Sandbox creation aborted.`,
       stages,
     });
@@ -277,8 +325,7 @@ export async function runMigrationRehearsal(
     return createFailureResult({
       exitCode: 3,
       runId,
-      head: options.gitHead ?? 'bdeebf1d885ee3e56d590fcd24eca167b8859303',
-      tree: options.gitTree ?? '32eca0c219c20fa4e4411a777e002f79eee132cd',
+      repository,
       error: `Failed to create sandbox directories: ${err instanceof Error ? err.message : String(err)}`,
       stages,
     });
@@ -443,6 +490,7 @@ export async function runMigrationRehearsal(
       exitCode: 4,
       runId,
       workDir,
+      repository,
       options,
       stages,
       error: `Accounting rehearsal failed: ${err instanceof Error ? err.message : String(err)}`,
@@ -587,6 +635,7 @@ export async function runMigrationRehearsal(
       exitCode: 5,
       runId,
       workDir,
+      repository,
       options,
       stages,
       error: `Gallery rehearsal failed: ${err instanceof Error ? err.message : String(err)}`,
@@ -611,6 +660,7 @@ export async function runMigrationRehearsal(
       exitCode: 8,
       runId,
       workDir,
+      repository,
       options,
       stages,
       error: 'Source fixture invariance failed: source data was mutated.',
@@ -640,8 +690,8 @@ export async function runMigrationRehearsal(
     exitCode: 0,
     runId,
     repository: {
-      head: options.gitHead ?? 'bdeebf1d885ee3e56d590fcd24eca167b8859303',
-      tree: options.gitTree ?? '32eca0c219c20fa4e4411a777e002f79eee132cd',
+      head: repository.head,
+      tree: repository.tree,
     },
     readiness: {
       decision: 'READY',
@@ -698,8 +748,7 @@ function writeLatestReportAtomically(
 function createFailureResult(args: {
   exitCode: number;
   runId: string;
-  head: string;
-  tree: string;
+  repository: RepositoryIdentity;
   error: string;
   stages: MigrationRehearsalStageResult[];
   sandboxPath?: string | undefined;
@@ -709,8 +758,8 @@ function createFailureResult(args: {
     exitCode: args.exitCode,
     runId: args.runId,
     repository: {
-      head: args.head,
-      tree: args.tree,
+      head: args.repository.head,
+      tree: args.repository.tree,
     },
     readiness: {
       decision: 'READY',
@@ -748,6 +797,7 @@ function cleanupAndReturnFailure(args: {
   exitCode: number;
   runId: string;
   workDir: string;
+  repository: RepositoryIdentity;
   options: MigrationRehearsalOptions;
   stages: MigrationRehearsalStageResult[];
   error: string;
@@ -768,8 +818,7 @@ function cleanupAndReturnFailure(args: {
   const result = createFailureResult({
     exitCode: args.exitCode,
     runId: args.runId,
-    head: args.options.gitHead ?? 'bdeebf1d885ee3e56d590fcd24eca167b8859303',
-    tree: args.options.gitTree ?? '32eca0c219c20fa4e4411a777e002f79eee132cd',
+    repository: args.repository,
     error: args.error,
     stages: args.stages,
     ...(sandboxPath !== undefined ? { sandboxPath } : {}),
