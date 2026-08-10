@@ -1,0 +1,77 @@
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
+import { afterEach, test } from 'node:test';
+import {
+  createOutcomeLabServer,
+} from '../src/index.js';
+import { renderFamilyHomePage } from '../src/family-home.js';
+
+const runtimeRoot = path.join(process.cwd(), '.runtime');
+const temporaryRuntimeDirectories: string[] = [];
+fs.mkdirSync(runtimeRoot, { recursive: true });
+
+afterEach(() => {
+  for (const directory of temporaryRuntimeDirectories.splice(0)) {
+    fs.rmSync(directory, { recursive: true, force: true });
+  }
+});
+
+test('Family Home exposes the current product areas and every entry reaches an existing route', async () => {
+  const directory = fs.mkdtempSync(path.join(runtimeRoot, 'fp2-b043-family-home-'));
+  temporaryRuntimeDirectories.push(directory);
+  const server = createOutcomeLabServer({
+    port: 0,
+    housekeepingDatabaseFilePath: path.join(directory, 'housekeeping.sqlite'),
+  });
+  const started = await server.start();
+
+  try {
+    const homeResponse = await fetch(`${server.baseUrl}/`);
+    const home = await homeResponse.text();
+    assert.equal(homeResponse.status, 200);
+    assert.match(homeResponse.headers.get('content-type') ?? '', /text\/html/);
+    assert.match(home, /data-testid="family-home"/);
+    assert.match(home, /Family Platform/);
+    assert.match(home, /Housekeeping/);
+    assert.match(home, /Kids Zone/);
+    assert.match(home, /Mission Flow/);
+
+    const homeLinks = [...home.matchAll(/href="([^"]+)" data-testid="(?:housekeeping|kids-zone|mission)-entry"/g)]
+      .map(match => match[1]!);
+    assert.deepEqual(homeLinks, ['/housekeeping', '/kids-zone', '/mission']);
+
+    for (const route of [
+      ...homeLinks,
+      '/kids-zone/game/story',
+      '/kids-zone/game/color-match',
+      '/kids-zone/game/shape-match',
+    ]) {
+      const response = await fetch(`${server.baseUrl}${route}`);
+      assert.equal(response.status, 200, route);
+      assert.match(response.headers.get('content-type') ?? '', /text\/html/, route);
+    }
+
+    const housekeeping = await fetch(`${server.baseUrl}/housekeeping`);
+    assert.match(await housekeeping.text(), /href="\/"/);
+    const kidsZone = await fetch(`${server.baseUrl}/kids-zone`);
+    assert.match(await kidsZone.text(), /href="\/"/);
+    const mission = await fetch(`${server.baseUrl}/mission`);
+    assert.match(await mission.text(), /href="\/"/);
+
+    const unknown = await fetch(`${server.baseUrl}/not-a-family-route`);
+    assert.equal(unknown.status, 404);
+    assert.match(unknown.headers.get('content-type') ?? '', /application\/json/);
+  } finally {
+    await server.stop();
+    assert.equal(started.host, '127.0.0.1');
+  }
+});
+
+test('Family Home renderer keeps the navigation contract independent of the server', () => {
+  const page = renderFamilyHomePage();
+  assert.match(page, /href="\/housekeeping"/);
+  assert.match(page, /href="\/kids-zone"/);
+  assert.match(page, /href="\/mission"/);
+  assert.doesNotMatch(page, /rewards|history|pdf|parental/i);
+});

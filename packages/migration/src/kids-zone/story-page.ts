@@ -90,6 +90,7 @@ export const renderKidsZoneLandingPage = (): string => pageShell(
         <h1>🎮 Kids Zone</h1>
         <p class="subtitle">選一個故事，開始一段只屬於這一回合的冒險。</p>
       </div>
+      <a class="back-link" href="/">← Family Platform Home</a>
     </header>
     <div class="choices">
       <section class="card story-card">

@@ -40,6 +40,11 @@ import {
   HOUSEKEEPING_USER_SURFACE_PATH,
   type HousekeepingUserSurface,
 } from '../housekeeping/user-surface.js';
+import { renderFamilyHomePage } from '../family-home.js';
+import { renderColorMatchPage } from '../kids-zone/color-match-page.js';
+import { renderShapeMatchPage } from '../kids-zone/shape-match-page.js';
+import { renderKidsZoneLandingPage, renderStoryPage } from '../kids-zone/story-page.js';
+import { renderMissionPage } from '../mission-flow/mission-page.js';
 
 const DEFAULT_DEMO_HOUSEKEEPING_HOUSEHOLD_ID = 'household-1';
 const DEFAULT_DEMO_HOUSEKEEPING_SUBJECT_ID = 'subject-housekeeping-demo';
@@ -261,6 +266,48 @@ export function createOutcomeLabServer(
         if (url.pathname === HOUSEKEEPING_USER_SURFACE_PATH
           || url.pathname.startsWith(HOUSEKEEPING_USER_SURFACE_PATH + '/')) {
           void housekeepingSurface?.handleRequest(req, res);
+          return;
+        }
+
+        const isNavigationPath = url.pathname === '/'
+          || url.pathname === '/kids-zone'
+          || url.pathname === '/kids-zone/game/story'
+          || url.pathname === '/kids-zone/game/color-match'
+          || url.pathname === '/kids-zone/game/shape-match'
+          || url.pathname === '/mission';
+        if (isNavigationPath && req.method !== 'GET') {
+          res.writeHead(405, { 'Content-Type': 'text/plain; charset=utf-8' });
+          res.end('Method Not Allowed');
+          return;
+        }
+
+        if (url.pathname === '/') {
+          sendHtml(res, renderFamilyHomePage());
+          return;
+        }
+
+        if (url.pathname === '/kids-zone') {
+          sendHtml(res, renderKidsZoneLandingPage());
+          return;
+        }
+
+        if (url.pathname === '/kids-zone/game/story') {
+          sendHtml(res, renderStoryPage());
+          return;
+        }
+
+        if (url.pathname === '/kids-zone/game/color-match') {
+          sendHtml(res, renderColorMatchPage());
+          return;
+        }
+
+        if (url.pathname === '/kids-zone/game/shape-match') {
+          sendHtml(res, renderShapeMatchPage());
+          return;
+        }
+
+        if (url.pathname === '/mission') {
+          sendHtml(res, renderMissionPage());
           return;
         }
 

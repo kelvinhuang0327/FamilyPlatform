@@ -530,6 +530,9 @@ const renderHousekeepingHtml = (): string => `<!doctype html>
     h1 { margin-bottom: 8px; font-size: clamp(1.75rem, 4vw, 2.5rem); }
     h2 { margin-bottom: 16px; font-size: 1.2rem; }
     .lede { max-width: 720px; color: #52606d; margin-bottom: 24px; }
+    .app-header { display: flex; align-items: flex-start; justify-content: space-between; gap: 16px; }
+    .home-link { color: #18556a; font-weight: 750; text-decoration: none; white-space: nowrap; }
+    .home-link:hover, .home-link:focus-visible { text-decoration: underline; }
     .panel { background: #fff; border: 1px solid #d7e0e5; border-radius: 16px; box-shadow: 0 8px 24px rgb(28 48 64 / 6%); padding: 22px; margin-top: 18px; }
     .form-grid { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 16px; align-items: end; }
     .settings-grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 16px; align-items: end; }
@@ -565,14 +568,17 @@ const renderHousekeepingHtml = (): string => `<!doctype html>
     .state.error { color: #8a2730; }
     .visually-hidden { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; }
     @media (max-width: 850px) { .form-grid, .settings-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); } .record-form { grid-template-columns: repeat(2, minmax(0, 1fr)); } .record-form button { grid-column: span 2; } }
-    @media (max-width: 560px) { main { width: min(100% - 20px, 1120px); padding-top: 20px; } .panel { padding: 16px; border-radius: 12px; } .form-grid, .settings-grid, .record-form { grid-template-columns: 1fr; } .record-form button { grid-column: auto; } .record-header { display: grid; } }
+    @media (max-width: 560px) { main { width: min(100% - 20px, 1120px); padding-top: 20px; } .panel { padding: 16px; border-radius: 12px; } .form-grid, .settings-grid, .record-form { grid-template-columns: 1fr; } .record-form button { grid-column: auto; } .record-header, .app-header { display: grid; } }
   </style>
 </head>
 <body>
   <main id="app">
-    <header>
-      <h1>Housekeeping</h1>
-      <p class="lede">Manage canonical Housekeeping records. Changes are saved through the Family Platform domain service and reloaded from the persisted read model.</p>
+    <header class="app-header">
+      <div>
+        <h1>Housekeeping</h1>
+        <p class="lede">Manage canonical Housekeeping records. Changes are saved through the Family Platform domain service and reloaded from the persisted read model.</p>
+      </div>
+      <a class="home-link" href="/">← Family Platform Home</a>
     </header>
 
     <div id="feedback" class="panel feedback" role="status" aria-live="polite" hidden></div>

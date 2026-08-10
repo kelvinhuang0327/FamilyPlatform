@@ -74,6 +74,8 @@ const renderStyles = (): string => `<style>
     h1 { margin-bottom: .35rem; font-size: clamp(1.8rem, 5vw, 2.75rem); }
     .subtitle { margin-bottom: 0; color: #60738a; }
     .session-note { color: #60738a; font-size: .85rem; text-align: right; }
+    .home-link { color: #315f76; font-weight: 800; text-decoration: none; white-space: nowrap; }
+    .home-link:hover, .home-link:focus-visible { text-decoration: underline; }
     .progress-card { display: flex; align-items: center; justify-content: space-between; gap: 1rem; margin-bottom: 1rem; padding: 1rem 1.15rem; border: 1px solid #d6e5ed; border-radius: 1.2rem; background: rgba(255,255,255,.9); box-shadow: 0 .5rem 1.4rem rgba(41, 76, 99, .08); }
     .progress-card p { margin: 0; font-weight: 800; }
     .reset-button, .add-mission-button, .mission-edit-button, .mission-toggle, .subtask-toggle, .editor-cancel, .editor-submit, .editor-delete { cursor: pointer; }
@@ -373,7 +375,10 @@ export const renderMissionPage = (currentTime = currentTimeString()): string => 
           <h1>🧭 下課後闖關任務</h1>
           <p class="subtitle">按照時間，一步一步完成今天的放學後清單。</p>
         </div>
-        <p class="session-note">本頁狀態只保留在目前頁面</p>
+        <div>
+          <a class="home-link" href="/">← Family Platform Home</a>
+          <p class="session-note">本頁狀態只保留在目前頁面</p>
+        </div>
       </header>
       <section class="progress-card" aria-live="polite">
         <p data-testid="mission-progress">完成 ${completedCount} / ${initialState.missions.length} 個任務</p>
