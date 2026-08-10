@@ -114,6 +114,17 @@ export const renderKidsZoneLandingPage = (): string => pageShell(
           </a>
         </div>
       </section>
+      <section class="card story-card">
+        <div class="story-emoji" aria-hidden="true">🔷</div>
+        <h2>形狀配對</h2>
+        <p class="subtitle">找到和目標相同的形狀，完成十回合挑戰。</p>
+        <div class="actions">
+          <a class="choice" href="/kids-zone/game/shape-match" data-testid="shape-match-entry">
+            <span class="choice-index">▶</span>
+            <span>開始形狀配對</span>
+          </a>
+        </div>
+      </section>
     </div>
   </main>`,
 );

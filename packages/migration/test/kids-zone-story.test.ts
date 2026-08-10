@@ -98,6 +98,8 @@ test('Kids Zone landing and Story routes serve browser-visible HTML', async (t) 
   const landing = await getText(`${started.baseUrl}/kids-zone`);
   assert.equal(landing.statusCode, 200);
   assert.match(landing.body, /href="\/kids-zone\/game\/story"/);
+  assert.match(landing.body, /href="\/kids-zone\/game\/color-match"/);
+  assert.match(landing.body, /href="\/kids-zone\/game\/shape-match"/);
 
   const story = await getText(`${started.baseUrl}/kids-zone/game/story`);
   assert.equal(story.statusCode, 200);
