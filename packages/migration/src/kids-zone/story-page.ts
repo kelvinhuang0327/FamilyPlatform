@@ -14,7 +14,7 @@ const serializeForScript = (value: unknown): string => {
   return serialized.replaceAll('<', '\\u003c');
 };
 
-const pageShell = (title: string, content: string): string => `<!doctype html>
+export const pageShell = (title: string, content: string): string => `<!doctype html>
 <html lang="zh-Hant">
   <head>
     <meta charset="utf-8">
@@ -91,17 +91,30 @@ export const renderKidsZoneLandingPage = (): string => pageShell(
         <p class="subtitle">選一個故事，開始一段只屬於這一回合的冒險。</p>
       </div>
     </header>
-    <section class="card story-card">
-      <div class="story-emoji" aria-hidden="true">📖</div>
-      <h2>森林冒險故事</h2>
-      <p class="subtitle">用你的選擇探索森林，看看會遇見哪一個結局。</p>
-      <div class="actions">
-        <a class="choice" href="/kids-zone/game/story" data-testid="story-entry">
-          <span class="choice-index">▶</span>
-          <span>開始森林冒險</span>
-        </a>
-      </div>
-    </section>
+    <div class="choices">
+      <section class="card story-card">
+        <div class="story-emoji" aria-hidden="true">📖</div>
+        <h2>森林冒險故事</h2>
+        <p class="subtitle">用你的選擇探索森林，看看會遇見哪一個結局。</p>
+        <div class="actions">
+          <a class="choice" href="/kids-zone/game/story" data-testid="story-entry">
+            <span class="choice-index">▶</span>
+            <span>開始森林冒險</span>
+          </a>
+        </div>
+      </section>
+      <section class="card story-card">
+        <div class="story-emoji" aria-hidden="true">🎨</div>
+        <h2>顏色配對</h2>
+        <p class="subtitle">找到和目標顏色相同的圖案，完成十回合挑戰。</p>
+        <div class="actions">
+          <a class="choice" href="/kids-zone/game/color-match" data-testid="color-match-entry">
+            <span class="choice-index">▶</span>
+            <span>開始顏色配對</span>
+          </a>
+        </div>
+      </section>
+    </div>
   </main>`,
 );
 

@@ -1,4 +1,5 @@
 import * as http from 'node:http';
+import { renderColorMatchPage } from './color-match-page.js';
 import { renderKidsZoneLandingPage, renderStoryPage } from './story-page.js';
 
 export interface StoryServerOptions {
@@ -40,6 +41,9 @@ export const createKidsZoneStoryServer = (): http.Server => http.createServer((r
       return;
     case '/kids-zone/game/story':
       writeHtml(response, 200, renderStoryPage());
+      return;
+    case '/kids-zone/game/color-match':
+      writeHtml(response, 200, renderColorMatchPage());
       return;
     default:
       writeText(response, 404, 'Not Found');
