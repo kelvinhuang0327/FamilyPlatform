@@ -1,4 +1,10 @@
 import * as http from 'node:http';
+import type {
+  AccountingAuthorizationPort,
+  AccountingCapability,
+  AccountingSessionIdGenerator,
+  Clock,
+} from '@family-platform/domain';
 import type { AccountingTrustedContextResolver } from '../accounting/node-http-server.js';
 import {
   createAccountingTrustedSessionResolver,
@@ -45,10 +51,28 @@ import { renderColorMatchPage } from '../kids-zone/color-match-page.js';
 import { renderShapeMatchPage } from '../kids-zone/shape-match-page.js';
 import { renderKidsZoneLandingPage, renderStoryPage } from '../kids-zone/story-page.js';
 import { renderMissionPage } from '../mission-flow/mission-page.js';
+import {
+  createAccountingUserSurface,
+  ACCOUNTING_USER_SURFACE_PATH,
+  type AccountingUserSurface,
+} from '../accounting/user-surface.js';
+import { createAccountingMigrationApplication } from '../accounting/composition.js';
+import { InMemoryAccountingMigrationRepository } from '../accounting/in-memory-repository.js';
+import { InMemoryAccountingSessionRepository } from '../accounting/in-memory-session-repository.js';
+import { createAccountingMigrationSessionWorkflow } from '../accounting/session-workflow.js';
+import { commitAccountingMigration } from '../accounting/commit.js';
+import { planAccountingMigration } from '../accounting/plan.js';
+import { previewAccountingBackup } from '../accounting/preview.js';
+import { validAccountingBackupV2 } from '../../test/fixtures/valid-accounting-backup-v2.js';
+import { explicitTransactionCurrencies } from '../../test/fixtures/accounting-application-core.js';
 
 const DEFAULT_DEMO_HOUSEKEEPING_HOUSEHOLD_ID = 'household-1';
 const DEFAULT_DEMO_HOUSEKEEPING_SUBJECT_ID = 'subject-housekeeping-demo';
 const DEFAULT_DEMO_HOUSEKEEPING_AUTHORIZATION_EPOCH = 'authorization-epoch-housekeeping-demo';
+
+const DEFAULT_DEMO_ACCOUNTING_HOUSEHOLD_ID = 'household-1';
+const DEFAULT_DEMO_ACCOUNTING_SUBJECT_ID = 'subject-housekeeping-demo';
+const DEFAULT_DEMO_ACCOUNTING_AUTHORIZATION_EPOCH = 'authorization-epoch-housekeeping-demo';
 
 const createDefaultDemoHousekeepingTrustedContextResolver = (): AccountingTrustedContextResolver => {
   const session: AccountingVerifiedSession = {
@@ -181,6 +205,7 @@ export interface OutcomeLabServerOptions {
   readonly housekeepingDatabaseFilePath?: string | undefined;
   readonly resolveHousekeepingTrustedContext?: AccountingTrustedContextResolver | undefined;
   readonly housekeepingSeedHouseholdId?: string | undefined;
+  readonly accountingUserSurface?: AccountingUserSurface | undefined;
 }
 
 export interface OutcomeLabServer {
@@ -200,6 +225,52 @@ export function createOutcomeLabServer(
   let server: http.Server | null = null;
   let activePort: number | undefined = undefined;
   let housekeepingSurface: HousekeepingUserSurface | null = null;
+  let accountingSurface: AccountingUserSurface | null = null;
+
+  const createDefaultAccountingUserSurface = (): AccountingUserSurface => {
+    const repository = new InMemoryAccountingMigrationRepository();
+    const clock: Clock = { now: () => 1_784_937_600_000 };
+    const actor = {
+      subjectId: DEFAULT_DEMO_ACCOUNTING_SUBJECT_ID,
+      householdId: DEFAULT_DEMO_ACCOUNTING_HOUSEHOLD_ID,
+    };
+    const authorization: AccountingAuthorizationPort = {
+      authorize: request => request.subjectId === actor.subjectId
+        && request.householdId === actor.householdId
+        && request.capability === ('accounting.ledger.read' satisfies AccountingCapability)
+        ? 'allow'
+        : 'deny',
+    };
+    const preview = previewAccountingBackup(
+      structuredClone(validAccountingBackupV2),
+      DEFAULT_DEMO_ACCOUNTING_HOUSEHOLD_ID,
+    );
+    const plan = planAccountingMigration(preview, explicitTransactionCurrencies);
+    if (plan.status !== 'ready') throw new Error('Default Accounting fixture could not be planned.');
+    const committed = commitAccountingMigration({ plan: plan.plan, repository, clock });
+    if (committed.status !== 'committed') throw new Error('Default Accounting fixture could not be committed.');
+    const service = createAccountingMigrationApplication({ authorization, repository, clock });
+    const sessionIdGenerator: AccountingSessionIdGenerator = { generate: () => 'accounting-surface-session' };
+    const workflow = createAccountingMigrationSessionWorkflow({
+      service,
+      sessionRepository: new InMemoryAccountingSessionRepository(),
+      authorization,
+      clock,
+      sessionIdGenerator,
+      sessionTtlMs: 5 * 60 * 1000,
+    });
+    const resolveTrustedContext = createAccountingTrustedSessionResolver({
+      resolveVerifiedSession: () => ({
+        subjectId: actor.subjectId,
+        actor,
+        authorizedHouseholdId: actor.householdId,
+        authorizationEpoch: DEFAULT_DEMO_ACCOUNTING_AUTHORIZATION_EPOCH,
+        active: true,
+        revoked: false,
+      }),
+    });
+    return createAccountingUserSurface({ workflow, resolveTrustedContext });
+  };
 
   return {
     get baseUrl() {
@@ -243,6 +314,7 @@ export function createOutcomeLabServer(
           ?? createDefaultDemoHousekeepingTrustedContextResolver(),
         seedHouseholdId: options.housekeepingSeedHouseholdId ?? DEFAULT_DEMO_HOUSEKEEPING_HOUSEHOLD_ID,
       });
+      accountingSurface = options.accountingUserSurface ?? createDefaultAccountingUserSurface();
 
       const sendHtml = (res: http.ServerResponse, body: string) => {
         res.writeHead(200, {
@@ -269,12 +341,20 @@ export function createOutcomeLabServer(
           return;
         }
 
+        if (url.pathname === ACCOUNTING_USER_SURFACE_PATH
+          || url.pathname === ACCOUNTING_USER_SURFACE_PATH + '/') {
+          void accountingSurface?.handleRequest(req, res);
+          return;
+        }
+
         const isNavigationPath = url.pathname === '/'
           || url.pathname === '/kids-zone'
           || url.pathname === '/kids-zone/game/story'
           || url.pathname === '/kids-zone/game/color-match'
           || url.pathname === '/kids-zone/game/shape-match'
-          || url.pathname === '/mission';
+          || url.pathname === '/mission'
+          || url.pathname === ACCOUNTING_USER_SURFACE_PATH
+          || url.pathname === ACCOUNTING_USER_SURFACE_PATH + '/';
         if (isNavigationPath && req.method !== 'GET') {
           res.writeHead(405, { 'Content-Type': 'text/plain; charset=utf-8' });
           res.end('Method Not Allowed');
@@ -394,6 +474,10 @@ export function createOutcomeLabServer(
       if (housekeepingSurface) {
         housekeepingSurface.close();
         housekeepingSurface = null;
+      }
+      if (accountingSurface) {
+        accountingSurface.close();
+        accountingSurface = null;
       }
     },
   };

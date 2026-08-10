@@ -36,10 +36,11 @@ test('Family Home exposes the current product areas and every entry reaches an e
     assert.match(home, /Housekeeping/);
     assert.match(home, /Kids Zone/);
     assert.match(home, /Mission Flow/);
+    assert.match(home, /Accounting/);
 
-    const homeLinks = [...home.matchAll(/href="([^"]+)" data-testid="(?:housekeeping|kids-zone|mission)-entry"/g)]
+    const homeLinks = [...home.matchAll(/href="([^"]+)" data-testid="(?:housekeeping|kids-zone|mission|accounting)-entry"/g)]
       .map(match => match[1]!);
-    assert.deepEqual(homeLinks, ['/housekeeping', '/kids-zone', '/mission']);
+    assert.deepEqual(homeLinks, ['/housekeeping', '/kids-zone', '/mission', '/accounting']);
 
     for (const route of [
       ...homeLinks,
@@ -58,6 +59,9 @@ test('Family Home exposes the current product areas and every entry reaches an e
     assert.match(await kidsZone.text(), /href="\/"/);
     const mission = await fetch(`${server.baseUrl}/mission`);
     assert.match(await mission.text(), /href="\/"/);
+    const accounting = await fetch(`${server.baseUrl}/accounting`);
+    assert.equal(accounting.status, 200);
+    assert.match(await accounting.text(), /data-testid="accounting-page"/);
 
     const unknown = await fetch(`${server.baseUrl}/not-a-family-route`);
     assert.equal(unknown.status, 404);
@@ -73,5 +77,6 @@ test('Family Home renderer keeps the navigation contract independent of the serv
   assert.match(page, /href="\/housekeeping"/);
   assert.match(page, /href="\/kids-zone"/);
   assert.match(page, /href="\/mission"/);
+  assert.match(page, /href="\/accounting"/);
   assert.doesNotMatch(page, /rewards|history|pdf|parental/i);
 });

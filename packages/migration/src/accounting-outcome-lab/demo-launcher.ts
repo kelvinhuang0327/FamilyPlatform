@@ -1,5 +1,6 @@
 import { createOutcomeLabServer } from './outcome-lab-service.js';
 import type { AccountingTrustedContextResolver } from '../accounting/node-http-server.js';
+import type { AccountingUserSurface } from '../accounting/user-surface.js';
 
 export interface AccountingOutcomeLabDemoLauncherOptions {
   readonly host?: string;
@@ -8,6 +9,7 @@ export interface AccountingOutcomeLabDemoLauncherOptions {
   readonly housekeepingDatabaseFilePath?: string | undefined;
   readonly resolveHousekeepingTrustedContext?: AccountingTrustedContextResolver;
   readonly housekeepingSeedHouseholdId?: string | undefined;
+  readonly accountingUserSurface?: AccountingUserSurface | undefined;
 }
 
 export interface AccountingOutcomeLabDemoLauncherInstance {
@@ -24,6 +26,7 @@ export interface AccountingOutcomeLabDemoLauncherInstance {
   readonly galleryImportJsonUrl: string;
   readonly housekeepingHtmlUrl?: string;
   readonly housekeepingApiUrl?: string;
+  readonly accountingHtmlUrl?: string;
   stop(): Promise<void>;
 }
 
@@ -42,6 +45,7 @@ export async function startAccountingOutcomeLabDemoLauncher(
     housekeepingDatabaseFilePath: options.housekeepingDatabaseFilePath,
     resolveHousekeepingTrustedContext: options.resolveHousekeepingTrustedContext,
     housekeepingSeedHouseholdId: options.housekeepingSeedHouseholdId,
+    accountingUserSurface: options.accountingUserSurface,
   });
   const bound = await server.start();
 
@@ -56,6 +60,7 @@ export async function startAccountingOutcomeLabDemoLauncher(
   const galleryImportJsonUrl = `${baseUrl}/demo/gallery-import.json`;
   const housekeepingHtmlUrl = `${baseUrl}/housekeeping`;
   const housekeepingApiUrl = `${baseUrl}/housekeeping/api/records`;
+  const accountingHtmlUrl = `${baseUrl}/accounting`;
 
   if (!options.silent) {
     console.log('[Synthetic Evaluation] Family Migration Control Center Demo Server');
@@ -70,6 +75,7 @@ export async function startAccountingOutcomeLabDemoLauncher(
     console.log(`JSON Gallery Import URL: ${galleryImportJsonUrl}`);
     console.log(`HTML Housekeeping URL: ${housekeepingHtmlUrl}`);
     console.log(`Housekeeping API URL: ${housekeepingApiUrl}`);
+    console.log(`Accounting URL: ${accountingHtmlUrl}`);
   }
 
   return {
@@ -86,6 +92,7 @@ export async function startAccountingOutcomeLabDemoLauncher(
     galleryImportJsonUrl,
     housekeepingHtmlUrl,
     housekeepingApiUrl,
+    accountingHtmlUrl,
     stop: async () => {
       await server.stop();
     },
