@@ -118,10 +118,12 @@ describe('startPreview', () => {
       'acceptedBalanceCount',
       'acceptedTransactionCount',
       'duplicateCount',
+      'errorCount',
       'expiresAt',
       'previewSessionId',
       'rejectedCount',
       'unmappedCount',
+      'warningCount',
     ]);
   });
 
@@ -136,6 +138,8 @@ describe('startPreview', () => {
     equal(result.value.duplicateCount, expected.counts.duplicateRecords);
     equal(result.value.rejectedCount, expected.counts.rejectedRecords);
     equal(result.value.unmappedCount, expected.counts.unmappedFields);
+    equal(result.value.errorCount, expected.issues.filter(issue => issue.severity === 'error').length);
+    equal(result.value.warningCount, expected.issues.filter(issue => issue.severity === 'warning').length);
     equal(result.value.expiresAt, context.clock.now() + SESSION_TTL_MS);
     equal('acceptedTransactions' in result.value, false);
   });

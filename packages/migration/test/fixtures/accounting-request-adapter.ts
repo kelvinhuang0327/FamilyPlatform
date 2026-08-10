@@ -64,6 +64,8 @@ export const previewSummary: AccountingPreviewSessionSummary = {
   duplicateCount: 0,
   rejectedCount: 0,
   unmappedCount: 2,
+  errorCount: 0,
+  warningCount: 2,
 };
 
 export const planSummary: AccountingPlanSessionSummary = {

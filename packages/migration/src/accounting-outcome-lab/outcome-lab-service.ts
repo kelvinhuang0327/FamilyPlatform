@@ -342,7 +342,7 @@ export function createOutcomeLabServer(
         }
 
         if (url.pathname === ACCOUNTING_USER_SURFACE_PATH
-          || url.pathname === ACCOUNTING_USER_SURFACE_PATH + '/') {
+          || url.pathname.startsWith(ACCOUNTING_USER_SURFACE_PATH + '/')) {
           void accountingSurface?.handleRequest(req, res);
           return;
         }

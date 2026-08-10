@@ -4,13 +4,19 @@ import type {
   AccountingHttpRequestInfo,
   AccountingTrustedContextResolver,
 } from './node-http-server.js';
-import type { AccountingMigrationSessionWorkflow } from './session-workflow.js';
+import type {
+  AccountingMigrationSessionWorkflow,
+  AccountingPreviewSessionSummary,
+} from './session-workflow.js';
 
 export const ACCOUNTING_USER_SURFACE_PATH = '/accounting';
+const ACCOUNTING_PREVIEW_PATH = `${ACCOUNTING_USER_SURFACE_PATH}/preview`;
+const ACCOUNTING_COMMIT_PATH = `${ACCOUNTING_USER_SURFACE_PATH}/commit`;
+const MAX_IMPORT_BODY_BYTES = 1024 * 1024;
 
 type AccountingLedgerWorkflow = Pick<
   AccountingMigrationSessionWorkflow,
-  'readLedgerView'
+  'startPreview' | 'preparePlan' | 'commitPlan' | 'readLedgerView'
 >;
 
 type AccountingPageState =
@@ -70,7 +76,130 @@ const renderMigrationRows = (ledger: AccountingLedgerView): string => ledger.mig
       </tr>`).join('')}</tbody>
     </table></div>`;
 
-export function renderAccountingPage(state: AccountingPageState): string {
+const renderImportPanel = (): string => `
+      <section class="panel import-panel" aria-labelledby="import-title">
+        <h2 id="import-title">Import Accounting backup</h2>
+        <p class="record-meta">Supported source: <code>family-platform-local-backup</code> version 2 JSON. Preview is non-mutating; commit requires an explicit action.</p>
+        <label class="field-label" for="accounting-source-input">Backup JSON</label>
+        <textarea id="accounting-source-input" data-testid="accounting-source-input" rows="8" spellcheck="false" placeholder="Paste one supported Backup v2 JSON source"></textarea>
+        <label class="field-label" for="accounting-currency-input">Currency for imported transactions</label>
+        <input id="accounting-currency-input" data-testid="accounting-currency-input" value="TWD" autocomplete="off">
+        <div class="import-actions">
+          <button type="button" data-testid="accounting-preview-button">Preview import</button>
+          <button type="button" data-testid="accounting-commit-button" disabled>Commit Import</button>
+        </div>
+        <p class="state" data-testid="accounting-import-status" aria-live="polite">Choose a supported source, then preview it.</p>
+        <p class="import-summary" data-testid="accounting-preview-summary" hidden></p>
+      </section>
+      <script>
+        (() => {
+          const sourceInput = document.querySelector('[data-testid="accounting-source-input"]');
+          const currencyInput = document.querySelector('[data-testid="accounting-currency-input"]');
+          const previewButton = document.querySelector('[data-testid="accounting-preview-button"]');
+          const commitButton = document.querySelector('[data-testid="accounting-commit-button"]');
+          const status = document.querySelector('[data-testid="accounting-import-status"]');
+          const summary = document.querySelector('[data-testid="accounting-preview-summary"]');
+          let previewSessionId = null;
+          let previewBackup = null;
+
+          const setStatus = (message, state) => {
+            status.textContent = message;
+            status.dataset.state = state;
+          };
+
+          const resetPreview = () => {
+            previewSessionId = null;
+            previewBackup = null;
+            commitButton.disabled = true;
+            summary.hidden = true;
+          };
+
+          const postJson = async (path, payload) => {
+            const response = await fetch(path, {
+              method: 'POST',
+              headers: { 'content-type': 'application/json' },
+              body: JSON.stringify(payload),
+            });
+            let body;
+            try { body = await response.json(); } catch { body = { ok: false, error: { code: 'invalid_response' } }; }
+            return { response, body };
+          };
+
+          previewButton.addEventListener('click', async () => {
+            resetPreview();
+            let backup;
+            try {
+              backup = JSON.parse(sourceInput.value);
+            } catch {
+              setStatus('Source must be valid JSON.', 'error');
+              return;
+            }
+            setStatus('Validating source and preparing a non-mutating preview…', 'pending');
+            try {
+              const result = await postJson('/accounting/preview', { backup });
+              if (!result.body.ok) {
+                setStatus(result.body.error.code === 'invalid_source' ? 'The source was rejected safely. Check the supported Backup v2 structure.' : 'The preview could not be created.', 'error');
+                return;
+              }
+              previewSessionId = result.body.data.previewSessionId;
+              previewBackup = backup;
+              const data = result.body.data;
+              summary.textContent = 'Preview: ' + data.acceptedTransactionCount + ' transaction(s), ' + data.acceptedBalanceCount + ' balance(s), ' + data.warningCount + ' warning(s), ' + data.errorCount + ' error(s).';
+              summary.hidden = false;
+              if (data.errorCount > 0) {
+                setStatus('Preview found source errors. Commit is disabled until the source is corrected and previewed again.', 'error');
+                return;
+              }
+              commitButton.disabled = false;
+              setStatus('Preview succeeded. Inspect the summary, then choose Commit Import explicitly.', 'success');
+            } catch {
+              setStatus('The preview could not be created.', 'error');
+            }
+          });
+
+          commitButton.addEventListener('click', async () => {
+            if (previewSessionId === null || previewBackup === null) return;
+            const currency = currencyInput.value.trim();
+            const transactions = previewBackup?.domains?.accounting?.transactions;
+            const currencyByTransactionLegacyId = {};
+            if (Array.isArray(transactions)) {
+              for (const transaction of transactions) {
+                if (transaction && typeof transaction.id === 'string' && currency) {
+                  currencyByTransactionLegacyId[transaction.id] = currency;
+                }
+              }
+            }
+            if (Array.isArray(transactions) && transactions.length > 0 && !currency) {
+              setStatus('Enter a currency before committing imported transactions.', 'error');
+              return;
+            }
+            commitButton.disabled = true;
+            setStatus('Committing through the canonical Accounting importer…', 'pending');
+            try {
+              const result = await postJson('/accounting/commit', {
+                previewSessionId,
+                currencyByTransactionLegacyId,
+              });
+              if (!result.body.ok) {
+                setStatus(result.body.error.code === 'plan_not_ready' ? 'The preview is not ready to commit. Check the source and currency, then preview again.' : 'The import could not be committed.', 'error');
+                commitButton.disabled = false;
+                return;
+              }
+              window.location.assign('/accounting?imported=1');
+            } catch {
+              setStatus('The import could not be committed.', 'error');
+              commitButton.disabled = false;
+            }
+          });
+
+          sourceInput.addEventListener('input', resetPreview);
+        })();
+      </script>`;
+
+export function renderAccountingPage(
+  state: AccountingPageState,
+  options: { readonly imported?: boolean } = {},
+): string {
   if (state.status === 'error') {
     return `<!doctype html>
 <html lang="en">
@@ -118,6 +247,10 @@ export function renderAccountingPage(state: AccountingPageState): string {
       th { color: #52606d; font-size: .78rem; text-transform: uppercase; letter-spacing: .04em; }
       code { color: #18556a; font-size: .83em; overflow-wrap: anywhere; }
       .state { padding: 14px 0 2px; } .empty { padding: 16px; border-radius: 10px; background: #f0f5f6; }
+      .import-panel { display: grid; gap: 10px; } .field-label { color: #52606d; font-size: .85rem; font-weight: 700; }
+      textarea, input { width: 100%; padding: 10px 12px; border: 1px solid #c5d3da; border-radius: 8px; color: #17202a; background: #fbfdfe; font: inherit; }
+      textarea { resize: vertical; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: .85rem; }
+      .import-actions { display: flex; flex-wrap: wrap; gap: 10px; margin-top: 4px; } button { padding: 10px 14px; border: 0; border-radius: 8px; color: #fff; background: #18556a; font: inherit; font-weight: 750; cursor: pointer; } button:disabled { cursor: not-allowed; opacity: .5; } .import-summary { margin: 0; padding: 10px 12px; border-radius: 8px; background: #eef6f8; color: #18556a; font-weight: 700; }
       .visually-hidden { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; }
       @media (max-width: 640px) { main { width: min(100% - 20px, 1120px); padding-top: 20px; } .app-header { display: grid; } .summary { grid-template-columns: 1fr; } .panel { padding: 16px; border-radius: 12px; } }
     </style>
@@ -133,7 +266,9 @@ export function renderAccountingPage(state: AccountingPageState): string {
         <div class="summary-card"><span class="summary-label">Balances</span><strong data-testid="accounting-balance-count">${ledger.balances.length}</strong></div>
         <div class="summary-card"><span class="summary-label">Migration runs</span><strong data-testid="accounting-run-count">${ledger.migrationRuns.length}</strong></div>
       </section>
+      ${options.imported === true ? '<p class="state" data-testid="accounting-import-success">Import committed successfully. The ledger below is the refreshed canonical view.</p>' : ''}
       ${isEmpty ? '<p class="state empty" data-testid="accounting-empty">Your canonical Accounting ledger is empty.</p>' : ''}
+      ${renderImportPanel()}
       <section class="panel" aria-labelledby="transactions-title"><h2 id="transactions-title">Transactions</h2><p class="record-meta">Active transaction rows from the canonical ledger.</p>${renderTransactionRows(ledger)}</section>
       <section class="panel" aria-labelledby="balances-title"><h2 id="balances-title">Balances</h2><p class="record-meta">Active balance snapshots from the canonical ledger.</p>${renderBalanceRows(ledger)}</section>
       <section class="panel" aria-labelledby="runs-title"><h2 id="runs-title">Migration history</h2><p class="record-meta">Audit rows for this authorized household.</p>${renderMigrationRows(ledger)}</section>
@@ -176,9 +311,9 @@ const sendHtml = (res: http.ServerResponse, status: number, bodyText: string): v
   res.end(bodyText);
 };
 
-const sendJsonError = (res: http.ServerResponse, status: number, code: string): void => {
+const sendJson = (res: http.ServerResponse, status: number, payload: unknown): void => {
   if (res.headersSent || !res.writable) return;
-  const bodyText = JSON.stringify({ ok: false, error: { code } });
+  const bodyText = JSON.stringify(payload);
   res.writeHead(status, {
     'Content-Type': 'application/json; charset=utf-8',
     'Cache-Control': 'no-store',
@@ -186,6 +321,111 @@ const sendJsonError = (res: http.ServerResponse, status: number, code: string): 
   });
   res.end(bodyText);
 };
+
+const sendJsonError = (res: http.ServerResponse, status: number, code: string): void => {
+  sendJson(res, status, { ok: false, error: { code } });
+};
+
+const isPlainObject = (value: unknown): value is Record<string, unknown> => {
+  if (value === null || typeof value !== 'object' || Array.isArray(value)) return false;
+  const prototype = Object.getPrototypeOf(value);
+  return prototype === Object.prototype || prototype === null;
+};
+
+const hasExactKeys = (value: Record<string, unknown>, keys: readonly string[]): boolean => {
+  const actual = Reflect.ownKeys(value);
+  return actual.length === keys.length
+    && actual.every(key => typeof key === 'string' && keys.includes(key));
+};
+
+const isNonEmptyString = (value: unknown): value is string =>
+  typeof value === 'string' && value.trim().length > 0;
+
+const parsePreviewRequest = (value: unknown): { readonly backup: unknown } | undefined => {
+  if (!isPlainObject(value) || !hasExactKeys(value, ['backup'])) return undefined;
+  return { backup: value.backup };
+};
+
+const parseCommitRequest = (value: unknown): {
+  readonly previewSessionId: string;
+  readonly currencyByTransactionLegacyId: Readonly<Record<string, string>>;
+} | undefined => {
+  if (!isPlainObject(value) || !hasExactKeys(value, ['previewSessionId', 'currencyByTransactionLegacyId'])) {
+    return undefined;
+  }
+  if (!isNonEmptyString(value.previewSessionId) || !isPlainObject(value.currencyByTransactionLegacyId)) {
+    return undefined;
+  }
+  const currencyMap = value.currencyByTransactionLegacyId;
+  const keys = Reflect.ownKeys(currencyMap);
+  const stringKeys = keys.filter((key): key is string => typeof key === 'string');
+  if (stringKeys.length !== keys.length || !stringKeys.every(key => isNonEmptyString(currencyMap[key]))) {
+    return undefined;
+  }
+  return {
+    previewSessionId: value.previewSessionId,
+    currencyByTransactionLegacyId: Object.fromEntries(
+      stringKeys.map(key => [key, currencyMap[key] as string]),
+    ),
+  };
+};
+
+const readRequestBody = (req: http.IncomingMessage): Promise<string> => new Promise((resolve, reject) => {
+  const chunks: Buffer[] = [];
+  let totalBytes = 0;
+  let settled = false;
+
+  const finish = (callback: () => void): void => {
+    if (settled) return;
+    settled = true;
+    callback();
+  };
+
+  const fail = (error: Error): void => finish(() => reject(error));
+  const contentLength = req.headers['content-length'];
+  if (typeof contentLength === 'string') {
+    const declaredLength = Number(contentLength);
+    if (Number.isFinite(declaredLength) && declaredLength > MAX_IMPORT_BODY_BYTES) {
+      fail(new Error('request_too_large'));
+      return;
+    }
+  }
+
+  req.on('data', (chunk: Buffer) => {
+    if (settled) return;
+    totalBytes += chunk.length;
+    if (totalBytes > MAX_IMPORT_BODY_BYTES) {
+      fail(new Error('request_too_large'));
+      return;
+    }
+    chunks.push(chunk);
+  });
+  req.on('aborted', () => fail(new Error('request_aborted')));
+  req.on('error', () => fail(new Error('request_failed')));
+  req.on('end', () => finish(() => resolve(Buffer.concat(chunks).toString('utf8'))));
+});
+
+const statusForWorkflowError = (code: string): number => {
+  if (code === 'not_authorized' || code === 'household_scope_mismatch') return 403;
+  if (code === 'session_unavailable' || code === 'plan_not_ready') return 409;
+  if (code === 'authorization_unavailable') return 503;
+  if (code === 'accounting_operation_failed') return 500;
+  return 400;
+};
+
+const sanitizedPreview = (value: AccountingPreviewSessionSummary): Omit<
+  AccountingPreviewSessionSummary,
+  'previewSessionId'
+> => ({
+  expiresAt: value.expiresAt,
+  acceptedTransactionCount: value.acceptedTransactionCount,
+  acceptedBalanceCount: value.acceptedBalanceCount,
+  duplicateCount: value.duplicateCount,
+  rejectedCount: value.rejectedCount,
+  unmappedCount: value.unmappedCount,
+  errorCount: value.errorCount,
+  warningCount: value.warningCount,
+});
 
 export interface AccountingUserSurfaceOptions {
   readonly workflow: AccountingLedgerWorkflow;
@@ -200,7 +440,10 @@ export interface AccountingUserSurface {
 export function createAccountingUserSurface(
   options: AccountingUserSurfaceOptions,
 ): AccountingUserSurface {
-  if (typeof options?.workflow?.readLedgerView !== 'function') {
+  if (typeof options?.workflow?.readLedgerView !== 'function'
+    || typeof options.workflow.startPreview !== 'function'
+    || typeof options.workflow.preparePlan !== 'function'
+    || typeof options.workflow.commitPlan !== 'function') {
     throw new TypeError('Accounting ledger workflow is required.');
   }
   if (typeof options.resolveTrustedContext !== 'function') {
@@ -211,21 +454,109 @@ export function createAccountingUserSurface(
     async handleRequest(req, res) {
       const url = new URL(req.url ?? '/', `http://${req.headers.host ?? 'localhost'}`);
       if (url.pathname !== ACCOUNTING_USER_SURFACE_PATH
-        && url.pathname !== ACCOUNTING_USER_SURFACE_PATH + '/') {
+        && url.pathname !== ACCOUNTING_USER_SURFACE_PATH + '/'
+        && url.pathname !== ACCOUNTING_PREVIEW_PATH
+        && url.pathname !== ACCOUNTING_COMMIT_PATH) {
         sendJsonError(res, 404, 'not_found');
-        return;
-      }
-      if (req.method !== 'GET') {
-        res.setHeader('Allow', 'GET');
-        sendJsonError(res, 405, 'method_not_allowed');
         return;
       }
 
       try {
         const context = await options.resolveTrustedContext(requestInfoFrom(req));
+
+        if (req.method === 'POST' && url.pathname === ACCOUNTING_PREVIEW_PATH) {
+          let parsedBody: unknown;
+          try {
+            parsedBody = JSON.parse(await readRequestBody(req));
+          } catch {
+            sendJsonError(res, 400, 'invalid_request');
+            return;
+          }
+          const request = parsePreviewRequest(parsedBody);
+          if (request === undefined) {
+            sendJsonError(res, 400, 'invalid_request');
+            return;
+          }
+          const result = await options.workflow.startPreview(
+            context.actor,
+            request.backup,
+            context.authorizationEpoch,
+          );
+          if (result.status === 'error') {
+            sendJsonError(res, statusForWorkflowError(result.error.code), result.error.code);
+            return;
+          }
+          if (result.value.errorCount > 0) {
+            sendJson(res, 400, {
+              ok: false,
+              error: { code: 'invalid_source' },
+              preview: sanitizedPreview(result.value),
+            });
+            return;
+          }
+          sendJson(res, 200, { ok: true, data: result.value });
+          return;
+        }
+
+        if (req.method === 'POST' && url.pathname === ACCOUNTING_COMMIT_PATH) {
+          let parsedBody: unknown;
+          try {
+            parsedBody = JSON.parse(await readRequestBody(req));
+          } catch {
+            sendJsonError(res, 400, 'invalid_request');
+            return;
+          }
+          const request = parseCommitRequest(parsedBody);
+          if (request === undefined) {
+            sendJsonError(res, 400, 'invalid_request');
+            return;
+          }
+          const prepared = await options.workflow.preparePlan(
+            context.actor,
+            request.previewSessionId,
+            request.currencyByTransactionLegacyId,
+            context.authorizationEpoch,
+          );
+          if (prepared.status === 'error') {
+            sendJson(res, statusForWorkflowError(prepared.error.code), {
+              ok: false,
+              error: { code: prepared.error.code },
+            });
+            return;
+          }
+          if (!prepared.value.ready) {
+            sendJsonError(res, 409, 'plan_not_ready');
+            return;
+          }
+          const committed = await options.workflow.commitPlan(
+            context.actor,
+            prepared.value.planSessionId,
+            context.authorizationEpoch,
+          );
+          if (committed.status === 'error') {
+            sendJson(res, statusForWorkflowError(committed.error.code), {
+              ok: false,
+              error: { code: committed.error.code },
+            });
+            return;
+          }
+          sendJson(res, 200, { ok: true, data: committed.value });
+          return;
+        }
+
+        if (req.method !== 'GET' || (url.pathname !== ACCOUNTING_USER_SURFACE_PATH
+          && url.pathname !== ACCOUNTING_USER_SURFACE_PATH + '/')) {
+          res.setHeader('Allow', 'GET, POST');
+          sendJsonError(res, 405, 'method_not_allowed');
+          return;
+        }
+
         const result = await options.workflow.readLedgerView(context.actor);
         if (result.status === 'success') {
-          sendHtml(res, 200, renderAccountingPage({ status: 'success', ledger: result.value }));
+          sendHtml(res, 200, renderAccountingPage(
+            { status: 'success', ledger: result.value },
+            { imported: url.searchParams.get('imported') === '1' },
+          ));
           return;
         }
 

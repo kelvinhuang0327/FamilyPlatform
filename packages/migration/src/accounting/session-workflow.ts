@@ -54,6 +54,8 @@ export interface AccountingPreviewSessionSummary {
   readonly duplicateCount: number;
   readonly rejectedCount: number;
   readonly unmappedCount: number;
+  readonly errorCount: number;
+  readonly warningCount: number;
 }
 
 export interface AccountingPlanSessionSummary {
@@ -290,6 +292,8 @@ export function createAccountingMigrationSessionWorkflow(
           duplicateCount: preview.counts.duplicateRecords,
           rejectedCount: preview.counts.rejectedRecords,
           unmappedCount: preview.counts.unmappedFields,
+          errorCount: preview.issues.filter(issue => issue.severity === 'error').length,
+          warningCount: preview.issues.filter(issue => issue.severity === 'warning').length,
         },
       };
     },
