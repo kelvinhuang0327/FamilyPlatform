@@ -20,6 +20,25 @@ export interface MissionState {
   readonly missions: readonly Mission[];
 }
 
+export type MissionEditorFields = Pick<Mission, 'startTime' | 'endTime' | 'title' | 'icon' | 'description'>;
+
+const MISSION_TIME_PATTERN = /^(?:[01]\d|2[0-3]):[0-5]\d$/;
+
+export const normalizeMissionEditorFields = (
+  input: Partial<MissionEditorFields>,
+): MissionEditorFields | null => {
+  const startTime = input.startTime?.trim() ?? '';
+  const endTime = input.endTime?.trim() ?? '';
+  const title = input.title?.trim() ?? '';
+  const icon = input.icon?.trim() ?? '';
+  const description = input.description?.trim() ?? '';
+
+  if (!MISSION_TIME_PATTERN.test(startTime) || !MISSION_TIME_PATTERN.test(endTime)) return null;
+  if (title.length === 0 || icon.length === 0) return null;
+
+  return { startTime, endTime, title, icon, description };
+};
+
 export const DEFAULT_MISSIONS: readonly Omit<Mission, 'completed'>[] = [
   {
     id: 'mission-1',
@@ -152,11 +171,61 @@ export const toggleMissionSubTask = (
     : mission),
 });
 
+export const createSessionMissionId = (missions: readonly Mission[]): string => {
+  const highestSessionId = missions.reduce((highest, mission) => {
+    const match = /^mission-session-(\d+)$/.exec(mission.id);
+    const value = match?.[1] === undefined ? 0 : Number(match[1]);
+    return Number.isSafeInteger(value) ? Math.max(highest, value) : highest;
+  }, 0);
+  return `mission-session-${highestSessionId + 1}`;
+};
+
+export const addMission = (
+  state: MissionState,
+  input: Partial<MissionEditorFields>,
+): MissionState => {
+  const fields = normalizeMissionEditorFields(input);
+  if (fields === null) return state;
+
+  return {
+    missions: [
+      ...state.missions,
+      {
+        id: createSessionMissionId(state.missions),
+        ...fields,
+        type: 'daily',
+        completed: false,
+        subTasks: [],
+      },
+    ],
+  };
+};
+
+export const updateMission = (
+  state: MissionState,
+  missionId: string,
+  input: Partial<MissionEditorFields>,
+): MissionState => {
+  const fields = normalizeMissionEditorFields(input);
+  if (fields === null || !state.missions.some((mission) => mission.id === missionId)) return state;
+
+  return {
+    missions: state.missions.map((mission) => (
+      mission.id === missionId ? { ...mission, ...fields } : mission
+    )),
+  };
+};
+
+export const deleteMission = (state: MissionState, missionId: string): MissionState => {
+  if (!state.missions.some((mission) => mission.id === missionId)) return state;
+  return { missions: state.missions.filter((mission) => mission.id !== missionId) };
+};
+
 export const getCompletedMissionCount = (state: MissionState): number =>
   state.missions.filter((mission) => mission.completed).length;
 
 export const areAllMissionsComplete = (state: MissionState): boolean =>
-  state.missions.length === DEFAULT_MISSIONS.length
+  state.missions.length > 0
   && state.missions.every((mission) => mission.completed);
 
 export const getCurrentMissionId = (

@@ -2,17 +2,29 @@ import assert from 'node:assert/strict';
 import * as http from 'node:http';
 import test from 'node:test';
 import {
+  addMission,
   areAllMissionsComplete,
   createInitialMissionState,
   DEFAULT_MISSIONS,
+  deleteMission,
   getCompletedMissionCount,
   getCurrentMissionId,
+  normalizeMissionEditorFields,
   resetMissionState,
   toggleMission,
   toggleMissionSubTask,
+  updateMission,
 } from '../src/mission-flow/mission.js';
 import { renderMissionPage } from '../src/mission-flow/mission-page.js';
 import { startMissionServer } from '../src/mission-flow/mission-server.js';
+
+const editableMissionFields = {
+  startTime: '17:30',
+  endTime: '17:45',
+  title: '放學喝水',
+  icon: '💧',
+  description: '先喝一杯水',
+};
 
 const getText = async (url: string): Promise<{ statusCode: number; contentType: string; body: string }> =>
   new Promise((resolve, reject) => {
@@ -78,6 +90,98 @@ test('Subtask toggle is independent from the parent mission and unrelated subtas
   assert.equal(updated.missions[6]?.subTasks[0]?.completed, false);
 });
 
+test('Mission editor validation preserves the legacy required fields and optional description', () => {
+  assert.deepEqual(normalizeMissionEditorFields(editableMissionFields), editableMissionFields);
+  assert.deepEqual(normalizeMissionEditorFields({
+    startTime: editableMissionFields.startTime,
+    endTime: editableMissionFields.endTime,
+    title: editableMissionFields.title,
+    icon: editableMissionFields.icon,
+  }), {
+    ...editableMissionFields,
+    description: '',
+  });
+  assert.equal(normalizeMissionEditorFields({ ...editableMissionFields, title: '   ' }), null);
+  assert.equal(normalizeMissionEditorFields({ ...editableMissionFields, icon: '' }), null);
+  assert.equal(normalizeMissionEditorFields({ ...editableMissionFields, startTime: '9:00' }), null);
+});
+
+test('Adding a mission is session-local, incomplete, time-aware, and changes the progress denominator', () => {
+  const initial = createInitialMissionState();
+  const added = addMission(initial, editableMissionFields);
+  const mission = added.missions[9];
+
+  assert.equal(added.missions.length, 10);
+  assert.ok(mission);
+  assert.match(mission.id, /^mission-session-1$/);
+  assert.equal(mission.title, editableMissionFields.title);
+  assert.equal(mission.completed, false);
+  assert.deepEqual(mission.subTasks, []);
+  assert.equal(getCurrentMissionId(added.missions, '17:35'), mission.id);
+  assert.equal(getCompletedMissionCount(added), 0);
+  assert.equal(areAllMissionsComplete(added), false);
+});
+
+test('Invalid add and edit inputs are fail-closed no-ops', () => {
+  const initial = createInitialMissionState();
+  assert.equal(addMission(initial, { ...editableMissionFields, title: '' }), initial);
+  assert.equal(addMission(initial, { ...editableMissionFields, endTime: '25:00' }), initial);
+
+  const completed = toggleMission(initial, 'mission-4');
+  assert.equal(updateMission(completed, 'mission-4', { ...editableMissionFields, icon: '   ' }), completed);
+});
+
+test('Editing preserves mission identity, completion, and existing subtasks', () => {
+  let initial = createInitialMissionState();
+  initial = toggleMission(initial, 'mission-4');
+  initial = toggleMissionSubTask(initial, 'mission-4', 'hw-1');
+  const updated = updateMission(initial, 'mission-4', {
+    ...editableMissionFields,
+    title: '整理作業',
+    description: '完成今天的作業',
+  });
+  const mission = updated.missions[3];
+
+  assert.ok(mission);
+  assert.equal(mission.id, 'mission-4');
+  assert.equal(mission.completed, true);
+  assert.equal(mission.title, '整理作業');
+  assert.equal(mission.startTime, editableMissionFields.startTime);
+  assert.equal(mission.icon, editableMissionFields.icon);
+  assert.equal(mission.subTasks[0]?.completed, true);
+  assert.deepEqual(mission.subTasks.map((task) => task.title), ['作業 A', '作業 B', '閱讀']);
+});
+
+test('Deleting changes the current denominator and dynamic completion follows the remaining missions', () => {
+  let completed = createInitialMissionState();
+  for (const mission of completed.missions) completed = toggleMission(completed, mission.id);
+  const withAddedMission = addMission(completed, editableMissionFields);
+  const addedMissionId = withAddedMission.missions[9]?.id;
+
+  assert.ok(addedMissionId);
+  assert.equal(areAllMissionsComplete(withAddedMission), false);
+  const withoutAddedMission = deleteMission(withAddedMission, addedMissionId);
+  assert.equal(withoutAddedMission.missions.length, 9);
+  assert.equal(getCompletedMissionCount(withoutAddedMission), 9);
+  assert.equal(areAllMissionsComplete(withoutAddedMission), true);
+  assert.equal(deleteMission(createInitialMissionState(), 'mission-1').missions.length, 8);
+});
+
+test('Reset restores the exact nine defaults after session configuration changes', () => {
+  let configured = addMission(createInitialMissionState(), editableMissionFields);
+  configured = toggleMission(configured, 'mission-1');
+  configured = updateMission(configured, 'mission-2', { ...editableMissionFields, title: '更新晚餐' });
+  configured = deleteMission(configured, 'mission-session-1');
+
+  const reset = resetMissionState();
+  assert.deepEqual(reset, createInitialMissionState());
+  assert.equal(reset.missions.length, 9);
+  assert.equal(getCompletedMissionCount(reset), 0);
+  assert.ok(reset.missions.every((mission) => !mission.completed));
+  assert.ok(reset.missions.every((mission) => mission.subTasks.every((task) => !task.completed)));
+  assert.notDeepEqual(configured, reset);
+});
+
 test('Current mission follows the authoritative half-open time windows', () => {
   const state = createInitialMissionState();
   assert.equal(getCurrentMissionId(state.missions, '18:55'), 'mission-4');
@@ -103,7 +207,15 @@ test('Completing all nine missions activates completion and reset restores the f
 test('Mission page is browser-visible, session-only, and excludes sensitive features', () => {
   const page = renderMissionPage('18:55');
   assert.match(page, /data-testid="mission-page"/);
-  assert.equal((page.match(/<article class="mission-card/g) ?? []).length, 9);
+  assert.match(page, /data-testid="mission-add"/);
+  assert.match(page, /data-testid="mission-editor"/);
+  assert.match(page, /name="startTime"[^>]+required/);
+  assert.match(page, /name="title"[^>]+required/);
+  assert.match(page, /name="icon"[^>]+required/);
+  assert.match(page, /missionState\.missions\.length/);
+  assert.match(page, /mission-session-/);
+  const initialMarkup = page.slice(0, page.indexOf('<script>'));
+  assert.equal((initialMarkup.match(/<article class="mission-card/g) ?? []).length, 9);
   assert.match(page, /回家報到/);
   assert.match(page, /18:00/);
   assert.match(page, /data-active="true"/);
