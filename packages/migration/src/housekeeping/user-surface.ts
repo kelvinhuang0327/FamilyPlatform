@@ -42,6 +42,7 @@ import type { UpdateHousekeepingSettingsChanges } from './service.js';
 export const HOUSEKEEPING_USER_SURFACE_PATH = '/housekeeping';
 export const HOUSEKEEPING_USER_SURFACE_API_PATH = '/housekeeping/api/records';
 export const HOUSEKEEPING_USER_SURFACE_SETTINGS_API_PATH = '/housekeeping/api/settings';
+export const HOUSEKEEPING_USER_SURFACE_STATS_API_PATH = '/housekeeping/api/stats';
 
 const DEFAULT_DATABASE_FILE_PATH = path.join(
   process.cwd(),
@@ -145,6 +146,15 @@ interface PublicHousekeepingRecord {
   readonly dailySummary?: CommittedHousekeepingRecord['dailySummary'];
 }
 
+interface PublicHousekeepingStats {
+  readonly date?: string;
+  readonly recordCount: number;
+  readonly totalRooms: number;
+  readonly totalBonus: number;
+  readonly calculatedBonus: number;
+  readonly standardDeduction: number;
+}
+
 export interface HousekeepingUserSurfaceOptions {
   readonly databaseFilePath?: string | undefined;
   readonly resolveTrustedContext: AccountingTrustedContextResolver;
@@ -205,6 +215,39 @@ const publicSettings = (settings: CommittedHousekeepingSettings): HousekeepingSe
   roomMapping: structuredClone(settings.roomMapping),
   standardCheckoutCount: settings.standardCheckoutCount,
 });
+
+const publicStats = (
+  records: readonly CommittedHousekeepingRecord[],
+  settings: HousekeepingSettingsV2 | undefined,
+  date: string | undefined,
+): PublicHousekeepingStats => {
+  const relevantRecords = date === undefined
+    ? records
+    : records.filter(record => record.date === date);
+  const totalBonus = relevantRecords.reduce((sum, record) => sum + record.totalBonus, 0);
+  const totalRooms = relevantRecords.reduce((sum, record) => sum + record.rooms.length, 0);
+  if (settings === undefined) {
+    return {
+      ...(date === undefined ? {} : { date }),
+      recordCount: relevantRecords.length,
+      totalRooms,
+      totalBonus,
+      calculatedBonus: 0,
+      standardDeduction: 0,
+    };
+  }
+  const calculations = relevantRecords.map(record => calculateHousekeepingBonus({ record, settings }));
+  const grossBonus = calculations.reduce((sum, calculation) => sum + calculation.grossBonus, 0);
+  const standardDeduction = calculations[0]?.standardDeduction ?? 0;
+  return {
+    ...(date === undefined ? {} : { date }),
+    recordCount: relevantRecords.length,
+    totalRooms,
+    totalBonus,
+    calculatedBonus: Math.max(0, grossBonus - standardDeduction),
+    standardDeduction,
+  };
+};
 
 const isCommittedSettings = (value: unknown): value is CommittedHousekeepingSettings => (
   isRecord(value)
@@ -377,7 +420,6 @@ const createInputFromBody = (
   housekeeperName: asString(body.housekeeperName),
   date: asString(body.date),
   rooms: roomsFromBody(body),
-  totalBonus: asNumber(body.totalBonus),
 });
 
 const changesFromBody = (body: Record<string, unknown>): UpdateHousekeepingRecordChanges => {
@@ -385,13 +427,21 @@ const changesFromBody = (body: Record<string, unknown>): UpdateHousekeepingRecor
     housekeeperName?: string;
     date?: string;
     rooms?: readonly HousekeepingRoomDetailV2[];
-    totalBonus?: number;
   } = {};
   if (Object.hasOwn(body, 'housekeeperName')) changes.housekeeperName = asString(body.housekeeperName);
   if (Object.hasOwn(body, 'date')) changes.date = asString(body.date);
   if (Object.hasOwn(body, 'rooms')) changes.rooms = roomsFromBody(body);
-  if (Object.hasOwn(body, 'totalBonus')) changes.totalBonus = asNumber(body.totalBonus);
   return changes;
+};
+
+const rejectClientSuppliedTotalBonus = (body: Record<string, unknown>): void => {
+  if (Object.hasOwn(body, 'totalBonus')) {
+    throw new HousekeepingRequestError(
+      400,
+      'validation_error',
+      'totalBonus is calculated from Housekeeping rooms and settings and cannot be supplied by the caller.',
+    );
+  }
 };
 
 const settingsChangesFromBody = (
@@ -569,9 +619,15 @@ const renderHousekeepingHtml = (): string => `<!doctype html>
           <option value="simple_stay">Simple stay</option>
           <option value="maintenance">Maintenance</option>
         </select></label>
-        <label>Bonus <span class="required">*</span><input name="totalBonus" type="number" min="0" step="0.01" required inputmode="decimal"></label>
         <button type="submit">Create record</button>
       </form>
+    </section>
+
+    <section class="panel" aria-labelledby="stats-title">
+      <div class="record-header"><div><h2 id="stats-title">Daily result</h2><p class="record-meta">Historical totals use confirmed record snapshots; the estimate reuses current canonical settings.</p></div><button id="stats-reload-button" class="secondary" type="button">Refresh result</button></div>
+      <div class="form-grid"><label>Date <input id="stats-date" type="date"></label></div>
+      <div id="stats-state" class="state">Loading Housekeeping result…</div>
+      <div id="stats-result" class="calculation-summary" hidden></div>
     </section>
 
     <section class="panel" aria-labelledby="records-title">
@@ -598,6 +654,10 @@ const renderHousekeepingHtml = (): string => `<!doctype html>
       const roomMappingState = document.getElementById('room-mapping-state');
       const roomMappingList = document.getElementById('room-mapping-list');
       const settingsReloadButton = document.getElementById('settings-reload-button');
+      const statsReloadButton = document.getElementById('stats-reload-button');
+      const statsDate = document.getElementById('stats-date');
+      const statsState = document.getElementById('stats-state');
+      const statsResult = document.getElementById('stats-result');
       const addRoomBonusConfigButton = document.getElementById('add-room-bonus-config-button');
       const addRoomMappingButton = document.getElementById('add-room-mapping-button');
       let records = [];
@@ -744,6 +804,26 @@ const renderHousekeepingHtml = (): string => `<!doctype html>
         }
       };
 
+      const loadStats = async () => {
+        statsResult.hidden = true;
+        statsState.className = 'state';
+        statsState.textContent = 'Loading Housekeeping result…';
+        try {
+          const query = statsDate.value ? '?date=' + encodeURIComponent(statsDate.value) : '';
+          const payload = await requestJson('/housekeeping/api/stats' + query, { method: 'GET' });
+          const stats = payload.stats;
+          statsResult.innerHTML = '<strong>' + escapeHtml(stats.recordCount) + ' record(s), ' + escapeHtml(stats.totalRooms) + ' room(s)</strong>' +
+            '<br>Historical total: $' + escapeHtml(stats.totalBonus) +
+            '<br>Current settings estimate: $' + escapeHtml(stats.calculatedBonus) +
+            ' (standard deduction $' + escapeHtml(stats.standardDeduction) + ')';
+          statsResult.hidden = false;
+          statsState.textContent = stats.date === undefined ? 'All Housekeeping records.' : 'Date-filtered Housekeeping result.';
+        } catch (error) {
+          statsState.textContent = error instanceof Error ? error.message : 'Housekeeping result could not be loaded.';
+          statsState.className = 'state error';
+        }
+      };
+
       settingsForm.addEventListener('submit', async (event) => {
         event.preventDefault();
         const button = document.getElementById('settings-save-button');
@@ -759,6 +839,7 @@ const renderHousekeepingHtml = (): string => `<!doctype html>
           setSettingsState('Housekeeping settings saved.');
           setFeedback('Housekeeping settings saved.');
           await loadRecords(false);
+          await loadStats();
         } catch (error) {
           setSettingsState(error instanceof Error ? error.message : 'Housekeeping settings could not be saved.', true);
           setFeedback(error instanceof Error ? error.message : 'Housekeeping settings could not be saved.', true);
@@ -768,6 +849,8 @@ const renderHousekeepingHtml = (): string => `<!doctype html>
       });
 
       settingsReloadButton.addEventListener('click', () => { void loadSettings(); });
+      statsReloadButton.addEventListener('click', () => { void loadStats(); });
+      statsDate.addEventListener('change', () => { void loadStats(); });
       addRoomBonusConfigButton.addEventListener('click', () => {
         roomBonusConfigsState.textContent = '';
         roomBonusConfigsList.insertAdjacentHTML('beforeend', roomBonusConfigRow({
@@ -814,7 +897,6 @@ const renderHousekeepingHtml = (): string => `<!doctype html>
           '<label>Housekeeper<input name="housekeeperName" required value="' + escapeHtml(record.housekeeperName) + '"></label>' +
           '<label>Date<input name="date" type="date" required value="' + escapeHtml(record.date) + '"></label>' +
           '<label>Room number<input name="roomNumber" required value="' + escapeHtml(firstRoom.roomNumber) + '"></label>' +
-          '<label>Bonus<input name="totalBonus" type="number" min="0" step="0.01" required value="' + escapeHtml(record.totalBonus) + '"></label>' +
           '<button type="submit">Save changes</button></form>' +
           '<div class="record-actions">' +
           '<button type="button" class="secondary status-action" data-record-id="' + escapeHtml(record.id) + '" data-next-status="' + nextStatus + '">' + nextStatusLabel + '</button>' +
@@ -866,13 +948,13 @@ const renderHousekeepingHtml = (): string => `<!doctype html>
               housekeeperName: formData.get('housekeeperName'),
               date: formData.get('date'),
               roomNumber: formData.get('roomNumber'),
-              cleaningType: formData.get('cleaningType'),
-              totalBonus: Number(formData.get('totalBonus'))
+              cleaningType: formData.get('cleaningType')
             })
           });
           createForm.reset();
           setFeedback('Housekeeping record created.');
           await loadRecords(false);
+          await loadStats();
         } catch (error) {
           setFeedback(error instanceof Error ? error.message : 'Housekeeping record could not be created.', true);
         } finally {
@@ -900,12 +982,12 @@ const renderHousekeepingHtml = (): string => `<!doctype html>
             body: JSON.stringify({
               housekeeperName: formData.get('housekeeperName'),
               date: formData.get('date'),
-              totalBonus: Number(formData.get('totalBonus')),
               rooms
             })
           });
           setFeedback('Housekeeping record updated.');
           await loadRecords(false);
+          await loadStats();
         } catch (error) {
           setFeedback(error instanceof Error ? error.message : 'Housekeeping record could not be updated.', true);
         } finally {
@@ -943,11 +1025,12 @@ const renderHousekeepingHtml = (): string => `<!doctype html>
             target.textContent = 'Confirm delete';
             return;
           }
-          target.disabled = true;
-          try {
-            await requestJson('/housekeeping/api/records/' + encodeURIComponent(recordId), { method: 'DELETE' });
-            setFeedback('Housekeeping record deleted.');
-            await loadRecords(false);
+            target.disabled = true;
+            try {
+              await requestJson('/housekeeping/api/records/' + encodeURIComponent(recordId), { method: 'DELETE' });
+              setFeedback('Housekeeping record deleted.');
+              await loadRecords(false);
+              await loadStats();
           } catch (error) {
             setFeedback(error instanceof Error ? error.message : 'Housekeeping record could not be deleted.', true);
             target.disabled = false;
@@ -958,6 +1041,7 @@ const renderHousekeepingHtml = (): string => `<!doctype html>
       reloadButton.addEventListener('click', () => { void loadRecords(true); });
       void loadSettings();
       void loadRecords(true);
+      void loadStats();
     })();
   </script>
 </body>
@@ -1018,6 +1102,21 @@ export function createHousekeepingUserSurface(
       return;
     }
 
+    if (url.pathname === HOUSEKEEPING_USER_SURFACE_STATS_API_PATH) {
+      if (req.method !== 'GET') {
+        sendMethodNotAllowed(res, 'GET');
+        return;
+      }
+      const dateValue = url.searchParams.get('date')?.trim();
+      const readModel = readHousekeepingData(repository, householdId);
+      const settings = readModel.settings === undefined ? undefined : publicSettings(readModel.settings);
+      sendJson(res, 200, {
+        ok: true,
+        stats: publicStats(readModel.records, settings, dateValue || undefined),
+      });
+      return;
+    }
+
     if (url.pathname === HOUSEKEEPING_USER_SURFACE_API_PATH) {
       if (req.method === 'GET') {
         const readModel = readHousekeepingData(repository, householdId);
@@ -1030,6 +1129,7 @@ export function createHousekeepingUserSurface(
       }
       if (req.method === 'POST') {
         const body = await readRequestBody(req);
+        rejectClientSuppliedTotalBonus(body);
         sendCommandResult(res, service.createRecord(createInputFromBody(householdId, body)));
         return;
       }
@@ -1060,6 +1160,7 @@ export function createHousekeepingUserSurface(
     }
     if (req.method === 'PATCH') {
       const body = await readRequestBody(req);
+      rejectClientSuppliedTotalBonus(body);
       sendCommandResult(res, service.updateRecord({
         householdId,
         recordId,
@@ -1088,6 +1189,7 @@ export function createHousekeepingUserSurface(
       }
       if (url.pathname === HOUSEKEEPING_USER_SURFACE_SETTINGS_API_PATH
         || url.pathname === HOUSEKEEPING_USER_SURFACE_API_PATH
+        || url.pathname === HOUSEKEEPING_USER_SURFACE_STATS_API_PATH
         || url.pathname.startsWith(HOUSEKEEPING_USER_SURFACE_API_PATH + '/')) {
         try {
           await handleApiRequest(req, res, url);

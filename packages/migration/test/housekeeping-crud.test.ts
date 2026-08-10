@@ -153,12 +153,16 @@ describe('Housekeeping canonical command service', () => {
     const { repository, databaseFilePath, dispose } = createRepository();
     try {
       const service = createService(repository);
+      seedImportedRecord(repository);
+      assert.equal(service.deleteRecord({
+        householdId,
+        recordId: 'imported-housekeeping-record',
+      }).status, 'success');
       const created = unwrap(service.createRecord({
         householdId,
         housekeeperName: '新房務員',
         date: '2026-08-01',
         rooms: [room('101')],
-        totalBonus: 150,
       }));
       assert.equal(created.recordId, 'new-housekeeping-record');
       assert.equal(created.legacyId, 'new-housekeeping-record');
@@ -170,7 +174,6 @@ describe('Housekeeping canonical command service', () => {
         housekeeperName: '',
         date: '2026-08-01',
         rooms: [room('101')],
-        totalBonus: 150,
       });
       assert.equal(malformed.status, 'invalid');
       assert.equal(readHousekeepingData(repository, householdId).records.length, 1);
@@ -201,7 +204,6 @@ describe('Housekeeping canonical command service', () => {
         changes: {
           housekeeperName: '更新後房務員',
           date: '2026-07-21',
-          totalBonus: 300,
           dailySummary: {
             checkout: 2,
             stay: 0,
@@ -380,7 +382,6 @@ describe('Housekeeping canonical command service', () => {
         housekeeperName: '第二筆',
         date: '2026-08-02',
         rooms: [room('101')],
-        totalBonus: 150,
       }));
       const deleted = service.deleteRecord({
         householdId,

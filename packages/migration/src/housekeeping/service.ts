@@ -15,6 +15,7 @@ import {
   type CommittedHousekeepingRecord,
   type CommittedHousekeepingSettings,
 } from './types.js';
+import { calculateHousekeepingBonus } from './calculation.js';
 import type { HousekeepingMigrationRepository } from './repository.js';
 
 export interface CreateHousekeepingRecordInput {
@@ -22,7 +23,6 @@ export interface CreateHousekeepingRecordInput {
   readonly housekeeperName: string;
   readonly date: string;
   readonly rooms: readonly HousekeepingRoomDetailV2[];
-  readonly totalBonus: number;
   readonly status?: HousekeepingRecordStatus;
   readonly dailySummary?: HousekeepingDailySummaryV2;
 }
@@ -31,7 +31,6 @@ export interface UpdateHousekeepingRecordChanges {
   readonly housekeeperName?: string;
   readonly date?: string;
   readonly rooms?: readonly HousekeepingRoomDetailV2[];
-  readonly totalBonus?: number;
   readonly status?: HousekeepingRecordStatus;
   readonly dailySummary?: HousekeepingDailySummaryV2;
 }
@@ -327,24 +326,32 @@ export function createHousekeepingCommandService({
       const createdAt = clock.now();
       if (!Number.isFinite(createdAt)) return invalid(['createdAt must be finite.']);
 
-      const candidate: HousekeepingRecordV2 = {
-        id: recordId,
-        housekeeperName: input.housekeeperName,
-        date: input.date,
-        rooms: input.rooms.map(room => structuredClone(room)),
-        totalBonus: input.totalBonus,
-        status: input.status ?? 'pending',
-        ...(input.dailySummary === undefined ? {} : {
-          dailySummary: structuredClone(input.dailySummary),
-        }),
-        createdAt,
-        updatedAt: new Date(createdAt).toISOString(),
-      };
-      const validation = validateRecord(candidate);
-      if (!validation.ok) return invalid(validation.messages);
-
       try {
         return repository.transaction(transaction => {
+          const committedSettings = transaction.readSettings(householdId);
+          if (committedSettings === undefined) {
+            return invalid(['Housekeeping settings must exist before a record can be created.']);
+          }
+          const settings = legacySettingsFromCommitted(committedSettings);
+          const totalBonus = calculateHousekeepingBonus({
+            record: { rooms: [...input.rooms] },
+            settings,
+          }).netBonus;
+          const candidate: HousekeepingRecordV2 = {
+            id: recordId,
+            housekeeperName: input.housekeeperName,
+            date: input.date,
+            rooms: input.rooms.map(room => structuredClone(room)),
+            totalBonus,
+            status: input.status ?? 'pending',
+            ...(input.dailySummary === undefined ? {} : {
+              dailySummary: structuredClone(input.dailySummary),
+            }),
+            createdAt,
+            updatedAt: new Date(createdAt).toISOString(),
+          };
+          const validation = validateRecord(candidate);
+          if (!validation.ok) return invalid(validation.messages);
           if (transaction.findRecord(householdId, recordId) !== undefined) {
             return {
               status: 'conflict',
@@ -376,12 +383,24 @@ export function createHousekeepingCommandService({
           const existing = transaction.findRecord(householdId, recordId);
           if (existing === undefined) return { status: 'not_found' } as const;
           const current = legacyRecordFromCommitted(existing);
+          const rooms = (input.changes.rooms ?? current.rooms).map(room => structuredClone(room));
+          let totalBonus = current.totalBonus;
+          if (input.changes.rooms !== undefined) {
+            const committedSettings = transaction.readSettings(householdId);
+            if (committedSettings === undefined) {
+              return invalid(['Housekeeping settings must exist before rooms can be updated.']);
+            }
+            totalBonus = calculateHousekeepingBonus({
+              record: { rooms },
+              settings: legacySettingsFromCommitted(committedSettings),
+            }).netBonus;
+          }
           const candidate: HousekeepingRecordV2 = {
             ...current,
             housekeeperName: input.changes.housekeeperName ?? current.housekeeperName,
             date: input.changes.date ?? current.date,
-            rooms: (input.changes.rooms ?? current.rooms).map(room => structuredClone(room)),
-            totalBonus: input.changes.totalBonus ?? current.totalBonus,
+            rooms,
+            totalBonus,
             status: input.changes.status ?? current.status,
             ...(input.changes.dailySummary === undefined
               ? current.dailySummary === undefined ? {} : {

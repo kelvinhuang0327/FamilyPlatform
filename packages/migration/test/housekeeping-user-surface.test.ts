@@ -5,7 +5,6 @@ import * as http from 'node:http';
 import * as path from 'node:path';
 import {
   createAccountingTrustedSessionResolver,
-  createHousekeepingCommandService,
   createHousekeepingUserSurface,
   readHousekeepingData,
   SqliteHousekeepingMigrationRepository,
@@ -137,6 +136,7 @@ describe('Housekeeping user-facing surface', () => {
       assert.equal(initial.json.records.length, 1);
       assert.equal(initial.json.records[0].id, 'imported-housekeeping-record');
       assert.equal(initial.json.records[0].housekeeperName, '王小美');
+      assert.equal(initial.json.records[0].totalBonus, 275);
       assert.equal(initial.json.records[0].calculation.grossBonus, 125);
       assert.equal(initial.json.records[0].calculation.standardDeduction, 1500);
       assert.equal(initial.json.records[0].calculation.netBonus, 0);
@@ -162,6 +162,7 @@ describe('Housekeeping user-facing surface', () => {
       const reopenedRecords = await request(
         launcher.housekeepingApiUrl ?? `${launcher.baseUrl}/housekeeping/api/records`,
       );
+      assert.equal(reopenedRecords.json.records[0].totalBonus, 275);
       assert.equal(reopenedRecords.json.records[0].calculation.netBonus, 200);
 
       const invalid = await request(
@@ -171,21 +172,33 @@ describe('Housekeeping user-facing surface', () => {
           date: '2026-08-01',
           roomNumber: '102',
           cleaningType: 'checkout',
-          totalBonus: 150,
         }),
       );
       assert.equal(invalid.status, 400);
       assert.equal(invalid.json.error.code, 'validation_error');
       assert.match(invalid.json.error.message, /housekeeperName/);
 
+      const forged = await request(
+        launcher.housekeepingApiUrl ?? `${launcher.baseUrl}/housekeeping/api/records`,
+        jsonInit('POST', {
+          housekeeperName: '惡意輸入',
+          date: '2026-07-20',
+          roomNumber: '101',
+          cleaningType: 'checkout',
+          totalBonus: 999999,
+        }),
+      );
+      assert.equal(forged.status, 400);
+      assert.equal(forged.json.error.code, 'validation_error');
+      assert.match(forged.json.error.message, /totalBonus/);
+
       const created = await request(
         launcher.housekeepingApiUrl ?? `${launcher.baseUrl}/housekeeping/api/records`,
         jsonInit('POST', {
           housekeeperName: '新房務員',
-          date: '2026-08-01',
-          roomNumber: '102',
+          date: '2026-07-20',
+          roomNumber: '101',
           cleaningType: 'checkout',
-          totalBonus: 150,
         }),
       );
       assert.equal(created.status, 200);
@@ -193,6 +206,7 @@ describe('Housekeeping user-facing surface', () => {
       assert.equal(created.json.operation, 'created');
       const createdId = created.json.value.id;
       assert.equal(created.json.value.housekeeperName, '新房務員');
+      assert.equal(created.json.value.totalBonus, 200);
       assert.equal(Object.hasOwn(created.json.value, 'migrationRunId'), false);
       assert.equal(typeof createdId, 'string');
 
@@ -203,13 +217,18 @@ describe('Housekeeping user-facing surface', () => {
         afterCreate.json.records.map((record: { id: string }) => record.id),
         ['imported-housekeeping-record', createdId],
       );
+      const stats = await request(
+        `${launcher.baseUrl}/housekeeping/api/stats?date=2026-07-20`,
+      );
+      assert.equal(stats.status, 200);
+      assert.equal(stats.json.stats.totalBonus, 475);
+      assert.equal(stats.json.stats.calculatedBonus, 1900);
 
       const updated = await request(
         `${launcher.baseUrl}/housekeeping/api/records/${encodeURIComponent(createdId)}`,
         jsonInit('PATCH', {
           housekeeperName: '更新後房務員',
           date: '2026-08-02',
-          totalBonus: 225,
           rooms: [{
             no: '1',
             roomNumber: '103',
@@ -232,6 +251,7 @@ describe('Housekeeping user-facing surface', () => {
       assert.equal(updated.json.operation, 'updated');
       assert.equal(updated.json.value.id, createdId);
       assert.equal(updated.json.value.housekeeperName, '更新後房務員');
+      assert.equal(updated.json.value.totalBonus, 0);
 
       const completed = await request(
         `${launcher.baseUrl}/housekeeping/api/records/${encodeURIComponent(createdId)}/status`,
@@ -265,38 +285,27 @@ describe('Housekeeping user-facing surface', () => {
     const directory = fs.mkdtempSync(path.join(runtimeRoot, 'isolation-'));
     const databaseFilePath = path.join(directory, 'housekeeping.sqlite');
     const clock = { now: () => 1_784_937_600_000 };
-    const seedRepository = new SqliteHousekeepingMigrationRepository(databaseFilePath);
+    const seedSurface = createHousekeepingUserSurface({
+      databaseFilePath,
+      resolveTrustedContext: trustedContextFor('household-b'),
+      seedHouseholdId: 'household-b',
+      clock,
+    });
+    const seedServer = await startSurfaceServer(seedSurface);
     try {
-      const seedService = createHousekeepingCommandService({
-        repository: seedRepository,
-        clock,
-        idGenerator: () => 'household-b-record',
-      });
-      const seeded = seedService.createRecord({
-        householdId: 'household-b',
-        housekeeperName: 'Household B',
-        date: '2026-08-03',
-        rooms: [{
-          no: '1',
+      const seeded = await request(
+        `${seedServer.baseUrl}/housekeeping/api/records`,
+        jsonInit('POST', {
+          housekeeperName: 'Household B',
+          date: '2026-08-03',
           roomNumber: '201',
-          disinfectionTime: '',
-          entryTime: '',
-          exitTime: '',
-          pillowcase: 0,
-          bedSheet: 0,
-          duvetCover: 0,
-          largeTowel: 0,
-          mediumTowel: 0,
-          footCloth: 0,
-          blanket: 0,
-          audited: false,
           cleaningType: 'checkout',
-        }],
-        totalBonus: 180,
-      });
-      assert.equal(seeded.status, 'success');
+        }),
+      );
+      assert.equal(seeded.status, 200);
+      assert.equal(seeded.json.value.housekeeperName, 'Household B');
     } finally {
-      seedRepository.close();
+      await seedServer.close();
     }
 
     const surface = createHousekeepingUserSurface({
@@ -336,7 +345,6 @@ describe('Housekeeping user-facing surface', () => {
           date: '2026-08-04',
           roomNumber: '102',
           cleaningType: 'checkout',
-          totalBonus: 200,
         }),
       );
       assert.equal(created.status, 200);
@@ -367,6 +375,9 @@ describe('Housekeeping user-facing surface', () => {
         'imported-housekeeping-record',
         createdId,
       ]);
+      const visibleStats = await request(`${server.baseUrl}/housekeeping/api/stats`);
+      assert.equal(visibleStats.json.stats.recordCount, 2);
+      assert.equal(visibleStats.json.stats.totalBonus, 275);
     } finally {
       await server.close();
     }
@@ -377,9 +388,8 @@ describe('Housekeeping user-facing surface', () => {
       const householdB = readHousekeepingData(reopened, 'household-b');
       assert.equal(householdA.records.length, 2);
       assert.equal(householdA.records.some(record => record.housekeeperName === 'Household A'), true);
-      assert.deepEqual(householdB.records.map(record => record.recordId), ['household-b-record']);
-      assert.equal(householdB.records[0]?.housekeeperName, 'Household B');
-      assert.equal(householdB.records[0]?.status, 'pending');
+      assert.equal(householdB.records.length, 2);
+      assert.equal(householdB.records.some(record => record.housekeeperName === 'Household B'), true);
     } finally {
       reopened.close();
       fs.rmSync(directory, { recursive: true, force: true });
