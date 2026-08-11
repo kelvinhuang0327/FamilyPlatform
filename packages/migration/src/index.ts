@@ -23,6 +23,7 @@ export * from './accounting/sqlite-migration-repository.js';
 export * from './accounting/sqlite-http-service.js';
 export * from './accounting/node-http-runtime.js';
 export * from './accounting/trusted-session-resolver.js';
+export * from './accounting/xlsx-export.js';
 export * from './accounting/user-surface.js';
 export * from './family-platform-v2/accounting.js';
 export * from './family-platform-v2/envelope.js';

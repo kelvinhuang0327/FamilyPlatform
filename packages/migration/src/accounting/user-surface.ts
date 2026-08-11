@@ -8,15 +8,21 @@ import type {
   AccountingMigrationSessionWorkflow,
   AccountingPreviewSessionSummary,
 } from './session-workflow.js';
+import {
+  ACCOUNTING_EXPORT_CONTENT_TYPE,
+  ACCOUNTING_EXPORT_FILENAME_PREFIX,
+  createAccountingXlsxBuffer,
+} from './xlsx-export.js';
 
 export const ACCOUNTING_USER_SURFACE_PATH = '/accounting';
+export const ACCOUNTING_EXPORT_PATH = `${ACCOUNTING_USER_SURFACE_PATH}/export.xlsx`;
 const ACCOUNTING_PREVIEW_PATH = `${ACCOUNTING_USER_SURFACE_PATH}/preview`;
 const ACCOUNTING_COMMIT_PATH = `${ACCOUNTING_USER_SURFACE_PATH}/commit`;
 const MAX_IMPORT_BODY_BYTES = 1024 * 1024;
 
 type AccountingLedgerWorkflow = Pick<
   AccountingMigrationSessionWorkflow,
-  'startPreview' | 'preparePlan' | 'commitPlan' | 'readLedgerView'
+  'startPreview' | 'preparePlan' | 'commitPlan' | 'readLedger' | 'readLedgerView'
 >;
 
 type AccountingPageState =
@@ -233,6 +239,8 @@ export function renderAccountingPage(
       h1 { margin-bottom: 8px; font-size: clamp(1.75rem, 4vw, 2.5rem); }
       h2 { margin-bottom: 10px; font-size: 1.2rem; }
       .app-header { display: flex; align-items: flex-start; justify-content: space-between; gap: 16px; }
+      .export-link { padding: 10px 14px; border-radius: 8px; color: #fff; background: #18556a; font-weight: 750; text-decoration: none; white-space: nowrap; }
+      .export-link:hover, .export-link:focus-visible { background: #0e4052; text-decoration: underline; }
       .home-link { color: #18556a; font-weight: 750; text-decoration: none; white-space: nowrap; }
       .home-link:hover, .home-link:focus-visible { text-decoration: underline; }
       .lede, .record-meta, .state { color: #52606d; }
@@ -259,6 +267,7 @@ export function renderAccountingPage(
     <main data-testid="accounting-page">
       <header class="app-header">
         <div><h1>Accounting</h1><p class="lede">Authorized, read-only access to the canonical household ledger and its migration audit information.</p></div>
+        <a class="export-link" href="${ACCOUNTING_EXPORT_PATH}" data-testid="accounting-export-xlsx">Export XLSX</a>
         <a class="home-link" href="/">← Family Platform Home</a>
       </header>
       <section class="summary" aria-label="Accounting summary" data-testid="accounting-summary">
@@ -320,6 +329,19 @@ const sendJson = (res: http.ServerResponse, status: number, payload: unknown): v
     'Content-Length': Buffer.byteLength(bodyText, 'utf8'),
   });
   res.end(bodyText);
+};
+
+const sendXlsx = (res: http.ServerResponse, body: Buffer): void => {
+  if (res.headersSent || !res.writable) return;
+  const date = new Date().toISOString().slice(0, 10);
+  const filename = `${ACCOUNTING_EXPORT_FILENAME_PREFIX}${date}.xlsx`;
+  res.writeHead(200, {
+    'Content-Type': ACCOUNTING_EXPORT_CONTENT_TYPE,
+    'Content-Disposition': `attachment; filename="${filename}"`,
+    'Cache-Control': 'no-store',
+    'Content-Length': body.byteLength,
+  });
+  res.end(body);
 };
 
 const sendJsonError = (res: http.ServerResponse, status: number, code: string): void => {
@@ -441,6 +463,7 @@ export function createAccountingUserSurface(
   options: AccountingUserSurfaceOptions,
 ): AccountingUserSurface {
   if (typeof options?.workflow?.readLedgerView !== 'function'
+    || typeof options.workflow.readLedger !== 'function'
     || typeof options.workflow.startPreview !== 'function'
     || typeof options.workflow.preparePlan !== 'function'
     || typeof options.workflow.commitPlan !== 'function') {
@@ -456,7 +479,8 @@ export function createAccountingUserSurface(
       if (url.pathname !== ACCOUNTING_USER_SURFACE_PATH
         && url.pathname !== ACCOUNTING_USER_SURFACE_PATH + '/'
         && url.pathname !== ACCOUNTING_PREVIEW_PATH
-        && url.pathname !== ACCOUNTING_COMMIT_PATH) {
+        && url.pathname !== ACCOUNTING_COMMIT_PATH
+        && url.pathname !== ACCOUNTING_EXPORT_PATH) {
         sendJsonError(res, 404, 'not_found');
         return;
       }
@@ -544,6 +568,33 @@ export function createAccountingUserSurface(
           return;
         }
 
+        if (url.pathname === ACCOUNTING_EXPORT_PATH) {
+          if (req.method !== 'GET') {
+            res.setHeader('Allow', 'GET');
+            sendJsonError(res, 405, 'method_not_allowed');
+            return;
+          }
+
+          let result;
+          try {
+            result = await options.workflow.readLedger(context.actor);
+          } catch {
+            sendJsonError(res, 503, 'accounting_unavailable');
+            return;
+          }
+          if (result.status === 'error') {
+            sendJsonError(res, statusForWorkflowError(result.error.code), result.error.code);
+            return;
+          }
+
+          try {
+            sendXlsx(res, createAccountingXlsxBuffer(result.value));
+          } catch {
+            sendJsonError(res, 500, 'accounting_operation_failed');
+          }
+          return;
+        }
+
         if (req.method !== 'GET' || (url.pathname !== ACCOUNTING_USER_SURFACE_PATH
           && url.pathname !== ACCOUNTING_USER_SURFACE_PATH + '/')) {
           res.setHeader('Allow', 'GET, POST');
@@ -569,6 +620,10 @@ export function createAccountingUserSurface(
           message: 'Accounting is unavailable for this trusted session.',
         }));
       } catch {
+        if (url.pathname === ACCOUNTING_EXPORT_PATH) {
+          sendJsonError(res, 503, 'accounting_unavailable');
+          return;
+        }
         sendHtml(res, 503, renderAccountingPage({
           status: 'error',
           message: 'Accounting is unavailable for this trusted session.',

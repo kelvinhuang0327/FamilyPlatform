@@ -56,6 +56,7 @@ test('Accounting surface renders the authorized canonical ledger view and no raw
     assert.equal(response.status, 200);
     assert.match(page, /data-testid="accounting-page"/);
     assert.match(page, /data-testid="accounting-transactions"/);
+    assert.match(page, /data-testid="accounting-export-xlsx"/);
     assert.match(page, /50000/);
     assert.match(page, /TWD/);
     assert.match(page, /migration/);
