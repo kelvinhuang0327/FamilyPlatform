@@ -91,6 +91,23 @@ implements AccountingMigrationRepository {
       && activeRunIds.has(balance.migrationRunId)));
   }
 
+  #activeTransaction(
+    state: AccountingRepositoryState,
+    householdId: HouseholdId,
+    transactionId: string,
+  ): CommittedImportedTransaction | undefined {
+    const activeRunIds = new Set(
+      state.runs
+        .filter(run => run.householdId === householdId && run.status === 'committed')
+        .map(run => run.migrationRunId),
+    );
+    const transaction = state.transactions.find(candidate =>
+      candidate.householdId === householdId
+      && candidate.recordId === transactionId
+      && activeRunIds.has(candidate.migrationRunId));
+    return transaction === undefined ? undefined : clone(transaction);
+  }
+
   #createTransaction(
     state: AccountingRepositoryState,
     markChanged: () => void,
@@ -127,6 +144,28 @@ implements AccountingMigrationRepository {
         if (transactions.length === 0) return;
         state.transactions.push(...clone(transactions));
         markChanged();
+      },
+      findTransactionById: (householdId, transactionId) =>
+        this.#activeTransaction(state, householdId, transactionId),
+      replaceTransaction: transaction => {
+        const active = this.#activeTransaction(state, transaction.householdId, transaction.recordId);
+        if (active === undefined) throw new Error('The Accounting transaction does not exist.');
+        const index = state.transactions.findIndex(candidate =>
+          candidate.householdId === transaction.householdId
+          && candidate.recordId === transaction.recordId);
+        if (index < 0) throw new Error('The Accounting transaction does not exist.');
+        state.transactions[index] = clone(transaction);
+        markChanged();
+      },
+      removeTransactionById: (householdId, transactionId) => {
+        const active = this.#activeTransaction(state, householdId, transactionId);
+        if (active === undefined) return 0;
+        const before = state.transactions.length;
+        state.transactions = state.transactions.filter(candidate =>
+          candidate.householdId !== householdId || candidate.recordId !== transactionId);
+        const removed = before - state.transactions.length;
+        if (removed > 0) markChanged();
+        return removed;
       },
       saveBalances: balances => {
         if (balances.length === 0) return;

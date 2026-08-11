@@ -1,5 +1,8 @@
 import * as http from 'node:http';
-import type { AccountingLedgerView } from '@family-platform/domain';
+import type {
+  AccountingLedger,
+  AccountingLedgerView,
+} from '@family-platform/domain';
 import type {
   AccountingHttpRequestInfo,
   AccountingTrustedContextResolver,
@@ -8,6 +11,7 @@ import type {
   AccountingMigrationSessionWorkflow,
   AccountingPreviewSessionSummary,
 } from './session-workflow.js';
+import type { AccountingTransactionInput } from './transactions.js';
 import {
   ACCOUNTING_EXPORT_CONTENT_TYPE,
   ACCOUNTING_EXPORT_FILENAME_PREFIX,
@@ -16,14 +20,49 @@ import {
 
 export const ACCOUNTING_USER_SURFACE_PATH = '/accounting';
 export const ACCOUNTING_EXPORT_PATH = `${ACCOUNTING_USER_SURFACE_PATH}/export.xlsx`;
+export const ACCOUNTING_TRANSACTION_PATH = `${ACCOUNTING_USER_SURFACE_PATH}/transactions`;
+export const ACCOUNTING_TRANSACTION_NEW_PATH = `${ACCOUNTING_TRANSACTION_PATH}/new`;
 const ACCOUNTING_PREVIEW_PATH = `${ACCOUNTING_USER_SURFACE_PATH}/preview`;
 const ACCOUNTING_COMMIT_PATH = `${ACCOUNTING_USER_SURFACE_PATH}/commit`;
 const MAX_IMPORT_BODY_BYTES = 1024 * 1024;
 
 type AccountingLedgerWorkflow = Pick<
   AccountingMigrationSessionWorkflow,
-  'startPreview' | 'preparePlan' | 'commitPlan' | 'readLedger' | 'readLedgerView'
+  | 'startPreview'
+  | 'preparePlan'
+  | 'commitPlan'
+  | 'readLedger'
+  | 'readLedgerView'
+  | 'createTransaction'
+  | 'updateTransaction'
+  | 'deleteTransaction'
 >;
+
+export interface AccountingEditableTransactionView {
+  readonly transactionId: string;
+  readonly date: string;
+  readonly type: 'income' | 'expense';
+  readonly amount: number;
+  readonly currency: string;
+  readonly bank: string;
+  readonly member: string;
+  readonly mainCategory: string;
+  readonly subCategory: string;
+  readonly description: string;
+}
+
+type TransactionFormValues = {
+  readonly date: string;
+  readonly type: string;
+  readonly amount: string;
+  readonly bank: string;
+  readonly member: string;
+  readonly mainCategory: string;
+  readonly subCategory: string;
+  readonly description: string;
+};
+
+type TransactionStatus = 'created' | 'updated' | 'deleted';
 
 type AccountingPageState =
   | { readonly status: 'success'; readonly ledger: AccountingLedgerView }
@@ -41,17 +80,40 @@ const formatTimestamp = (value: number): string => {
   return Number.isNaN(date.getTime()) ? String(value) : date.toISOString();
 };
 
-const renderTransactionRows = (ledger: AccountingLedgerView): string => ledger.transactions.length === 0
+const transactionActionPath = (transactionId: string, action: 'edit' | 'delete'): string =>
+  `${ACCOUNTING_TRANSACTION_PATH}/${encodeURIComponent(transactionId)}/${action}`;
+
+const toEditableTransactionView = (
+  transaction: AccountingLedger['transactions'][number],
+): AccountingEditableTransactionView => ({
+  transactionId: transaction.recordId,
+  date: transaction.occurredOn,
+  type: transaction.direction,
+  amount: transaction.sourceMagnitude,
+  currency: transaction.currency,
+  bank: transaction.sourceBankLabel,
+  member: transaction.sourceMemberLabel,
+  mainCategory: transaction.sourceMainCategoryLabel,
+  subCategory: transaction.sourceSubCategoryLabel,
+  description: transaction.sourceDescription,
+});
+
+const signedAmount = (transaction: AccountingLedgerView['transactions'][number]): number =>
+  transaction.direction === 'expense' ? -transaction.amount : transaction.amount;
+
+const renderTransactionRows = (
+  ledger: AccountingLedgerView,
+): string => ledger.transactions.length === 0
   ? '<p class="state" data-testid="accounting-transactions-empty">No transactions are in the canonical ledger.</p>'
   : `<div class="table-wrap"><table data-testid="accounting-transactions">
       <caption class="visually-hidden">Canonical Accounting transactions</caption>
-      <thead><tr><th scope="col">Date</th><th scope="col">Direction</th><th scope="col">Amount</th><th scope="col">Currency</th><th scope="col">Migration run</th></tr></thead>
+      <thead><tr><th scope="col">Date</th><th scope="col">Direction</th><th scope="col">Amount</th><th scope="col">Currency</th><th scope="col">Actions</th></tr></thead>
       <tbody>${ledger.transactions.map(transaction => `<tr>
         <td>${escapeHtml(transaction.occurredOn)}</td>
         <td>${escapeHtml(transaction.direction)}</td>
         <td>${escapeHtml(String(transaction.amount))}</td>
         <td>${escapeHtml(transaction.currency)}</td>
-        <td><code>${escapeHtml(transaction.migrationRunId)}</code></td>
+        <td><div class="transaction-actions"><a class="action-link" data-testid="accounting-edit-transaction" data-transaction-id="${escapeHtml(transaction.transactionId)}" href="${transactionActionPath(transaction.transactionId, 'edit')}">Edit</a><form method="post" action="${transactionActionPath(transaction.transactionId, 'delete')}" onsubmit="return window.confirm('Delete this transaction?');"><button class="danger-button" type="submit" data-testid="accounting-delete-transaction" data-transaction-id="${escapeHtml(transaction.transactionId)}">Delete</button></form></div></td>
       </tr>`).join('')}</tbody>
     </table></div>`;
 
@@ -202,9 +264,92 @@ const renderImportPanel = (): string => `
         })();
       </script>`;
 
+const defaultTransactionFormValues = (): TransactionFormValues => ({
+  date: new Date().toISOString().slice(0, 10),
+  type: 'expense',
+  amount: '',
+  bank: '',
+  member: '',
+  mainCategory: '',
+  subCategory: '',
+  description: '',
+});
+
+const formValuesFromEditable = (
+  transaction: AccountingEditableTransactionView,
+): TransactionFormValues => ({
+  date: transaction.date.replaceAll('/', '-'),
+  type: transaction.type,
+  amount: String(transaction.amount),
+  bank: transaction.bank,
+  member: transaction.member,
+  mainCategory: transaction.mainCategory,
+  subCategory: transaction.subCategory,
+  description: transaction.description,
+});
+
+const renderTransactionFormPage = ({
+  mode,
+  values,
+  transactionId,
+  error,
+}: {
+  readonly mode: 'create' | 'edit';
+  readonly values: TransactionFormValues;
+  readonly transactionId?: string;
+  readonly error?: string;
+}): string => {
+  const action = mode === 'create'
+    ? ACCOUNTING_TRANSACTION_PATH
+    : transactionActionPath(transactionId ?? '', 'edit');
+  const title = mode === 'create' ? 'Add Transaction' : 'Edit Transaction';
+  const submitLabel = mode === 'create' ? 'Add Transaction' : 'Save Changes';
+  const errorMarkup = error === undefined
+    ? ''
+    : `<p class="form-error" data-testid="accounting-transaction-error" role="alert">${escapeHtml(error)}</p>`;
+
+  return `<!doctype html>
+<html lang="en">
+  <head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>${title} | Family Platform</title><style>
+    :root { color-scheme: light; font-family: Inter, ui-sans-serif, system-ui, sans-serif; color: #17202a; background: #f4f7f8; }
+    * { box-sizing: border-box; } body { margin: 0; } main { width: min(760px, calc(100% - 32px)); margin: 0 auto; padding: 32px 0 56px; }
+    h1, p { margin-top: 0; } h1 { margin-bottom: 8px; font-size: clamp(1.75rem, 4vw, 2.5rem); }
+    .topbar { display: flex; align-items: baseline; justify-content: space-between; gap: 16px; flex-wrap: wrap; }
+    .home-link, .back-link { color: #18556a; font-weight: 750; text-decoration: none; } .home-link:hover, .back-link:hover { text-decoration: underline; }
+    .panel { margin-top: 22px; padding: 22px; border: 1px solid #d7e0e5; border-radius: 16px; background: #fff; box-shadow: 0 8px 24px rgb(28 48 64 / 6%); }
+    .form-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 16px; } .field { display: grid; gap: 6px; } .field-wide { grid-column: 1 / -1; }
+    .field-label { color: #52606d; font-size: .85rem; font-weight: 700; } input, select, textarea { width: 100%; padding: 10px 12px; border: 1px solid #c5d3da; border-radius: 8px; color: #17202a; background: #fbfdfe; font: inherit; } textarea { min-height: 96px; resize: vertical; }
+    .form-error { margin: 0 0 16px; padding: 12px; border: 1px solid #e2a1a6; border-radius: 10px; background: #fff4f4; color: #8a2730; } .form-actions { display: flex; flex-wrap: wrap; gap: 10px; margin-top: 20px; }
+    button { padding: 10px 14px; border: 0; border-radius: 8px; color: #fff; background: #18556a; font: inherit; font-weight: 750; cursor: pointer; } .cancel-button { color: #18556a; background: #eef6f8; text-decoration: none; }
+    @media (max-width: 640px) { main { width: min(100% - 20px, 760px); padding-top: 20px; } .panel { padding: 16px; border-radius: 12px; } .form-grid { grid-template-columns: 1fr; } .field-wide { grid-column: auto; } }
+  </style></head>
+  <body><main data-testid="accounting-transaction-form">
+    <div class="topbar"><h1>${title}</h1><a class="home-link" href="${ACCOUNTING_USER_SURFACE_PATH}">← Accounting</a></div>
+    <section class="panel"><p class="record-meta">Use the existing canonical household ledger fields. Server validation is authoritative.</p>${errorMarkup}
+      <form method="post" action="${action}" autocomplete="off">
+        <div class="form-grid">
+          <div class="field"><label class="field-label" for="accounting-transaction-date">Date</label><input id="accounting-transaction-date" data-testid="accounting-transaction-date" name="date" type="date" value="${escapeHtml(values.date)}" required></div>
+          <div class="field"><label class="field-label" for="accounting-transaction-type">Type</label><select id="accounting-transaction-type" data-testid="accounting-transaction-type" name="type" required><option value="expense"${values.type === 'expense' ? ' selected' : ''}>Expense</option><option value="income"${values.type === 'income' ? ' selected' : ''}>Income</option></select></div>
+          <div class="field"><label class="field-label" for="accounting-transaction-amount">Amount</label><input id="accounting-transaction-amount" data-testid="accounting-transaction-amount" name="amount" type="number" min="0.0000001" step="any" value="${escapeHtml(values.amount)}" required></div>
+          <div class="field"><label class="field-label" for="accounting-transaction-bank">Bank / account label</label><input id="accounting-transaction-bank" data-testid="accounting-transaction-bank" name="bank" type="text" value="${escapeHtml(values.bank)}" required></div>
+          <div class="field"><label class="field-label" for="accounting-transaction-member">Member</label><input id="accounting-transaction-member" data-testid="accounting-transaction-member" name="member" type="text" value="${escapeHtml(values.member)}" required></div>
+          <div class="field"><label class="field-label" for="accounting-transaction-main-category">Main category</label><input id="accounting-transaction-main-category" data-testid="accounting-transaction-main-category" name="mainCategory" type="text" value="${escapeHtml(values.mainCategory)}" required></div>
+          <div class="field"><label class="field-label" for="accounting-transaction-sub-category">Subcategory</label><input id="accounting-transaction-sub-category" data-testid="accounting-transaction-sub-category" name="subCategory" type="text" value="${escapeHtml(values.subCategory)}"></div>
+          <div class="field field-wide"><label class="field-label" for="accounting-transaction-description">Description</label><textarea id="accounting-transaction-description" data-testid="accounting-transaction-description" name="description">${escapeHtml(values.description)}</textarea></div>
+        </div>
+        <div class="form-actions"><button type="submit" data-testid="accounting-save-transaction">${submitLabel}</button><a class="cancel-button" href="${ACCOUNTING_USER_SURFACE_PATH}">Cancel</a></div>
+      </form>
+    </section>
+  </main></body>
+</html>`;
+};
+
 export function renderAccountingPage(
   state: AccountingPageState,
-  options: { readonly imported?: boolean } = {},
+  options: {
+    readonly imported?: boolean;
+    readonly transactionStatus?: TransactionStatus;
+  } = {},
 ): string {
   if (state.status === 'error') {
     return `<!doctype html>
@@ -223,6 +368,10 @@ export function renderAccountingPage(
   const isEmpty = ledger.transactions.length === 0
     && ledger.balances.length === 0
     && ledger.migrationRuns.length === 0;
+  const derivedBalance = ledger.transactions.reduce((sum, transaction) => sum + signedAmount(transaction), 0);
+  const transactionNotice = options.transactionStatus === undefined
+    ? ''
+    : `<p class="state notice" data-testid="accounting-transaction-${options.transactionStatus}">Transaction ${options.transactionStatus} successfully.</p>`;
 
   return `<!doctype html>
 <html lang="en">
@@ -239,13 +388,16 @@ export function renderAccountingPage(
       h1 { margin-bottom: 8px; font-size: clamp(1.75rem, 4vw, 2.5rem); }
       h2 { margin-bottom: 10px; font-size: 1.2rem; }
       .app-header { display: flex; align-items: flex-start; justify-content: space-between; gap: 16px; }
+      .header-actions { display: flex; flex-wrap: wrap; align-items: center; justify-content: flex-end; gap: 10px; }
       .export-link { padding: 10px 14px; border-radius: 8px; color: #fff; background: #18556a; font-weight: 750; text-decoration: none; white-space: nowrap; }
       .export-link:hover, .export-link:focus-visible { background: #0e4052; text-decoration: underline; }
       .home-link { color: #18556a; font-weight: 750; text-decoration: none; white-space: nowrap; }
       .home-link:hover, .home-link:focus-visible { text-decoration: underline; }
+      .action-link { color: #18556a; font-weight: 750; text-decoration: none; } .action-link:hover, .action-link:focus-visible { text-decoration: underline; }
+      .transaction-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; } .transaction-actions form { margin: 0; } .danger-button { padding: 6px 9px; border: 1px solid #b6424d; border-radius: 7px; color: #8a2730; background: #fff4f4; font: inherit; font-size: .85rem; font-weight: 750; cursor: pointer; }
       .lede, .record-meta, .state { color: #52606d; }
       .lede { max-width: 720px; line-height: 1.55; }
-      .summary { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 12px; margin: 22px 0; }
+      .summary { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 12px; margin: 22px 0; }
       .summary-card, .panel { border: 1px solid #d7e0e5; border-radius: 16px; background: #fff; box-shadow: 0 8px 24px rgb(28 48 64 / 6%); }
       .summary-card { padding: 16px; } .summary-card strong { display: block; margin-top: 4px; font-size: 1.7rem; }
       .summary-label { color: #52606d; font-size: .85rem; font-weight: 700; }
@@ -254,31 +406,32 @@ export function renderAccountingPage(
       th, td { padding: 10px 8px; border-bottom: 1px solid #e3eaee; text-align: left; vertical-align: top; }
       th { color: #52606d; font-size: .78rem; text-transform: uppercase; letter-spacing: .04em; }
       code { color: #18556a; font-size: .83em; overflow-wrap: anywhere; }
-      .state { padding: 14px 0 2px; } .empty { padding: 16px; border-radius: 10px; background: #f0f5f6; }
+      .state { padding: 14px 0 2px; } .empty { padding: 16px; border-radius: 10px; background: #f0f5f6; } .notice { color: #18556a; font-weight: 750; }
       .import-panel { display: grid; gap: 10px; } .field-label { color: #52606d; font-size: .85rem; font-weight: 700; }
       textarea, input { width: 100%; padding: 10px 12px; border: 1px solid #c5d3da; border-radius: 8px; color: #17202a; background: #fbfdfe; font: inherit; }
       textarea { resize: vertical; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: .85rem; }
       .import-actions { display: flex; flex-wrap: wrap; gap: 10px; margin-top: 4px; } button { padding: 10px 14px; border: 0; border-radius: 8px; color: #fff; background: #18556a; font: inherit; font-weight: 750; cursor: pointer; } button:disabled { cursor: not-allowed; opacity: .5; } .import-summary { margin: 0; padding: 10px 12px; border-radius: 8px; background: #eef6f8; color: #18556a; font-weight: 700; }
       .visually-hidden { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; }
-      @media (max-width: 640px) { main { width: min(100% - 20px, 1120px); padding-top: 20px; } .app-header { display: grid; } .summary { grid-template-columns: 1fr; } .panel { padding: 16px; border-radius: 12px; } }
+      @media (max-width: 640px) { main { width: min(100% - 20px, 1120px); padding-top: 20px; } .app-header { display: grid; } .header-actions { justify-content: flex-start; } .summary { grid-template-columns: 1fr; } .panel { padding: 16px; border-radius: 12px; } }
     </style>
   </head>
   <body>
     <main data-testid="accounting-page">
       <header class="app-header">
-        <div><h1>Accounting</h1><p class="lede">Authorized, read-only access to the canonical household ledger and its migration audit information.</p></div>
-        <a class="export-link" href="${ACCOUNTING_EXPORT_PATH}" data-testid="accounting-export-xlsx">Export XLSX</a>
-        <a class="home-link" href="/">← Family Platform Home</a>
+        <div><h1>Accounting</h1><p class="lede">Authorized access to the canonical household ledger and its migration audit information.</p></div>
+        <div class="header-actions"><a class="export-link" href="${ACCOUNTING_EXPORT_PATH}" data-testid="accounting-export-xlsx">Export XLSX</a><a class="export-link" href="${ACCOUNTING_TRANSACTION_NEW_PATH}" data-testid="accounting-add-transaction">Add Transaction</a><a class="home-link" href="/">← Family Platform Home</a></div>
       </header>
       <section class="summary" aria-label="Accounting summary" data-testid="accounting-summary">
         <div class="summary-card"><span class="summary-label">Transactions</span><strong data-testid="accounting-transaction-count">${ledger.transactions.length}</strong></div>
         <div class="summary-card"><span class="summary-label">Balances</span><strong data-testid="accounting-balance-count">${ledger.balances.length}</strong></div>
         <div class="summary-card"><span class="summary-label">Migration runs</span><strong data-testid="accounting-run-count">${ledger.migrationRuns.length}</strong></div>
+        <div class="summary-card"><span class="summary-label">Derived balance</span><strong data-testid="accounting-ledger-balance">${derivedBalance}</strong></div>
       </section>
       ${options.imported === true ? '<p class="state" data-testid="accounting-import-success">Import committed successfully. The ledger below is the refreshed canonical view.</p>' : ''}
+      ${transactionNotice}
       ${isEmpty ? '<p class="state empty" data-testid="accounting-empty">Your canonical Accounting ledger is empty.</p>' : ''}
       ${renderImportPanel()}
-      <section class="panel" aria-labelledby="transactions-title"><h2 id="transactions-title">Transactions</h2><p class="record-meta">Active transaction rows from the canonical ledger.</p>${renderTransactionRows(ledger)}</section>
+      <section class="panel" aria-labelledby="transactions-title"><h2 id="transactions-title">Transactions</h2><p class="record-meta">Active transaction rows from the canonical ledger. Edit opens the approved user fields without exposing source metadata.</p>${renderTransactionRows(ledger)}</section>
       <section class="panel" aria-labelledby="balances-title"><h2 id="balances-title">Balances</h2><p class="record-meta">Active balance snapshots from the canonical ledger.</p>${renderBalanceRows(ledger)}</section>
       <section class="panel" aria-labelledby="runs-title"><h2 id="runs-title">Migration history</h2><p class="record-meta">Audit rows for this authorized household.</p>${renderMigrationRows(ledger)}</section>
     </main>
@@ -427,8 +580,120 @@ const readRequestBody = (req: http.IncomingMessage): Promise<string> => new Prom
   req.on('end', () => finish(() => resolve(Buffer.concat(chunks).toString('utf8'))));
 });
 
+const TRANSACTION_FORM_KEYS = [
+  'date',
+  'type',
+  'amount',
+  'bank',
+  'member',
+  'mainCategory',
+  'subCategory',
+  'description',
+] as const;
+
+const emptyTransactionFormValues = (): TransactionFormValues => ({
+  date: '',
+  type: 'expense',
+  amount: '',
+  bank: '',
+  member: '',
+  mainCategory: '',
+  subCategory: '',
+  description: '',
+});
+
+const parseTransactionFormBody = (
+  body: string,
+): { readonly values: TransactionFormValues; readonly input?: AccountingTransactionInput } => {
+  const params = new URLSearchParams(body);
+  const entries = [...params.entries()];
+  const keys = entries.map(([key]) => key);
+  const hasExactFormKeys = keys.length === TRANSACTION_FORM_KEYS.length
+    && new Set(keys).size === TRANSACTION_FORM_KEYS.length
+    && keys.every(key => TRANSACTION_FORM_KEYS.includes(key as typeof TRANSACTION_FORM_KEYS[number]));
+  if (!hasExactFormKeys) return { values: emptyTransactionFormValues() };
+
+  const valueFor = (key: typeof TRANSACTION_FORM_KEYS[number]): string => params.get(key) ?? '';
+  const values: TransactionFormValues = {
+    date: valueFor('date'),
+    type: valueFor('type'),
+    amount: valueFor('amount'),
+    bank: valueFor('bank'),
+    member: valueFor('member'),
+    mainCategory: valueFor('mainCategory'),
+    subCategory: valueFor('subCategory'),
+    description: valueFor('description'),
+  };
+  return {
+    values,
+    input: {
+      date: /^\d{4}-\d{2}-\d{2}$/.test(values.date)
+        ? values.date.replaceAll('-', '/')
+        : values.date,
+      type: values.type as AccountingTransactionInput['type'],
+      amount: Number(values.amount),
+      bank: values.bank,
+      member: values.member,
+      mainCategory: values.mainCategory,
+      subCategory: values.subCategory,
+      description: values.description,
+    },
+  };
+};
+
+const decodeTransactionId = (encoded: string): string | undefined => {
+  try {
+    const decoded = decodeURIComponent(encoded);
+    return decoded.length > 0 && !decoded.includes('/') ? decoded : undefined;
+  } catch {
+    return undefined;
+  }
+};
+
+type TransactionRoute =
+  | { readonly action: 'new' | 'create' }
+  | { readonly action: 'edit' | 'delete'; readonly transactionId: string };
+
+const transactionRouteFromPath = (pathname: string): TransactionRoute | undefined => {
+  if (pathname === ACCOUNTING_TRANSACTION_PATH) return { action: 'create' };
+  if (pathname === ACCOUNTING_TRANSACTION_NEW_PATH) return { action: 'new' };
+  const prefix = `${ACCOUNTING_TRANSACTION_PATH}/`;
+  if (!pathname.startsWith(prefix)) return undefined;
+  const parts = pathname.slice(prefix.length).split('/');
+  if (parts.length !== 2 || (parts[1] !== 'edit' && parts[1] !== 'delete')) return undefined;
+  const transactionId = decodeTransactionId(parts[0] ?? '');
+  return transactionId === undefined
+    ? undefined
+    : { action: parts[1], transactionId };
+};
+
+const transactionErrorMessage = (code: string): string => {
+  if (code === 'invalid_transaction') {
+    return 'Enter a valid date, type, amount, bank, member, category, and description.';
+  }
+  if (code === 'transaction_not_found') return 'Transaction not found.';
+  return 'Accounting is temporarily unavailable.';
+};
+
+const transactionStatusFromUrl = (url: URL): TransactionStatus | undefined => {
+  if (url.searchParams.get('created') === '1') return 'created';
+  if (url.searchParams.get('updated') === '1') return 'updated';
+  if (url.searchParams.get('deleted') === '1') return 'deleted';
+  return undefined;
+};
+
+const sendRedirect = (res: http.ServerResponse, location: string): void => {
+  if (res.headersSent || !res.writable) return;
+  res.writeHead(303, {
+    Location: location,
+    'Cache-Control': 'no-store',
+  });
+  res.end();
+};
+
 const statusForWorkflowError = (code: string): number => {
   if (code === 'not_authorized' || code === 'household_scope_mismatch') return 403;
+  if (code === 'transaction_not_found') return 404;
   if (code === 'session_unavailable' || code === 'plan_not_ready') return 409;
   if (code === 'authorization_unavailable') return 503;
   if (code === 'accounting_operation_failed') return 500;
@@ -466,7 +731,10 @@ export function createAccountingUserSurface(
     || typeof options.workflow.readLedger !== 'function'
     || typeof options.workflow.startPreview !== 'function'
     || typeof options.workflow.preparePlan !== 'function'
-    || typeof options.workflow.commitPlan !== 'function') {
+    || typeof options.workflow.commitPlan !== 'function'
+    || typeof options.workflow.createTransaction !== 'function'
+    || typeof options.workflow.updateTransaction !== 'function'
+    || typeof options.workflow.deleteTransaction !== 'function') {
     throw new TypeError('Accounting ledger workflow is required.');
   }
   if (typeof options.resolveTrustedContext !== 'function') {
@@ -476,17 +744,183 @@ export function createAccountingUserSurface(
   return {
     async handleRequest(req, res) {
       const url = new URL(req.url ?? '/', `http://${req.headers.host ?? 'localhost'}`);
+      const transactionRoute = transactionRouteFromPath(url.pathname);
       if (url.pathname !== ACCOUNTING_USER_SURFACE_PATH
         && url.pathname !== ACCOUNTING_USER_SURFACE_PATH + '/'
         && url.pathname !== ACCOUNTING_PREVIEW_PATH
         && url.pathname !== ACCOUNTING_COMMIT_PATH
-        && url.pathname !== ACCOUNTING_EXPORT_PATH) {
+        && url.pathname !== ACCOUNTING_EXPORT_PATH
+        && transactionRoute === undefined) {
         sendJsonError(res, 404, 'not_found');
         return;
       }
 
       try {
         const context = await options.resolveTrustedContext(requestInfoFrom(req));
+
+        if (transactionRoute !== undefined) {
+          if (transactionRoute.action === 'new' || transactionRoute.action === 'create') {
+            if (transactionRoute.action === 'new' && req.method === 'GET') {
+              sendHtml(res, 200, renderTransactionFormPage({
+                mode: 'create',
+                values: defaultTransactionFormValues(),
+              }));
+              return;
+            }
+            if (req.method !== 'POST') {
+              res.setHeader('Allow', transactionRoute.action === 'new' ? 'GET' : 'POST');
+              sendJsonError(res, 405, 'method_not_allowed');
+              return;
+            }
+
+            let body: string;
+            try {
+              body = await readRequestBody(req);
+            } catch {
+              sendHtml(res, 400, renderTransactionFormPage({
+                mode: 'create',
+                values: emptyTransactionFormValues(),
+                error: 'The transaction form could not be read.',
+              }));
+              return;
+            }
+            const parsed = parseTransactionFormBody(body);
+            if (parsed.input === undefined) {
+              sendHtml(res, 400, renderTransactionFormPage({
+                mode: 'create',
+                values: parsed.values,
+                error: 'Complete all transaction fields before saving.',
+              }));
+              return;
+            }
+            const result = await options.workflow.createTransaction(context.actor, parsed.input);
+            if (result.status === 'error') {
+              sendHtml(res, statusForWorkflowError(result.error.code), renderTransactionFormPage({
+                mode: 'create',
+                values: parsed.values,
+                error: transactionErrorMessage(result.error.code),
+              }));
+              return;
+            }
+            sendRedirect(res, `${ACCOUNTING_USER_SURFACE_PATH}?created=1`);
+            return;
+          }
+
+          if (transactionRoute.action === 'edit') {
+            if (req.method === 'GET') {
+              const ledgerResult = await options.workflow.readLedger(context.actor);
+              if (ledgerResult.status === 'error') {
+                const status = ledgerResult.error.code === 'not_authorized'
+                  || ledgerResult.error.code === 'household_scope_mismatch'
+                  ? 403
+                  : 503;
+                sendHtml(res, status, renderTransactionFormPage({
+                  mode: 'edit',
+                  transactionId: transactionRoute.transactionId,
+                  values: emptyTransactionFormValues(),
+                  error: 'Accounting is temporarily unavailable.',
+                }));
+                return;
+              }
+              const transaction = ledgerResult.value.transactions.find(candidate =>
+                candidate.recordId === transactionRoute.transactionId);
+              if (transaction === undefined) {
+                sendHtml(res, 404, renderTransactionFormPage({
+                  mode: 'edit',
+                  transactionId: transactionRoute.transactionId,
+                  values: emptyTransactionFormValues(),
+                  error: 'Transaction not found.',
+                }));
+                return;
+              }
+              sendHtml(res, 200, renderTransactionFormPage({
+                mode: 'edit',
+                transactionId: transactionRoute.transactionId,
+                values: formValuesFromEditable(toEditableTransactionView(transaction)),
+              }));
+              return;
+            }
+            if (req.method !== 'POST') {
+              res.setHeader('Allow', 'GET, POST');
+              sendJsonError(res, 405, 'method_not_allowed');
+              return;
+            }
+
+            let body: string;
+            try {
+              body = await readRequestBody(req);
+            } catch {
+              sendHtml(res, 400, renderTransactionFormPage({
+                mode: 'edit',
+                transactionId: transactionRoute.transactionId,
+                values: emptyTransactionFormValues(),
+                error: 'The transaction form could not be read.',
+              }));
+              return;
+            }
+            const parsed = parseTransactionFormBody(body);
+            if (parsed.input === undefined) {
+              sendHtml(res, 400, renderTransactionFormPage({
+                mode: 'edit',
+                transactionId: transactionRoute.transactionId,
+                values: parsed.values,
+                error: 'Complete all transaction fields before saving.',
+              }));
+              return;
+            }
+            const result = await options.workflow.updateTransaction(
+              context.actor,
+              transactionRoute.transactionId,
+              parsed.input,
+            );
+            if (result.status === 'error') {
+              sendHtml(res, statusForWorkflowError(result.error.code), renderTransactionFormPage({
+                mode: 'edit',
+                transactionId: transactionRoute.transactionId,
+                values: parsed.values,
+                error: transactionErrorMessage(result.error.code),
+              }));
+              return;
+            }
+            sendRedirect(res, `${ACCOUNTING_USER_SURFACE_PATH}?updated=1`);
+            return;
+          }
+
+          if (transactionRoute.action !== 'delete') {
+            sendJsonError(res, 404, 'not_found');
+            return;
+          }
+          if (req.method !== 'POST') {
+            res.setHeader('Allow', 'POST');
+            sendJsonError(res, 405, 'method_not_allowed');
+            return;
+          }
+          let deleteBody: string;
+          try {
+            deleteBody = await readRequestBody(req);
+          } catch {
+            sendJsonError(res, 400, 'invalid_request');
+            return;
+          }
+          if (deleteBody.length !== 0) {
+            sendJsonError(res, 400, 'invalid_request');
+            return;
+          }
+          const result = await options.workflow.deleteTransaction(
+            context.actor,
+            transactionRoute.transactionId,
+          );
+          if (result.status === 'error') {
+            sendJsonError(res, statusForWorkflowError(result.error.code), result.error.code === 'transaction_not_found'
+              ? 'transaction_not_found'
+              : result.error.code === 'not_authorized' || result.error.code === 'household_scope_mismatch'
+                ? result.error.code
+                : 'accounting_operation_failed');
+            return;
+          }
+          sendRedirect(res, `${ACCOUNTING_USER_SURFACE_PATH}?deleted=1`);
+          return;
+        }
 
         if (req.method === 'POST' && url.pathname === ACCOUNTING_PREVIEW_PATH) {
           let parsedBody: unknown;
@@ -604,9 +1038,18 @@ export function createAccountingUserSurface(
 
         const result = await options.workflow.readLedgerView(context.actor);
         if (result.status === 'success') {
+          const transactionStatus = transactionStatusFromUrl(url);
+          const pageOptions = transactionStatus === undefined
+            ? {
+                imported: url.searchParams.get('imported') === '1',
+              }
+            : {
+                imported: url.searchParams.get('imported') === '1',
+                transactionStatus,
+              };
           sendHtml(res, 200, renderAccountingPage(
             { status: 'success', ledger: result.value },
-            { imported: url.searchParams.get('imported') === '1' },
+            pageOptions,
           ));
           return;
         }

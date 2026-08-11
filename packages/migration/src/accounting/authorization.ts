@@ -9,6 +9,8 @@ export type AccountingMigrationServiceErrorCode =
   | 'not_authorized'
   | 'authorization_unavailable'
   | 'household_scope_mismatch'
+  | 'invalid_transaction'
+  | 'transaction_not_found'
   | 'accounting_operation_failed';
 
 export interface AccountingMigrationServiceError {

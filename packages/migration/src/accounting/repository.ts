@@ -17,6 +17,12 @@ export interface AccountingMigrationRepositoryTransaction {
   saveRun(run: AccountingMigrationRun): void;
   replaceRun(run: AccountingMigrationRun): void;
   saveTransactions(transactions: readonly CommittedImportedTransaction[]): void;
+  findTransactionById(
+    householdId: HouseholdId,
+    transactionId: string,
+  ): CommittedImportedTransaction | undefined;
+  replaceTransaction(transaction: CommittedImportedTransaction): void;
+  removeTransactionById(householdId: HouseholdId, transactionId: string): number;
   saveBalances(balances: readonly CommittedImportedBalance[]): void;
   removeTransactionsByRun(householdId: HouseholdId, migrationRunId: string): number;
   removeBalancesByRun(householdId: HouseholdId, migrationRunId: string): number;

@@ -177,6 +177,10 @@ const mapWorkflowError = (
       return 'resource_unavailable';
     case 'plan_not_ready':
       return 'operation_conflict';
+    case 'invalid_transaction':
+      return 'invalid_request';
+    case 'transaction_not_found':
+      return 'resource_unavailable';
     case 'accounting_operation_failed':
       return 'internal_error';
   }

@@ -80,6 +80,21 @@ implements AccountingMigrationRepository {
     return this.inner.listActiveTransactions(householdId);
   }
 
+  findTransactionById(householdId: HouseholdId, transactionId: string) {
+    this.readCalls += 1;
+    return this.inner.transaction(transaction =>
+      transaction.findTransactionById(householdId, transactionId));
+  }
+
+  replaceTransaction(transaction: Parameters<NonNullable<AccountingMigrationRepositoryTransaction['replaceTransaction']>>[0]) {
+    return this.inner.transaction(inner => inner.replaceTransaction(transaction));
+  }
+
+  removeTransactionById(householdId: HouseholdId, transactionId: string) {
+    return this.inner.transaction(transaction =>
+      transaction.removeTransactionById(householdId, transactionId));
+  }
+
   listActiveBalances(householdId: HouseholdId) {
     this.readCalls += 1;
     return this.inner.listActiveBalances(householdId);

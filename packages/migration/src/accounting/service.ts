@@ -29,6 +29,13 @@ import type { AccountingMigrationRepository } from './repository.js';
 import {
   rollbackAccountingMigration as rollbackAccountingMigrationCore,
 } from './rollback.js';
+import {
+  createAccountingTransaction,
+  deleteAccountingTransaction,
+  updateAccountingTransaction,
+  type AccountingTransactionInput,
+  type AccountingTransactionOperation,
+} from './transactions.js';
 
 export interface AccountingMigrationServiceDependencies {
   readonly authorization: AccountingAuthorizationPort;
@@ -64,6 +71,22 @@ export interface RollbackAccountingMigrationServiceInput {
   readonly migrationRunId: string;
 }
 
+export interface CreateAccountingTransactionServiceInput {
+  readonly actor: AccountingActorContext;
+  readonly transaction: AccountingTransactionInput;
+}
+
+export interface UpdateAccountingTransactionServiceInput {
+  readonly actor: AccountingActorContext;
+  readonly transactionId: string;
+  readonly transaction: AccountingTransactionInput;
+}
+
+export interface DeleteAccountingTransactionServiceInput {
+  readonly actor: AccountingActorContext;
+  readonly transactionId: string;
+}
+
 export interface AccountingMigrationService {
   previewAccountingBackup(
     input: PreviewAccountingBackupServiceInput,
@@ -80,6 +103,15 @@ export interface AccountingMigrationService {
   rollbackAccountingMigration(
     input: RollbackAccountingMigrationServiceInput,
   ): Promise<AccountingMigrationServiceResult<AccountingRollbackResult>>;
+  createAccountingTransaction(
+    input: CreateAccountingTransactionServiceInput,
+  ): Promise<AccountingMigrationServiceResult<AccountingTransactionOperation>>;
+  updateAccountingTransaction(
+    input: UpdateAccountingTransactionServiceInput,
+  ): Promise<AccountingMigrationServiceResult<AccountingTransactionOperation>>;
+  deleteAccountingTransaction(
+    input: DeleteAccountingTransactionServiceInput,
+  ): Promise<AccountingMigrationServiceResult<AccountingTransactionOperation>>;
 }
 
 const success = <T>(value: T): AccountingMigrationServiceResult<T> => ({
@@ -189,6 +221,59 @@ export function createAccountingMigrationService({
         repository,
       });
       return result.status === 'failed' ? operationFailed() : success(result);
+    },
+
+    async createAccountingTransaction(input) {
+      const authorized = await authorizeAccountingOperation(
+        authorization,
+        input.actor,
+        'accounting.migration.commit',
+      );
+      if (authorized.status === 'error') return authorized;
+      const result = createAccountingTransaction({
+        repository,
+        householdId: input.actor.householdId,
+        input: input.transaction,
+        clock,
+      });
+      return result.status === 'error'
+        ? { status: 'error', error: result }
+        : success(result.value);
+    },
+
+    async updateAccountingTransaction(input) {
+      const authorized = await authorizeAccountingOperation(
+        authorization,
+        input.actor,
+        'accounting.migration.commit',
+      );
+      if (authorized.status === 'error') return authorized;
+      const result = updateAccountingTransaction({
+        repository,
+        householdId: input.actor.householdId,
+        transactionId: input.transactionId,
+        input: input.transaction,
+      });
+      return result.status === 'error'
+        ? { status: 'error', error: result }
+        : success(result.value);
+    },
+
+    async deleteAccountingTransaction(input) {
+      const authorized = await authorizeAccountingOperation(
+        authorization,
+        input.actor,
+        'accounting.migration.commit',
+      );
+      if (authorized.status === 'error') return authorized;
+      const result = deleteAccountingTransaction({
+        repository,
+        householdId: input.actor.householdId,
+        transactionId: input.transactionId,
+      });
+      return result.status === 'error'
+        ? { status: 'error', error: result }
+        : success(result.value);
     },
   };
 }

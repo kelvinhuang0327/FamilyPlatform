@@ -20,6 +20,10 @@ import { authorizeAccountingOperation } from './authorization.js';
 import type { CurrencyByTransactionLegacyId } from './plan.js';
 import type { AccountingMigrationService } from './service.js';
 import type {
+  AccountingTransactionInput,
+  AccountingTransactionOperation,
+} from './transactions.js';
+import type {
   AccountingAtomicPlanCommitCapable,
   AccountingSessionRepository,
 } from './session-repository.js';
@@ -119,6 +123,19 @@ export interface AccountingMigrationSessionWorkflow {
     actor: AccountingActorContext,
     migrationRunId: string,
   ): Promise<AccountingMigrationServiceResult<AccountingRollbackView>>;
+  createTransaction(
+    actor: AccountingActorContext,
+    transaction: AccountingTransactionInput,
+  ): Promise<AccountingMigrationServiceResult<AccountingTransactionOperation>>;
+  updateTransaction(
+    actor: AccountingActorContext,
+    transactionId: string,
+    transaction: AccountingTransactionInput,
+  ): Promise<AccountingMigrationServiceResult<AccountingTransactionOperation>>;
+  deleteTransaction(
+    actor: AccountingActorContext,
+    transactionId: string,
+  ): Promise<AccountingMigrationServiceResult<AccountingTransactionOperation>>;
 }
 
 type SessionUnavailableResult = {
@@ -450,6 +467,18 @@ export function createAccountingMigrationSessionWorkflow(
       }
 
       return { status: 'success', value: sanitized };
+    },
+
+    createTransaction(actor, transaction) {
+      return service.createAccountingTransaction({ actor, transaction });
+    },
+
+    updateTransaction(actor, transactionId, transaction) {
+      return service.updateAccountingTransaction({ actor, transactionId, transaction });
+    },
+
+    deleteTransaction(actor, transactionId) {
+      return service.deleteAccountingTransaction({ actor, transactionId });
     },
   };
 

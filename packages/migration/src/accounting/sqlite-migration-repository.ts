@@ -608,7 +608,15 @@ implements AccountingMigrationRepository, AccountingSessionRepository, Accountin
             AND run.status = 'committed'
         )
       ORDER BY transaction_row.entry_order
-    `).all(householdId).map(decodeTransactionRow));
+      `).all(householdId).map(decodeTransactionRow));
+  }
+
+  findTransactionById(
+    householdId: HouseholdId,
+    transactionId: string,
+  ): CommittedImportedTransaction | undefined {
+    this.#assertOpen();
+    return databaseCall(() => this.#findActiveTransactionRow(householdId, transactionId)?.transaction);
   }
 
   listActiveBalances(householdId: HouseholdId): CommittedImportedBalance[] {
@@ -633,6 +641,33 @@ implements AccountingMigrationRepository, AccountingSessionRepository, Accountin
     if (this.#closed || !this.#database.isOpen) {
       throw publicError('The Accounting migration SQLite repository is closed.');
     }
+  }
+
+  #findActiveTransactionRow(
+    householdId: HouseholdId,
+    transactionId: string,
+  ): { readonly entryOrder: number; readonly transaction: CommittedImportedTransaction } | undefined {
+    const rows = this.#database.prepare(`
+      SELECT transaction_row.entry_order, transaction_row.household_id,
+             transaction_row.migration_run_id, transaction_row.payload
+      FROM committed_transactions AS transaction_row
+      WHERE transaction_row.household_id = ?
+        AND EXISTS (
+          SELECT 1
+          FROM migration_runs AS run
+          WHERE run.household_id = transaction_row.household_id
+            AND run.migration_run_id = transaction_row.migration_run_id
+            AND run.status = 'committed'
+        )
+      ORDER BY transaction_row.entry_order
+    `).all(householdId);
+
+    for (const row of rows) {
+      if (typeof row.entry_order !== 'number') throw publicError(MALFORMED_RECORD);
+      const transaction = decodeTransactionRow(row);
+      if (transaction.recordId === transactionId) return { entryOrder: row.entry_order, transaction };
+    }
+    return undefined;
   }
 
   #createTransaction(): AccountingMigrationRepositoryTransaction {
@@ -717,6 +752,31 @@ implements AccountingMigrationRepository, AccountingSessionRepository, Accountin
             serialize(transaction),
           );
         }
+      }),
+      findTransactionById: (householdId, transactionId) =>
+        databaseCall(() => this.#findActiveTransactionRow(householdId, transactionId)?.transaction),
+      replaceTransaction: transaction => databaseCall(() => {
+        const existing = this.#findActiveTransactionRow(transaction.householdId, transaction.recordId);
+        if (existing === undefined) throw publicError('The Accounting transaction does not exist.');
+        this.#database.prepare(`
+          UPDATE committed_transactions
+          SET payload = ?
+          WHERE entry_order = ? AND household_id = ? AND migration_run_id = ?
+        `).run(
+          serialize(transaction),
+          existing.entryOrder,
+          transaction.householdId,
+          transaction.migrationRunId,
+        );
+      }),
+      removeTransactionById: (householdId, transactionId) => databaseCall(() => {
+        const existing = this.#findActiveTransactionRow(householdId, transactionId);
+        if (existing === undefined) return 0;
+        const result = this.#database.prepare(`
+          DELETE FROM committed_transactions
+          WHERE entry_order = ? AND household_id = ?
+        `).run(existing.entryOrder, householdId);
+        return Number(result.changes);
       }),
       saveBalances: balances => databaseCall(() => {
         if (balances.length === 0) return;
