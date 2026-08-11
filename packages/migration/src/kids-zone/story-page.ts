@@ -88,7 +88,7 @@ export const renderKidsZoneLandingPage = (): string => pageShell(
     <header class="topbar">
       <div>
         <h1>🎮 Kids Zone</h1>
-        <p class="subtitle">選一個故事，開始一段只屬於這一回合的冒險。</p>
+        <p class="subtitle">選一個遊戲，開始一段只屬於這一回合的冒險。</p>
       </div>
       <a class="back-link" href="/">← Family Platform Home</a>
     </header>
@@ -156,6 +156,39 @@ export const renderKidsZoneLandingPage = (): string => pageShell(
           <a class="choice" href="/kids-zone/game/maze" data-testid="maze-entry">
             <span class="choice-index">▶</span>
             <span>開始迷宮冒險</span>
+          </a>
+        </div>
+      </section>
+      <section class="card story-card">
+        <div class="story-emoji" aria-hidden="true">🚦</div>
+        <h2>交通安全公路旅行</h2>
+        <p class="subtitle">回答生活中的交通安全問題，讓車子安全抵達終點。</p>
+        <div class="actions">
+          <a class="choice" href="/kids-zone/game/traffic-safety" data-testid="traffic-safety-entry">
+            <span class="choice-index">▶</span>
+            <span>開始交通安全挑戰</span>
+          </a>
+        </div>
+      </section>
+      <section class="card story-card">
+        <div class="story-emoji" aria-hidden="true">🦁</div>
+        <h2>動物園探險家</h2>
+        <p class="subtitle">幫動物找到牠們的家，收集一整套動物照片。</p>
+        <div class="actions">
+          <a class="choice" href="/kids-zone/game/zoo-explorer" data-testid="zoo-explorer-entry">
+            <span class="choice-index">▶</span>
+            <span>開始動物園探險</span>
+          </a>
+        </div>
+      </section>
+      <section class="card story-card">
+        <div class="story-emoji" aria-hidden="true">🧙‍♂️</div>
+        <h2>拼字魔法師</h2>
+        <p class="subtitle">拼出英文單字，施展魔法擊敗怪獸。</p>
+        <div class="actions">
+          <a class="choice" href="/kids-zone/game/spell-wizard" data-testid="spell-wizard-entry">
+            <span class="choice-index">▶</span>
+            <span>開始拼字冒險</span>
           </a>
         </div>
       </section>

@@ -16,7 +16,7 @@ const getText = async (url: string): Promise<{ statusCode: number; body: string 
     request.on('error', reject);
   });
 
-test('Kids Zone landing exposes all six migrated games', async (t) => {
+test('Kids Zone landing exposes all nine migrated games', async (t) => {
   const started = await startKidsZoneStoryServer({ port: 0 });
   t.after(() => new Promise<void>((resolve, reject) => {
     started.server.close((error) => error === undefined ? resolve() : reject(error));
@@ -31,6 +31,9 @@ test('Kids Zone landing exposes all six migrated games', async (t) => {
     '/kids-zone/game/memory',
     '/kids-zone/game/math-challenge',
     '/kids-zone/game/maze',
+    '/kids-zone/game/traffic-safety',
+    '/kids-zone/game/zoo-explorer',
+    '/kids-zone/game/spell-wizard',
   ]) {
     assert.match(landing.body, new RegExp(`href="${route}"`));
   }
@@ -46,6 +49,9 @@ test('New Kids game routes render session pages with Back navigation', async (t)
     ['/kids-zone/game/memory', 'memory-card-page'],
     ['/kids-zone/game/math-challenge', 'math-challenge-page'],
     ['/kids-zone/game/maze', 'maze-page'],
+    ['/kids-zone/game/traffic-safety', 'traffic-safety-page'],
+    ['/kids-zone/game/zoo-explorer', 'zoo-explorer-page'],
+    ['/kids-zone/game/spell-wizard', 'spell-wizard-page'],
   ] as const;
   for (const [route, marker] of routes) {
     const page = await getText(`${started.baseUrl}${route}`);

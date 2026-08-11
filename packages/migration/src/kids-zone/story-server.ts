@@ -4,7 +4,10 @@ import { renderMathChallengePage } from './math-challenge-page.js';
 import { renderMazePage } from './maze-page.js';
 import { renderMemoryCardPage } from './memory-card-page.js';
 import { renderShapeMatchPage } from './shape-match-page.js';
+import { renderSpellWizardPage } from './spell-wizard-page.js';
 import { renderKidsZoneLandingPage, renderStoryPage } from './story-page.js';
+import { renderTrafficSafetyPage } from './traffic-safety-page.js';
+import { renderZooExplorerPage } from './zoo-explorer-page.js';
 
 export interface StoryServerOptions {
   readonly host?: string;
@@ -60,6 +63,15 @@ export const createKidsZoneStoryServer = (): http.Server => http.createServer((r
       return;
     case '/kids-zone/game/maze':
       writeHtml(response, 200, renderMazePage());
+      return;
+    case '/kids-zone/game/traffic-safety':
+      writeHtml(response, 200, renderTrafficSafetyPage());
+      return;
+    case '/kids-zone/game/zoo-explorer':
+      writeHtml(response, 200, renderZooExplorerPage());
+      return;
+    case '/kids-zone/game/spell-wizard':
+      writeHtml(response, 200, renderSpellWizardPage());
       return;
     default:
       writeText(response, 404, 'Not Found');
