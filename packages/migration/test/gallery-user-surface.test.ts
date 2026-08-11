@@ -3,6 +3,7 @@ import { createHash } from 'node:crypto';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 import { afterEach, test } from 'node:test';
+import JSZip from 'jszip';
 
 import { computeObjectRelativeKey } from '../src/gallery-migration/storage.js';
 import { createOutcomeLabServer } from '../src/index.js';
@@ -16,6 +17,31 @@ const ONE_BY_ONE_PNG = Buffer.from(
   'base64',
 );
 const SECOND_MEDIA_BYTES = Buffer.from('fp2-b047-second-canonical-media');
+
+const snapshotFile = (filePath: string): string => {
+  if (!fs.existsSync(filePath)) return 'missing';
+  return createHash('sha256').update(fs.readFileSync(filePath)).digest('hex');
+};
+
+const snapshotDirectory = (directoryPath: string): string => {
+  if (!fs.existsSync(directoryPath)) return 'missing';
+  const entries: string[] = [];
+  const visit = (currentPath: string): void => {
+    for (const name of fs.readdirSync(currentPath).sort()) {
+      const childPath = path.join(currentPath, name);
+      const relativePath = path.relative(directoryPath, childPath);
+      const stat = fs.statSync(childPath);
+      if (stat.isDirectory()) {
+        entries.push(`directory:${relativePath}`);
+        visit(childPath);
+      } else {
+        entries.push(`file:${relativePath}:${snapshotFile(childPath)}`);
+      }
+    }
+  };
+  visit(directoryPath);
+  return entries.join('\n');
+};
 
 const galleryBackup = () => {
   const sha256 = createHash('sha256').update(ONE_BY_ONE_PNG).digest('hex');
@@ -206,6 +232,11 @@ test('Gallery vertical slice is empty, preview-only, explicit-commit, replayable
     assert.match(galleryPage, /data-testid="gallery-grid"/);
     assert.match(galleryPage, /photo\.png/);
     assert.match(galleryPage, /B046 Synthetic Album/);
+    assert.match(galleryPage, /data-testid="gallery-media-select"/);
+    assert.match(galleryPage, /data-testid="gallery-selected-count">0 selected/);
+    assert.match(galleryPage, /data-testid="gallery-export-button" disabled/);
+    assert.match(galleryPage, /data-testid="gallery-clear-selection" disabled/);
+    assert.doesNotMatch(galleryPage, /localStorage|sessionStorage|indexedDB/);
     assert.doesNotMatch(galleryPage, /synthetic\/family-photo\.png/);
     assert.doesNotMatch(galleryPage, /gallery\.sqlite|objectRelativeKey|sourceBackupHash/);
 
@@ -260,6 +291,91 @@ test('Gallery vertical slice is empty, preview-only, explicit-commit, replayable
     assert.deepEqual(Buffer.from(await contentAfterRestart.arrayBuffer()), ONE_BY_ONE_PNG);
   } finally {
     await restarted.stop();
+  }
+});
+
+test('Gallery exports selected canonical originals with optional legacy metadata and zero writes', async () => {
+  const fixture = await createServerFixture();
+  const source = galleryBackupWithTwoMedia();
+
+  try {
+    const previewResponse = await postJson(fixture.server.baseUrl!, '/gallery/preview', { backup: source });
+    const previewBody = await previewResponse.json() as { data: { previewToken: string } };
+    const commitResponse = await postJson(fixture.server.baseUrl!, '/gallery/commit', {
+      previewToken: previewBody.data.previewToken,
+    });
+    assert.equal(commitResponse.status, 200);
+
+    const beforeDatabase = snapshotFile(fixture.databaseFilePath);
+    const beforeObjects = snapshotDirectory(fixture.objectRootPath);
+    const beforeAlbums = await requestJson(fixture.server.baseUrl!, '/gallery/albums', 'GET');
+    const page = await (await fetch(`${fixture.server.baseUrl}/gallery`)).text();
+    assert.match(page, /data-testid="gallery-media-select" data-media-id="media-b046-png"/);
+    assert.match(page, /data-testid="gallery-media-select" data-media-id="media-b046-second"/);
+
+    const exportResponse = await postJson(fixture.server.baseUrl!, '/gallery/export', {
+      mediaIds: ['media-b046-png', 'media-b046-second'],
+      includeMetadata: true,
+    });
+    assert.equal(exportResponse.status, 200);
+    assert.equal(exportResponse.headers.get('content-type'), 'application/zip');
+    assert.match(exportResponse.headers.get('content-disposition') ?? '', /^attachment; filename="photos_export_\d+\.zip"$/);
+    assert.equal(exportResponse.headers.get('x-content-type-options'), 'nosniff');
+
+    const archive = await JSZip.loadAsync(Buffer.from(await exportResponse.arrayBuffer()));
+    assert.deepEqual(Object.keys(archive.files), [
+      'family-photo.png',
+      'family-photo.png.json',
+      'second-photo.png',
+      'second-photo.png.json',
+    ]);
+    assert.deepEqual(Buffer.from(await archive.file('family-photo.png')!.async('nodebuffer')), ONE_BY_ONE_PNG);
+    assert.deepEqual(Buffer.from(await archive.file('second-photo.png')!.async('nodebuffer')), SECOND_MEDIA_BYTES);
+    assert.deepEqual(JSON.parse(await archive.file('family-photo.png.json')!.async('string')), {
+      id: 'media-b046-png',
+      fileName: 'family-photo.png',
+      mimeType: 'image/png',
+      uploadedAt: 1_784_764_800_100,
+      tags: [],
+    });
+    assert.doesNotMatch(await archive.file('family-photo.png.json')!.async('string'), /gallery\.sqlite|objectRelativeKey|sourceBackupHash|tagIds|sha256/);
+
+    assert.equal(snapshotFile(fixture.databaseFilePath), beforeDatabase);
+    assert.equal(snapshotDirectory(fixture.objectRootPath), beforeObjects);
+    const afterAlbums = await requestJson(fixture.server.baseUrl!, '/gallery/albums', 'GET');
+    assert.deepEqual(afterAlbums.body.data.albums, beforeAlbums.body.data.albums);
+
+    const mediaOnlyResponse = await postJson(fixture.server.baseUrl!, '/gallery/export', {
+      mediaIds: ['media-b046-png'],
+      includeMetadata: false,
+    });
+    const mediaOnlyArchive = await JSZip.loadAsync(Buffer.from(await mediaOnlyResponse.arrayBuffer()));
+    assert.deepEqual(Object.keys(mediaOnlyArchive.files), ['family-photo.png']);
+    assert.deepEqual(Buffer.from(await mediaOnlyArchive.file('family-photo.png')!.async('nodebuffer')), ONE_BY_ONE_PNG);
+
+    const emptySelection = await postJson(fixture.server.baseUrl!, '/gallery/export', { mediaIds: [] });
+    assert.equal(emptySelection.status, 400);
+    assert.deepEqual(await emptySelection.json(), { ok: false, error: { code: 'invalid_export_request' } });
+
+    const duplicateSelection = await postJson(fixture.server.baseUrl!, '/gallery/export', {
+      mediaIds: ['media-b046-png', 'media-b046-png'],
+    });
+    assert.equal(duplicateSelection.status, 400);
+
+    const malformedId = await postJson(fixture.server.baseUrl!, '/gallery/export', { mediaIds: ['../objects'] });
+    assert.equal(malformedId.status, 400);
+
+    const unsupportedMetadata = await postJson(fixture.server.baseUrl!, '/gallery/export', {
+      mediaIds: ['media-b046-png'],
+      includeMetadata: 'true',
+    });
+    assert.equal(unsupportedMetadata.status, 400);
+
+    const unknownMedia = await postJson(fixture.server.baseUrl!, '/gallery/export', { mediaIds: ['missing-media'] });
+    assert.equal(unknownMedia.status, 404);
+    assert.deepEqual(await unknownMedia.json(), { ok: false, error: { code: 'media_not_found' } });
+  } finally {
+    await fixture.server.stop();
   }
 });
 
@@ -433,6 +549,12 @@ test('Gallery reports a missing canonical object without exposing filesystem det
     const content = await fetch(`${fixture.server.baseUrl}/gallery/media/media-b046-png/content`);
     assert.equal(content.status, 404);
     assert.deepEqual(await content.json(), { ok: false, error: { code: 'media_unavailable' } });
+
+    const exportResponse = await postJson(fixture.server.baseUrl!, '/gallery/export', {
+      mediaIds: ['media-b046-png'],
+    });
+    assert.equal(exportResponse.status, 503);
+    assert.deepEqual(await exportResponse.json(), { ok: false, error: { code: 'media_unavailable' } });
   } finally {
     await fixture.server.stop();
   }

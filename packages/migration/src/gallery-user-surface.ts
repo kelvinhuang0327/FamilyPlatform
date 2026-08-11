@@ -22,16 +22,19 @@ import {
   computeObjectRelativeKey,
   SqliteGalleryContentStorage,
 } from './gallery-migration/storage.js';
+import { createGalleryZipArchive } from './gallery-zip-export.js';
 
 export const GALLERY_USER_SURFACE_PATH = '/gallery';
 export const GALLERY_PREVIEW_PATH = `${GALLERY_USER_SURFACE_PATH}/preview`;
 export const GALLERY_COMMIT_PATH = `${GALLERY_USER_SURFACE_PATH}/commit`;
 export const GALLERY_ALBUMS_PATH = `${GALLERY_USER_SURFACE_PATH}/albums`;
+export const GALLERY_EXPORT_PATH = `${GALLERY_USER_SURFACE_PATH}/export`;
 
 const GALLERY_MEDIA_PATH_PREFIX = `${GALLERY_USER_SURFACE_PATH}/media/`;
 const GALLERY_ALBUM_PATH_PREFIX = `${GALLERY_ALBUMS_PATH}/`;
 const MAX_IMPORT_BODY_BYTES = 2 * 1024 * 1024;
 const MAX_MEDIA_ID_LENGTH = 256;
+const MAX_EXPORT_MEDIA_COUNT = 100;
 
 interface GalleryPreviewSession {
   readonly backup: unknown;
@@ -211,6 +214,21 @@ const safeMediaIdFromPath = (rawId: string): string | undefined => {
   }
 };
 
+const safeMediaIdFromRequest = (value: unknown): string | undefined => {
+  if (typeof value !== 'string') return undefined;
+  if (
+    value.length === 0
+    || value.length > MAX_MEDIA_ID_LENGTH
+    || value.includes('/')
+    || value.includes('\\')
+    || value.includes('\0')
+    || value.includes('..')
+  ) {
+    return undefined;
+  }
+  return value;
+};
+
 const safeAlbumIdFromPath = (rawId: string): string | undefined => {
   try {
     const albumId = decodeURIComponent(rawId);
@@ -336,13 +354,89 @@ const renderMediaCards = (media: readonly GalleryCommittedMediaRecord[]): string
   return `<div class="media-grid" data-testid="gallery-grid">
 ${media.map(item => {
   const title = safeDisplayName(item);
-  return `        <a class="media-card" href="${escapeHtml(mediaPagePath(item.mediaId))}" data-testid="gallery-media-card">
-          <img src="${escapeHtml(mediaContentPath(item.mediaId))}" alt="${escapeHtml(title)}" loading="lazy" data-testid="gallery-media-thumbnail">
-          <span class="media-card-copy"><strong>${escapeHtml(title)}</strong><span>${escapeHtml(formatTimestamp(item.sourceCreatedAt) ?? 'Date unavailable')}</span></span>
-        </a>`;
+  return `        <article class="media-card" data-testid="gallery-media-card" data-media-id="${escapeHtml(item.mediaId)}">
+          <label class="media-select"><input type="checkbox" data-testid="gallery-media-select" data-media-id="${escapeHtml(item.mediaId)}"><span>Select</span></label>
+          <a class="media-card-link" href="${escapeHtml(mediaPagePath(item.mediaId))}">
+            <img src="${escapeHtml(mediaContentPath(item.mediaId))}" alt="${escapeHtml(title)}" loading="lazy" data-testid="gallery-media-thumbnail">
+            <span class="media-card-copy"><strong>${escapeHtml(title)}</strong><span>${escapeHtml(formatTimestamp(item.sourceCreatedAt) ?? 'Date unavailable')}</span></span>
+          </a>
+        </article>`;
 }).join('\n')}
       </div>`;
 };
+
+const renderExportPanel = (): string => `
+      <section class="panel selection-panel" aria-labelledby="gallery-export-title" data-testid="gallery-selection-panel">
+        <div class="section-heading"><div><p class="eyebrow">USER ARTIFACT</p><h2 id="gallery-export-title">Export selected media</h2><p class="record-meta">Create a ZIP of the selected original Gallery files. This does not change Gallery data.</p></div><span class="count-badge" data-testid="gallery-selected-count">0 selected</span></div>
+        <div class="selection-actions">
+          <label class="media-select"><input type="checkbox" data-testid="gallery-export-metadata"><span>Include legacy metadata</span></label>
+          <button type="button" data-testid="gallery-export-button" disabled>Export ZIP</button>
+          <button type="button" data-testid="gallery-clear-selection" disabled>Clear selection</button>
+        </div>
+        <p class="state" data-testid="gallery-export-status" aria-live="polite">Select one or more media items to export.</p>
+      </section>
+      <script>
+        (() => {
+          const mediaCheckboxes = Array.from(document.querySelectorAll('[data-testid="gallery-media-select"]'));
+          const selectedCount = document.querySelector('[data-testid="gallery-selected-count"]');
+          const exportButton = document.querySelector('[data-testid="gallery-export-button"]');
+          const clearButton = document.querySelector('[data-testid="gallery-clear-selection"]');
+          const includeMetadata = document.querySelector('[data-testid="gallery-export-metadata"]');
+          const status = document.querySelector('[data-testid="gallery-export-status"]');
+
+          const updateSelection = () => {
+            const selected = mediaCheckboxes.filter((checkbox) => checkbox.checked);
+            const hasSelection = selected.length > 0;
+            selectedCount.textContent = selected.length + ' selected';
+            exportButton.disabled = !hasSelection;
+            clearButton.disabled = !hasSelection;
+            mediaCheckboxes.forEach((checkbox) => {
+              checkbox.closest('[data-testid="gallery-media-card"]').dataset.selected = checkbox.checked ? 'true' : 'false';
+            });
+          };
+
+          mediaCheckboxes.forEach((checkbox) => checkbox.addEventListener('change', updateSelection));
+          clearButton.addEventListener('click', () => {
+            mediaCheckboxes.forEach((checkbox) => { checkbox.checked = false; });
+            updateSelection();
+          });
+
+          exportButton.addEventListener('click', async () => {
+            const mediaIds = mediaCheckboxes.filter((checkbox) => checkbox.checked).map((checkbox) => checkbox.dataset.mediaId);
+            if (mediaIds.length === 0) return;
+            exportButton.disabled = true;
+            clearButton.disabled = true;
+            status.textContent = 'Preparing ZIP…';
+            try {
+              const response = await fetch('/gallery/export', {
+                method: 'POST',
+                headers: { 'content-type': 'application/json' },
+                body: JSON.stringify({ mediaIds, includeMetadata: includeMetadata.checked }),
+              });
+              if (!response.ok) throw new Error('export failed');
+              const blob = await response.blob();
+              const disposition = response.headers.get('content-disposition') || '';
+              const match = disposition.match(/filename="([^"]+)"/);
+              const downloadName = match ? match[1] : 'photos_export.zip';
+              const url = URL.createObjectURL(blob);
+              const anchor = document.createElement('a');
+              anchor.href = url;
+              anchor.download = downloadName;
+              document.body.append(anchor);
+              anchor.click();
+              anchor.remove();
+              window.setTimeout(() => URL.revokeObjectURL(url), 0);
+              status.textContent = 'ZIP download started.';
+            } catch {
+              status.textContent = 'The ZIP could not be created. Nothing in Gallery was changed.';
+            } finally {
+              updateSelection();
+            }
+          });
+
+          updateSelection();
+        })();
+      </script>`;
 
 const renderAlbumCards = (albums: readonly GalleryAlbumRecord[]): string => {
   if (albums.length === 0) {
@@ -494,6 +588,7 @@ const renderGalleryPage = (state: GalleryPageState, imported: boolean): string =
         <div class="section-heading"><div><p class="eyebrow">CANONICAL GALLERY</p><h2 id="gallery-media-title">Your media</h2></div><span class="count-badge" data-testid="gallery-media-count">${state.media.length} item${state.media.length === 1 ? '' : 's'}</span></div>
         ${renderMediaCards(state.media)}
       </section>
+      ${renderExportPanel()}
       ${renderAlbumsPanel(state.albums)}
       ${renderImportPanel()}`;
 
@@ -516,10 +611,12 @@ const renderGalleryPage = (state: GalleryPageState, imported: boolean): string =
       .panel { margin-top: 18px; padding: 22px; border: 1px solid #d7e0e5; border-radius: 16px; background: rgba(255, 255, 255, .94); box-shadow: 0 8px 24px rgb(28 48 64 / 6%); }
       .count-badge, .reference-chip { display: inline-block; border-radius: 999px; background: #edf6f4; color: #22666a; font-size: .82rem; font-weight: 750; }
       .count-badge { padding: 7px 10px; white-space: nowrap; } .media-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(210px, 1fr)); gap: 14px; margin-top: 18px; }
-      .media-card { min-width: 0; overflow: hidden; border: 1px solid #d7e0e5; border-radius: 14px; color: inherit; background: #fff; text-decoration: none; box-shadow: 0 5px 16px rgb(28 48 64 / 5%); }
-      .media-card:hover, .media-card:focus-visible { border-color: #4d9b9b; box-shadow: 0 8px 20px rgb(28 48 64 / 11%); }
-      .media-card img { display: block; width: 100%; aspect-ratio: 4 / 3; object-fit: cover; background: #eaf1f2; }
+      .media-card { min-width: 0; overflow: hidden; border: 1px solid #d7e0e5; border-radius: 14px; color: inherit; background: #fff; box-shadow: 0 5px 16px rgb(28 48 64 / 5%); }
+      .media-card[data-selected="true"] { border-color: #327e82; box-shadow: 0 8px 20px rgb(50 126 130 / 18%); }
+      .media-card:hover, .media-card:focus-within { border-color: #4d9b9b; box-shadow: 0 8px 20px rgb(28 48 64 / 11%); }
+      .media-card-link { display: block; color: inherit; text-decoration: none; } .media-card img { display: block; width: 100%; aspect-ratio: 4 / 3; object-fit: cover; background: #eaf1f2; }
       .media-card-copy { display: grid; gap: 4px; padding: 12px; } .media-card-copy span { color: #52606d; font-size: .82rem; }
+      .selection-panel { display: grid; gap: 12px; } .selection-actions { display: flex; align-items: center; flex-wrap: wrap; gap: 10px; } .media-select { display: inline-flex; align-items: center; gap: 8px; color: #52606d; font-size: .85rem; font-weight: 700; cursor: pointer; } .media-select input { min-width: auto; width: 16px; height: 16px; padding: 0; border: 0; }
       .album-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(210px, 1fr)); gap: 12px; margin-top: 18px; } .album-card { display: flex; min-width: 0; gap: 12px; padding: 14px; border: 1px solid #d7e0e5; border-radius: 12px; color: inherit; background: #fff; text-decoration: none; } .album-card:hover, .album-card:focus-visible { border-color: #4d9b9b; } .album-card-icon { display: grid; flex: 0 0 34px; place-items: center; width: 34px; height: 34px; border-radius: 10px; color: #fff; background: #327e82; } .album-card-copy { display: grid; min-width: 0; gap: 4px; } .album-card-copy span { color: #52606d; font-size: .82rem; overflow-wrap: anywhere; } .album-create-form { display: grid; gap: 10px; margin-top: 18px; } .album-form-grid { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr) auto; gap: 10px; } input { min-width: 0; padding: 10px 12px; border: 1px solid #c5d3da; border-radius: 8px; color: #17202a; background: #fbfdfe; font: inherit; }
       .empty-state, .error-state, .success-state { margin: 0; padding: 16px; border-radius: 10px; } .empty-state { background: #f0f5f6; color: #52606d; } .error-state { background: #fff4f4; color: #8a2730; } .success-state { background: #edf8f1; color: #21613a; }
       .import-panel { display: grid; gap: 10px; } .field-label { color: #52606d; font-size: .85rem; font-weight: 700; }
@@ -774,6 +871,75 @@ export function createGalleryUserSurface(options: GalleryUserSurfaceOptions): Ga
         return;
       }
       sendJsonError(res, 503, 'gallery_unavailable');
+    }
+  };
+
+  const handleExport = async (req: http.IncomingMessage, res: http.ServerResponse): Promise<void> => {
+    let body: Record<string, unknown> | undefined;
+    try {
+      body = parseJsonBody(await readRequestBody(req));
+    } catch {
+      sendJsonError(res, 413, 'invalid_request');
+      return;
+    }
+
+    const allowedFields = new Set(['mediaIds', 'includeMetadata']);
+    const rawMediaIds = body?.mediaIds;
+    if (
+      !body
+      || Object.keys(body).some(key => !allowedFields.has(key))
+      || !Array.isArray(rawMediaIds)
+      || rawMediaIds.length === 0
+      || rawMediaIds.length > MAX_EXPORT_MEDIA_COUNT
+      || (body.includeMetadata !== undefined && typeof body.includeMetadata !== 'boolean')
+    ) {
+      sendJsonError(res, 400, 'invalid_export_request');
+      return;
+    }
+
+    const mediaIds: string[] = [];
+    const seenIds = new Set<string>();
+    for (const rawMediaId of rawMediaIds) {
+      const mediaId = safeMediaIdFromRequest(rawMediaId);
+      if (!mediaId || seenIds.has(mediaId)) {
+        sendJsonError(res, 400, 'invalid_export_request');
+        return;
+      }
+      seenIds.add(mediaId);
+      mediaIds.push(mediaId);
+    }
+
+    const mediaRecords: GalleryCommittedMediaRecord[] = [];
+    for (const mediaId of mediaIds) {
+      const media = findCanonicalMedia(databaseFilePath, mediaId);
+      if (!media) {
+        sendJsonError(res, 404, 'media_not_found');
+        return;
+      }
+      mediaRecords.push(media);
+    }
+
+    try {
+      const archive = await createGalleryZipArchive(
+        mediaRecords.map(media => ({
+          mediaId: media.mediaId,
+          displayName: safeDisplayName(media),
+          mimeType: media.mimeType,
+          sourceCreatedAt: media.sourceCreatedAt,
+          originalBytes: readCanonicalMediaObject(objectRootPath, media),
+        })),
+        { includeMetadata: body.includeMetadata === true },
+      );
+      res.writeHead(200, {
+        'Content-Type': 'application/zip',
+        'Content-Length': String(archive.data.byteLength),
+        'Content-Disposition': `attachment; filename="${archive.fileName}"`,
+        'Cache-Control': 'no-store',
+        'X-Content-Type-Options': 'nosniff',
+      });
+      res.end(archive.data);
+    } catch {
+      sendJsonError(res, 503, 'media_unavailable');
     }
   };
 
@@ -1053,6 +1219,14 @@ export function createGalleryUserSurface(options: GalleryUserSurfaceOptions): Ga
       }
       if (req.method === 'POST' && url.pathname === GALLERY_COMMIT_PATH) {
         await handleCommit(req, res);
+        return;
+      }
+      if (url.pathname === GALLERY_EXPORT_PATH) {
+        if (req.method !== 'POST') {
+          sendMethodNotAllowed(res, 'POST');
+          return;
+        }
+        await handleExport(req, res);
         return;
       }
       if (url.pathname === GALLERY_ALBUMS_PATH) {
