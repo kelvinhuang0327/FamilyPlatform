@@ -16,6 +16,8 @@ import {
 import {
   GalleryImportRepositoryError,
   SqliteGalleryImportRepository,
+  type GalleryAlbumMetadata,
+  type GalleryAlbumRecord,
   type GalleryCommittedMediaRecord,
   type GalleryImportRunRecord,
   type GalleryObjectReferenceRecord,
@@ -50,6 +52,44 @@ export function deriveGalleryImportRunId(
   return `import_run_gallery_v1_${digest}`;
 }
 
+interface PreparedGalleryAlbum extends GalleryAlbumMetadata {
+  readonly sourcePhotoIds: readonly string[];
+}
+
+const isNonEmptyString = (value: unknown): value is string =>
+  typeof value === 'string' && value.trim().length > 0;
+
+const normalizeImportedAlbums = (albums: readonly GalleryAlbumV2[]): PreparedGalleryAlbum[] => {
+  const prepared: PreparedGalleryAlbum[] = [];
+  const seenIds = new Set<string>();
+  for (const album of albums) {
+    if (!isNonEmptyString(album.id) || !isNonEmptyString(album.name)) continue;
+    const id = album.id.trim();
+    if (seenIds.has(id)) continue;
+    seenIds.add(id);
+    const sourcePhotoIds = Array.isArray(album.photoIds)
+      ? Array.from(new Set(album.photoIds.filter(isNonEmptyString).map(value => value.trim())))
+      : [];
+    const metadata: PreparedGalleryAlbum = {
+      id,
+      name: album.name.trim(),
+      sourcePhotoIds,
+      ...(typeof album.description === 'string' && album.description.trim().length > 0
+        ? { description: album.description.trim() }
+        : {}),
+      ...(isNonEmptyString(album.coverPhotoId) ? { coverMediaId: album.coverPhotoId.trim() } : {}),
+      ...(typeof album.createdAt === 'number' && Number.isSafeInteger(album.createdAt) && album.createdAt >= 0
+        ? { createdAt: album.createdAt }
+        : {}),
+      ...(typeof album.updatedAt === 'number' && Number.isSafeInteger(album.updatedAt) && album.updatedAt >= 0
+        ? { updatedAt: album.updatedAt }
+        : {}),
+    };
+    prepared.push(metadata);
+  }
+  return prepared;
+};
+
 export interface GalleryImportCommitInput {
   readonly inputBackup: unknown;
   readonly databaseFilePath: string;
@@ -69,11 +109,13 @@ export interface GalleryImportCommitResult {
   readonly duplicateMediaCount: number;
   readonly privacyExcludedCount: number;
   readonly committedMediaCount: number;
+  readonly committedAlbumCount?: number;
   readonly uniqueObjectCount: number;
   readonly deduplicatedRefCount: number;
   readonly committedByteTotal: number;
   readonly isIdempotentReplay: boolean;
   readonly committedMedia: GalleryCommittedMediaRecord[];
+  readonly committedAlbums?: GalleryAlbumRecord[];
   readonly committedAt: number;
 }
 
@@ -128,8 +170,10 @@ export function executeGalleryImportCommit(
     const rawPhotos = Array.isArray(gallery.photos) ? gallery.photos : [];
     const albums = Array.isArray(gallery.albums) ? (gallery.albums as GalleryAlbumV2[]) : [];
     const tags = Array.isArray(gallery.tags) ? (gallery.tags as GalleryTagV2[]) : [];
+    const preparedAlbums = normalizeImportedAlbums(albums);
+    const albumMetadata = preparedAlbums.map(({ sourcePhotoIds: _sourcePhotoIds, ...metadata }) => metadata);
 
-    const albumIdsSet = new Set(albums.map(a => a.id).filter(Boolean));
+    const albumIdsSet = new Set(preparedAlbums.map(album => album.id));
     const tagIdsSet = new Set(tags.map(t => t.id).filter(Boolean));
 
     // Gather accepted entries strictly matching FP2-B019 preview rules
@@ -197,9 +241,15 @@ export function executeGalleryImportCommit(
 
       acceptedContentHashes.add(actualSha256);
 
-      const validAlbumIds = Array.isArray(photo.albumIds)
-        ? photo.albumIds.filter(id => typeof id === 'string' && albumIdsSet.has(id))
-        : [];
+      const validAlbumIdsSet = new Set(
+        Array.isArray(photo.albumIds)
+          ? photo.albumIds.filter(id => typeof id === 'string' && albumIdsSet.has(id))
+          : [],
+      );
+      for (const album of preparedAlbums) {
+        if (album.sourcePhotoIds.includes(photo.id)) validAlbumIdsSet.add(album.id);
+      }
+      const validAlbumIds = Array.from(validAlbumIdsSet);
       const validTagIds = Array.isArray(photo.tagIds)
         ? photo.tagIds.filter(id => typeof id === 'string' && tagIdsSet.has(id))
         : [];
@@ -228,6 +278,7 @@ export function executeGalleryImportCommit(
     const existingRun = repository.findRunById(importRunId);
     if (existingRun && existingRun.status === 'committed') {
       const committedMedia = repository.listMediaByRun(importRunId);
+      const committedAlbums = repository.listAlbums().filter(album => albumMetadata.some(item => item.id === album.id));
       return {
         status: 'success',
         importRunId: existingRun.importRunId,
@@ -239,11 +290,13 @@ export function executeGalleryImportCommit(
         duplicateMediaCount: existingRun.duplicateMediaCount,
         privacyExcludedCount: existingRun.privacyExcludedCount,
         committedMediaCount: existingRun.committedMediaCount,
+        committedAlbumCount: committedAlbums.length,
         uniqueObjectCount: existingRun.uniqueObjectCount,
         deduplicatedRefCount: existingRun.deduplicatedRefCount,
         committedByteTotal: existingRun.committedByteTotal,
         isIdempotentReplay: true,
         committedMedia,
+        committedAlbums,
         committedAt: existingRun.committedAt,
       };
     }
@@ -335,6 +388,7 @@ export function executeGalleryImportCommit(
       repository.transaction(tx => {
         tx.saveRun(runRecord);
         tx.saveMediaList(mediaRecords);
+        tx.saveAlbums(albumMetadata);
         tx.saveObjectReferences(objectRefRecords);
       });
     } catch (dbErr) {
@@ -350,9 +404,16 @@ export function executeGalleryImportCommit(
           }
         }
       }
+      if (dbErr instanceof GalleryImportRepositoryError) {
+        const errorCode = dbErr.message.includes('Conflicting Gallery album identity')
+          ? 'ERR_CONFLICTING_ALBUM_IDENTITY'
+          : 'ERR_GALLERY_COMMIT_FAILED';
+        throw publicError(dbErr.message, errorCode);
+      }
       throw dbErr;
     }
 
+    const committedAlbums = repository.listAlbums().filter(album => albumMetadata.some(item => item.id === album.id));
     return {
       status: 'success',
       importRunId,
@@ -364,11 +425,13 @@ export function executeGalleryImportCommit(
       duplicateMediaCount: preview.duplicateCount,
       privacyExcludedCount: preview.privacyExcludedCount,
       committedMediaCount: mediaRecords.length,
+      committedAlbumCount: committedAlbums.length,
       uniqueObjectCount: uniqueObjectsSet.size,
       deduplicatedRefCount,
       committedByteTotal,
       isIdempotentReplay: false,
       committedMedia: mediaRecords,
+      committedAlbums,
       committedAt,
     };
   } finally {

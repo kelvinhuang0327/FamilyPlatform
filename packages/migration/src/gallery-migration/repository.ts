@@ -1,6 +1,7 @@
 import { DatabaseSync } from 'node:sqlite';
+import { randomUUID } from 'node:crypto';
 
-const SCHEMA_VERSION = 1;
+const SCHEMA_VERSION = 2;
 
 export class GalleryImportRepositoryError extends Error {
   constructor(message: string) {
@@ -53,6 +54,31 @@ export interface GalleryCommittedMediaRecord {
   readonly tagIds?: string[] | undefined;
   readonly sourceCreatedAt?: number | undefined;
   readonly committedAt: number;
+}
+
+export interface GalleryAlbumMetadata {
+  readonly id: string;
+  readonly name: string;
+  readonly description?: string | undefined;
+  readonly coverMediaId?: string | undefined;
+  readonly createdAt?: number | undefined;
+  readonly updatedAt?: number | undefined;
+}
+
+export interface GalleryAlbumRecord extends GalleryAlbumMetadata {
+  readonly mediaIds: readonly string[];
+}
+
+export interface CreateGalleryAlbumInput {
+  readonly id?: string | undefined;
+  readonly name: string;
+  readonly description?: string | undefined;
+}
+
+export interface UpdateGalleryAlbumInput {
+  readonly name?: string | undefined;
+  readonly description?: string | null | undefined;
+  readonly coverMediaId?: string | null | undefined;
 }
 
 export interface GalleryObjectReferenceRecord {
@@ -125,10 +151,30 @@ const expectedColumns = {
     ['rolled_back_at', 'INTEGER', 1, 0],
     ['payload', 'TEXT', 1, 0],
   ],
+  gallery_albums: [
+    ['entry_order', 'INTEGER', 0, 1],
+    ['album_id', 'TEXT', 1, 0],
+    ['name', 'TEXT', 1, 0],
+    ['description', 'TEXT', 0, 0],
+    ['cover_media_id', 'TEXT', 0, 0],
+    ['created_at', 'INTEGER', 0, 0],
+    ['updated_at', 'INTEGER', 0, 0],
+    ['payload', 'TEXT', 1, 0],
+  ],
 } as const;
 
-const assertCompatibleSchema = (database: DatabaseSync): void => {
-  for (const [table, expected] of Object.entries(expectedColumns)) {
+const preAlbumExpectedColumns = {
+  gallery_import_runs: expectedColumns.gallery_import_runs,
+  gallery_committed_media: expectedColumns.gallery_committed_media,
+  gallery_object_references: expectedColumns.gallery_object_references,
+  gallery_rollback_audits: expectedColumns.gallery_rollback_audits,
+} as const;
+
+const assertCompatibleSchema = (
+  database: DatabaseSync,
+  columnsByTable: Record<string, readonly (readonly [string, string, number, number])[]>,
+): void => {
+  for (const [table, expected] of Object.entries(columnsByTable)) {
     const sqlRow = database.prepare(
       "SELECT sql FROM sqlite_schema WHERE type = 'table' AND name = ?",
     ).get(table);
@@ -163,7 +209,7 @@ const initializeDatabase = (database: DatabaseSync): void => {
   if (typeof version !== 'number' || !Number.isInteger(version)) {
     throw publicError('The Gallery import SQLite schema is incompatible.');
   }
-  if (version !== 0 && version !== SCHEMA_VERSION) {
+  if (version !== 0 && version !== 1 && version !== SCHEMA_VERSION) {
     throw publicError('The Gallery import SQLite schema is incompatible.');
   }
 
@@ -242,23 +288,139 @@ const initializeDatabase = (database: DatabaseSync): void => {
       CREATE INDEX IF NOT EXISTS gallery_rollback_audits_run
         ON gallery_rollback_audits (import_run_id);
 
+      CREATE TABLE IF NOT EXISTS gallery_albums (
+        entry_order INTEGER PRIMARY KEY,
+        album_id TEXT NOT NULL,
+        name TEXT NOT NULL,
+        description TEXT,
+        cover_media_id TEXT,
+        created_at INTEGER,
+        updated_at INTEGER,
+        payload TEXT NOT NULL
+      ) STRICT;
+      CREATE UNIQUE INDEX IF NOT EXISTS gallery_albums_id
+        ON gallery_albums (album_id);
+
+      PRAGMA user_version = ${SCHEMA_VERSION};
+      COMMIT;
+    `);
+  } else if (version === 1) {
+    assertCompatibleSchema(database, preAlbumExpectedColumns);
+    database.exec(`
+      BEGIN IMMEDIATE;
+      CREATE TABLE IF NOT EXISTS gallery_albums (
+        entry_order INTEGER PRIMARY KEY,
+        album_id TEXT NOT NULL,
+        name TEXT NOT NULL,
+        description TEXT,
+        cover_media_id TEXT,
+        created_at INTEGER,
+        updated_at INTEGER,
+        payload TEXT NOT NULL
+      ) STRICT;
+      CREATE UNIQUE INDEX IF NOT EXISTS gallery_albums_id
+        ON gallery_albums (album_id);
       PRAGMA user_version = ${SCHEMA_VERSION};
       COMMIT;
     `);
   }
 
-  assertCompatibleSchema(database);
+  assertCompatibleSchema(database, expectedColumns);
 };
 
 export interface SqliteGalleryImportRepositoryTransaction {
   saveRun(run: GalleryImportRunRecord): void;
   updateRunStatus(importRunId: string, status: 'committed' | 'rolled_back'): void;
+  saveAlbums(albums: GalleryAlbumMetadata[]): void;
+  updateAlbumMetadata(album: GalleryAlbumMetadata): void;
   saveMediaList(mediaList: GalleryCommittedMediaRecord[]): void;
+  updateMediaAlbumIds(importRunId: string, mediaId: string, albumIds: string[]): number;
   saveObjectReferences(refs: GalleryObjectReferenceRecord[]): void;
   saveRollbackAudit(audit: GalleryRollbackAuditRecord): void;
   removeMediaByRun(importRunId: string): number;
   removeObjectReferencesByRun(importRunId: string): number;
+  removeAlbumMembership(albumId: string): number;
+  deleteAlbum(albumId: string): void;
 }
+
+const MAX_ALBUM_ID_LENGTH = 256;
+const MAX_ALBUM_NAME_LENGTH = 240;
+const MAX_ALBUM_DESCRIPTION_LENGTH = 4000;
+
+const normalizeAlbumId = (value: string | undefined, allowMissing = false): string | undefined => {
+  if (value === undefined && allowMissing) return undefined;
+  if (typeof value !== 'string') throw publicError('Gallery album ID is invalid.');
+  const normalized = value.trim();
+  if (
+    normalized.length === 0
+    || normalized.length > MAX_ALBUM_ID_LENGTH
+    || normalized.includes('/')
+    || normalized.includes('\\')
+    || normalized.includes('\0')
+    || normalized.includes('..')
+  ) {
+    throw publicError('Gallery album ID is invalid.');
+  }
+  return normalized;
+};
+
+const requireAlbumId = (value: string): string => {
+  const normalized = normalizeAlbumId(value);
+  if (normalized === undefined) throw publicError('Gallery album ID is invalid.');
+  return normalized;
+};
+
+const normalizeAlbumName = (value: string): string => {
+  if (typeof value !== 'string') throw publicError('Gallery album name is invalid.');
+  const normalized = value.trim();
+  if (normalized.length === 0 || normalized.length > MAX_ALBUM_NAME_LENGTH) {
+    throw publicError('Gallery album name is invalid.');
+  }
+  return normalized;
+};
+
+const normalizeAlbumDescription = (value: string | null | undefined): string | undefined => {
+  if (value === null || value === undefined) return undefined;
+  if (typeof value !== 'string' || value.length > MAX_ALBUM_DESCRIPTION_LENGTH) {
+    throw publicError('Gallery album description is invalid.');
+  }
+  const normalized = value.trim();
+  return normalized.length > 0 ? normalized : undefined;
+};
+
+const normalizeTimestamp = (value: number | undefined, label: string): number | undefined => {
+  if (value === undefined) return undefined;
+  if (!Number.isSafeInteger(value) || value < 0) {
+    throw publicError(`Gallery album ${label} is invalid.`);
+  }
+  return value;
+};
+
+const decodeAlbumIds = (value: unknown): string[] => {
+  if (typeof value !== 'string' || value.length === 0) return [];
+  try {
+    const parsed: unknown = JSON.parse(value);
+    if (!Array.isArray(parsed)) return [];
+    const seen = new Set<string>();
+    const result: string[] = [];
+    for (const item of parsed) {
+      if (typeof item !== 'string' || item.length === 0 || seen.has(item)) continue;
+      seen.add(item);
+      result.push(item);
+    }
+    return result;
+  } catch {
+    return [];
+  }
+};
+
+const optionalString = (value: unknown): string | undefined =>
+  typeof value === 'string' && value.length > 0 ? value : undefined;
+
+const optionalNumber = (value: unknown): number | undefined =>
+  typeof value === 'number' && Number.isSafeInteger(value) ? value : undefined;
+
+const serializeAlbumMetadata = (metadata: GalleryAlbumMetadata): string => JSON.stringify(metadata);
 
 export class SqliteGalleryImportRepository {
   readonly #database: DatabaseSync;
@@ -434,6 +596,146 @@ export class SqliteGalleryImportRepository {
     });
   }
 
+  listAlbums(): GalleryAlbumRecord[] {
+    this.#assertOpen();
+    return databaseCall(() => {
+      const mediaIdsByAlbum = this.#albumMediaIdsById();
+      const rows = this.#database.prepare(`
+        SELECT album_id, name, description, cover_media_id, created_at, updated_at
+        FROM gallery_albums
+        ORDER BY CASE WHEN created_at IS NULL THEN 1 ELSE 0 END,
+                 created_at DESC,
+                 entry_order DESC
+      `).all();
+      return rows.map(row => this.#decodeAlbumRow(row, mediaIdsByAlbum));
+    });
+  }
+
+  getAlbum(albumId: string): GalleryAlbumRecord | undefined {
+    this.#assertOpen();
+    const normalizedId = requireAlbumId(albumId);
+    return databaseCall(() => {
+      const row = this.#database.prepare(`
+        SELECT album_id, name, description, cover_media_id, created_at, updated_at
+        FROM gallery_albums
+        WHERE album_id = ?
+        LIMIT 1
+      `).get(normalizedId);
+      if (!row) return undefined;
+      return this.#decodeAlbumRow(row, this.#albumMediaIdsById());
+    });
+  }
+
+  createAlbum(input: CreateGalleryAlbumInput): GalleryAlbumRecord {
+    this.#assertOpen();
+    const id = normalizeAlbumId(input.id, true) ?? randomUUID();
+    const metadata: GalleryAlbumMetadata = {
+      id,
+      name: normalizeAlbumName(input.name),
+      description: normalizeAlbumDescription(input.description),
+      createdAt: Date.now(),
+      updatedAt: Date.now(),
+    };
+    this.transaction(tx => tx.saveAlbums([metadata]));
+    const created = this.getAlbum(id);
+    if (!created) throw publicError('Gallery album could not be created.');
+    return created;
+  }
+
+  renameAlbum(albumId: string, name: string): GalleryAlbumRecord {
+    return this.updateAlbum(albumId, { name });
+  }
+
+  updateAlbum(albumId: string, updates: UpdateGalleryAlbumInput): GalleryAlbumRecord {
+    this.#assertOpen();
+    const normalizedId = requireAlbumId(albumId);
+    const existing = this.getAlbum(normalizedId);
+    if (!existing) throw publicError('Gallery album was not found.');
+
+    const description = Object.hasOwn(updates, 'description')
+      ? normalizeAlbumDescription(updates.description)
+      : existing.description;
+    const coverMediaId = Object.hasOwn(updates, 'coverMediaId')
+      ? normalizeAlbumId(updates.coverMediaId ?? undefined, true)
+      : existing.coverMediaId;
+    if (coverMediaId !== undefined) {
+      const coverMedia = this.findCommittedMediaById(coverMediaId);
+      if (!coverMedia || !(coverMedia.albumIds ?? []).includes(normalizedId)) {
+        throw publicError('Gallery album cover must reference media in the album.');
+      }
+    }
+
+    const metadata: GalleryAlbumMetadata = {
+      id: normalizedId,
+      name: Object.hasOwn(updates, 'name')
+        ? normalizeAlbumName(updates.name ?? '')
+        : existing.name,
+      description,
+      coverMediaId,
+      createdAt: existing.createdAt,
+      updatedAt: Date.now(),
+    };
+    this.transaction(tx => tx.updateAlbumMetadata(metadata));
+    const updated = this.getAlbum(normalizedId);
+    if (!updated) throw publicError('Gallery album could not be updated.');
+    return updated;
+  }
+
+  deleteAlbum(albumId: string): void {
+    this.#assertOpen();
+    const normalizedId = requireAlbumId(albumId);
+    if (!this.getAlbum(normalizedId)) throw publicError('Gallery album was not found.');
+    this.transaction(tx => {
+      tx.removeAlbumMembership(normalizedId);
+      tx.deleteAlbum(normalizedId);
+    });
+  }
+
+  addMediaToAlbum(albumId: string, mediaId: string): GalleryAlbumRecord {
+    this.#assertOpen();
+    const normalizedAlbumId = requireAlbumId(albumId);
+    const normalizedMediaId = requireAlbumId(mediaId);
+    const album = this.getAlbum(normalizedAlbumId);
+    if (!album) throw publicError('Gallery album was not found.');
+    const media = this.findCommittedMediaById(normalizedMediaId);
+    if (!media) throw publicError('Gallery media was not found.');
+    const albumIds = decodeAlbumIds(media.albumIds ? JSON.stringify(media.albumIds) : undefined);
+    if (!albumIds.includes(normalizedAlbumId)) {
+      albumIds.push(normalizedAlbumId);
+      this.transaction(tx => tx.updateMediaAlbumIds(media.importRunId, media.mediaId, albumIds));
+    }
+    const updated = this.getAlbum(normalizedAlbumId);
+    if (!updated) throw publicError('Gallery album was not found.');
+    return updated;
+  }
+
+  removeMediaFromAlbum(albumId: string, mediaId: string): GalleryAlbumRecord {
+    this.#assertOpen();
+    const normalizedAlbumId = requireAlbumId(albumId);
+    const normalizedMediaId = requireAlbumId(mediaId);
+    const album = this.getAlbum(normalizedAlbumId);
+    if (!album) throw publicError('Gallery album was not found.');
+    const media = this.findCommittedMediaById(normalizedMediaId);
+    if (!media) throw publicError('Gallery media was not found.');
+    const albumIds = decodeAlbumIds(media.albumIds ? JSON.stringify(media.albumIds) : undefined)
+      .filter(id => id !== normalizedAlbumId);
+    this.transaction(tx => {
+      tx.updateMediaAlbumIds(media.importRunId, media.mediaId, albumIds);
+      if (album.coverMediaId === normalizedMediaId) {
+        tx.updateAlbumMetadata({
+          id: album.id,
+          name: album.name,
+          description: album.description,
+          createdAt: album.createdAt,
+          updatedAt: Date.now(),
+        });
+      }
+    });
+    const updated = this.getAlbum(normalizedAlbumId);
+    if (!updated) throw publicError('Gallery album was not found.');
+    return updated;
+  }
+
   listObjectReferencesByRun(importRunId: string): GalleryObjectReferenceRecord[] {
     this.#assertOpen();
     return databaseCall(() => {
@@ -489,6 +791,55 @@ export class SqliteGalleryImportRepository {
         rolledBackAt: row.rolled_back_at as number,
       };
     });
+  }
+
+  #albumMediaIdsById(): Map<string, string[]> {
+    const result = new Map<string, string[]>();
+    const rows = this.#database.prepare(`
+      SELECT media.media_id, media.album_ids_json
+      FROM gallery_committed_media media
+      JOIN gallery_import_runs run ON run.import_run_id = media.import_run_id
+      WHERE run.status = 'committed'
+      ORDER BY media.entry_order ASC
+    `).all();
+    for (const row of rows) {
+      const mediaId = typeof row.media_id === 'string' ? row.media_id : undefined;
+      if (!mediaId) continue;
+      for (const albumId of decodeAlbumIds(row.album_ids_json)) {
+        const mediaIds = result.get(albumId) ?? [];
+        if (!mediaIds.includes(mediaId)) mediaIds.push(mediaId);
+        result.set(albumId, mediaIds);
+      }
+    }
+    return result;
+  }
+
+  #decodeAlbumRow(
+    row: Record<string, unknown>,
+    mediaIdsByAlbum: Map<string, string[]>,
+  ): GalleryAlbumRecord {
+    const metadata: GalleryAlbumMetadata = {
+      id: row.album_id as string,
+      name: row.name as string,
+      description: optionalString(row.description),
+      coverMediaId: optionalString(row.cover_media_id),
+      createdAt: optionalNumber(row.created_at),
+      updatedAt: optionalNumber(row.updated_at),
+    };
+    return {
+      ...metadata,
+      mediaIds: Object.freeze([...(mediaIdsByAlbum.get(metadata.id) ?? [])]),
+    };
+  }
+
+  #mediaReferencesAlbum(mediaId: string, albumId: string): boolean {
+    const rows = this.#database.prepare(`
+      SELECT media.album_ids_json
+      FROM gallery_committed_media media
+      JOIN gallery_import_runs run ON run.import_run_id = media.import_run_id
+      WHERE run.status = 'committed' AND media.media_id = ?
+    `).all(mediaId);
+    return rows.some(row => decodeAlbumIds(row.album_ids_json).includes(albumId));
   }
 
   #assertOpen(): void {
@@ -581,6 +932,110 @@ export class SqliteGalleryImportRepository {
           WHERE import_run_id = ?
         `).run(status, importRunId);
       }),
+      saveAlbums: albums => databaseCall(() => {
+        const select = this.#database.prepare(`
+          SELECT album_id, name, description, cover_media_id, created_at, updated_at
+          FROM gallery_albums
+          WHERE album_id = ?
+          LIMIT 1
+        `);
+        const insert = this.#database.prepare(`
+          INSERT INTO gallery_albums (
+            album_id, name, description, cover_media_id, created_at, updated_at, payload
+          ) VALUES (?, ?, ?, ?, ?, ?, ?)
+        `);
+        const update = this.#database.prepare(`
+          UPDATE gallery_albums
+          SET name = ?, description = ?, cover_media_id = ?, created_at = ?, updated_at = ?, payload = ?
+          WHERE album_id = ?
+        `);
+
+        for (const input of albums) {
+          const id = requireAlbumId(input.id);
+          const name = normalizeAlbumName(input.name);
+          const description = normalizeAlbumDescription(input.description);
+          const incomingCoverMediaId = normalizeAlbumId(input.coverMediaId, true);
+          const createdAt = normalizeTimestamp(input.createdAt, 'createdAt');
+          const updatedAt = normalizeTimestamp(input.updatedAt, 'updatedAt');
+          const existing = select.get(id);
+
+          if (!existing) {
+            const coverMediaId = incomingCoverMediaId !== undefined
+              && this.#mediaReferencesAlbum(incomingCoverMediaId, id)
+              ? incomingCoverMediaId
+              : undefined;
+            const metadata: GalleryAlbumMetadata = {
+              id,
+              name,
+              description,
+              coverMediaId,
+              createdAt,
+              updatedAt,
+            };
+            insert.run(
+              id,
+              name,
+              description ?? null,
+              coverMediaId ?? null,
+              createdAt ?? null,
+              updatedAt ?? null,
+              serializeAlbumMetadata(metadata),
+            );
+            continue;
+          }
+
+          const existingName = existing.name as string;
+          if (existingName !== name) {
+            throw publicError('Conflicting Gallery album identity metadata.');
+          }
+          const existingDescription = optionalString(existing.description);
+          const existingCoverMediaId = optionalString(existing.cover_media_id);
+          const existingCreatedAt = optionalNumber(existing.created_at);
+          const existingUpdatedAt = optionalNumber(existing.updated_at);
+          const coverMediaId = incomingCoverMediaId !== undefined
+            ? (this.#mediaReferencesAlbum(incomingCoverMediaId, id) ? incomingCoverMediaId : existingCoverMediaId)
+            : existingCoverMediaId;
+          const metadata: GalleryAlbumMetadata = {
+            id,
+            name,
+            description: description ?? existingDescription,
+            coverMediaId,
+            createdAt: createdAt ?? existingCreatedAt,
+            updatedAt: updatedAt ?? existingUpdatedAt,
+          };
+          update.run(
+            metadata.name,
+            metadata.description ?? null,
+            metadata.coverMediaId ?? null,
+            metadata.createdAt ?? null,
+            metadata.updatedAt ?? null,
+            serializeAlbumMetadata(metadata),
+            id,
+          );
+        }
+      }),
+      updateAlbumMetadata: album => databaseCall(() => {
+        const id = requireAlbumId(album.id);
+        const name = normalizeAlbumName(album.name);
+        const description = normalizeAlbumDescription(album.description);
+        const coverMediaId = normalizeAlbumId(album.coverMediaId, true);
+        const createdAt = normalizeTimestamp(album.createdAt, 'createdAt');
+        const updatedAt = normalizeTimestamp(album.updatedAt, 'updatedAt');
+        const result = this.#database.prepare(`
+          UPDATE gallery_albums
+          SET name = ?, description = ?, cover_media_id = ?, created_at = ?, updated_at = ?, payload = ?
+          WHERE album_id = ?
+        `).run(
+          name,
+          description ?? null,
+          coverMediaId ?? null,
+          createdAt ?? null,
+          updatedAt ?? null,
+          serializeAlbumMetadata({ id, name, description, coverMediaId, createdAt, updatedAt }),
+          id,
+        );
+        if (Number(result.changes) !== 1) throw publicError('Gallery album was not found.');
+      }),
       saveMediaList: mediaList => databaseCall(() => {
         if (mediaList.length === 0) return;
         const stmt = this.#database.prepare(`
@@ -605,6 +1060,21 @@ export class SqliteGalleryImportRepository {
             JSON.stringify(item),
           );
         }
+      }),
+      updateMediaAlbumIds: (importRunId, mediaId, albumIds) => databaseCall(() => {
+        const normalizedIds = Array.from(new Set(albumIds.filter(id => typeof id === 'string' && id.length > 0)));
+        const result = this.#database.prepare(`
+          UPDATE gallery_committed_media
+          SET album_ids_json = ?, payload = json_set(payload, '$.albumIds', json(?))
+          WHERE import_run_id = ? AND media_id = ?
+        `).run(
+          normalizedIds.length > 0 ? JSON.stringify(normalizedIds) : null,
+          JSON.stringify(normalizedIds),
+          importRunId,
+          mediaId,
+        );
+        if (Number(result.changes) !== 1) throw publicError('Gallery media was not found.');
+        return Number(result.changes);
       }),
       saveObjectReferences: refs => databaseCall(() => {
         if (refs.length === 0) return;
@@ -650,6 +1120,36 @@ export class SqliteGalleryImportRepository {
           DELETE FROM gallery_object_references WHERE import_run_id = ?
         `).run(importRunId);
         return Number(res.changes);
+      }),
+      removeAlbumMembership: albumId => databaseCall(() => {
+        const rows = this.#database.prepare(`
+          SELECT entry_order, album_ids_json
+          FROM gallery_committed_media
+          WHERE album_ids_json IS NOT NULL
+        `).all();
+        const update = this.#database.prepare(`
+          UPDATE gallery_committed_media
+          SET album_ids_json = ?, payload = json_set(payload, '$.albumIds', json(?))
+          WHERE entry_order = ?
+        `);
+        let changed = 0;
+        for (const row of rows) {
+          const nextIds = decodeAlbumIds(row.album_ids_json).filter(id => id !== albumId);
+          if (nextIds.length === decodeAlbumIds(row.album_ids_json).length) continue;
+          update.run(
+            nextIds.length > 0 ? JSON.stringify(nextIds) : null,
+            JSON.stringify(nextIds),
+            Number(row.entry_order),
+          );
+          changed++;
+        }
+        return changed;
+      }),
+      deleteAlbum: albumId => databaseCall(() => {
+        const result = this.#database.prepare(`
+          DELETE FROM gallery_albums WHERE album_id = ?
+        `).run(albumId);
+        if (Number(result.changes) !== 1) throw publicError('Gallery album was not found.');
       }),
     };
   }

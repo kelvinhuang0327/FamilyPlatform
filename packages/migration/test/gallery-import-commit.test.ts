@@ -46,6 +46,70 @@ describe('Gallery Import Commit Workflow', () => {
     }
   });
 
+  it('commits durable album metadata, source photo membership, covers, and album-only records', () => {
+    const tmpDir = path.join('/private/tmp', `fp2-b047-test-album-commit-${Date.now()}`);
+    fs.mkdirSync(tmpDir, { recursive: true });
+    const dbPath = path.join(tmpDir, 'ledger.sqlite');
+    const objectRoot = path.join(tmpDir, 'objects');
+
+    try {
+      const source = structuredClone(syntheticGalleryBackupV2);
+      source.domains.gallery.albums = [
+        {
+          id: 'album-rich-metadata',
+          name: 'Rich Metadata Album',
+          description: 'Preserved from the source backup.',
+          coverPhotoId: 'photo-valid-png-1',
+          photoIds: ['photo-valid-png-1', 'photo-valid-jpeg-2'],
+          createdAt: 1_784_764_700_000,
+          updatedAt: 1_784_764_800_000,
+        },
+        {
+          id: 'album-no-media',
+          name: 'Imported Empty Album',
+          description: 'The entity is durable even without a media member.',
+        },
+      ];
+
+      const result = executeGalleryImportCommit({
+        inputBackup: source,
+        databaseFilePath: dbPath,
+        objectRootPath: objectRoot,
+      });
+
+      assert.equal(result.committedAlbumCount, 2);
+      const repository = new SqliteGalleryImportRepository(dbPath);
+      try {
+        const rich = repository.getAlbum('album-rich-metadata');
+        assert.ok(rich);
+        assert.equal(rich.name, 'Rich Metadata Album');
+        assert.equal(rich.description, 'Preserved from the source backup.');
+        assert.equal(rich.coverMediaId, 'photo-valid-png-1');
+        assert.deepEqual(rich.mediaIds, ['photo-valid-png-1', 'photo-valid-jpeg-2']);
+        assert.equal(rich.createdAt, 1_784_764_700_000);
+        assert.equal(rich.updatedAt, 1_784_764_800_000);
+
+        const empty = repository.getAlbum('album-no-media');
+        assert.ok(empty);
+        assert.deepEqual(empty.mediaIds, []);
+        assert.equal(repository.listCommittedMedia().find(item => item.mediaId === 'photo-valid-jpeg-2')?.albumIds?.includes('album-rich-metadata'), true);
+
+        const replay = executeGalleryImportCommit({
+          inputBackup: source,
+          databaseFilePath: dbPath,
+          objectRootPath: objectRoot,
+        });
+        assert.equal(replay.isIdempotentReplay, true);
+        assert.equal(replay.committedAlbumCount, 2);
+        assert.equal(replay.committedAlbums?.find(album => album.id === 'album-rich-metadata')?.coverMediaId, 'photo-valid-png-1');
+      } finally {
+        repository.close();
+      }
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
   it('computes deterministic import identity for same source & scope', () => {
     const runId1 = deriveGalleryImportRunId('hash123', 'scopeA', ['shaA', 'shaB']);
     const runId2 = deriveGalleryImportRunId('hash123', 'scopeA', ['shaA', 'shaB']);

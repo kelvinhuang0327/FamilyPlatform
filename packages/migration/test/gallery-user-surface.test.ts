@@ -15,6 +15,7 @@ const ONE_BY_ONE_PNG = Buffer.from(
   'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=',
   'base64',
 );
+const SECOND_MEDIA_BYTES = Buffer.from('fp2-b047-second-canonical-media');
 
 const galleryBackup = () => {
   const sha256 = createHash('sha256').update(ONE_BY_ONE_PNG).digest('hex');
@@ -25,7 +26,15 @@ const galleryBackup = () => {
     includedDomains: ['gallery'],
     domains: {
       gallery: {
-        albums: [{ id: 'album-b046', name: 'B046 Synthetic Album' }],
+        albums: [{
+          id: 'album-b046',
+          name: 'B046 Synthetic Album',
+          description: 'Migrated B046 album metadata.',
+          coverPhotoId: 'media-b046-png',
+          photoIds: ['media-b046-png'],
+          createdAt: 1_784_764_700_000,
+          updatedAt: 1_784_764_800_000,
+        }],
         tags: [{ id: 'tag-b046', name: 'B046 Synthetic Tag' }],
         photos: [{
           id: 'media-b046-png',
@@ -43,6 +52,23 @@ const galleryBackup = () => {
   };
 };
 
+const galleryBackupWithTwoMedia = () => {
+  const source = galleryBackup();
+  const sha256 = createHash('sha256').update(SECOND_MEDIA_BYTES).digest('hex');
+  source.domains.gallery.photos.push({
+    id: 'media-b046-second',
+    mimeType: 'image/png',
+    byteLength: SECOND_MEDIA_BYTES.byteLength,
+    sha256,
+    data: SECOND_MEDIA_BYTES.toString('base64'),
+    filePath: 'synthetic/second-photo.png',
+    albumIds: [],
+    tagIds: [],
+    createdAt: 1_784_764_800_500,
+  });
+  return source;
+};
+
 const postJson = (baseUrl: string, route: string, payload: unknown): Promise<Response> => fetch(
   `${baseUrl}${route}`,
   {
@@ -51,6 +77,27 @@ const postJson = (baseUrl: string, route: string, payload: unknown): Promise<Res
     body: JSON.stringify(payload),
   },
 );
+
+const requestJson = async (
+  baseUrl: string,
+  route: string,
+  method: string,
+  payload?: unknown,
+): Promise<{ response: Response; body: any }> => {
+  const request: RequestInit = { method };
+  if (payload !== undefined) {
+    request.headers = { 'content-type': 'application/json' };
+    request.body = JSON.stringify(payload);
+  }
+  const response = await fetch(`${baseUrl}${route}`, request);
+  let body: any;
+  try {
+    body = await response.json();
+  } catch {
+    body = undefined;
+  }
+  return { response, body };
+};
 
 const createServerFixture = async () => {
   const directory = fs.mkdtempSync(path.join(runtimeRoot, 'fp2-b046-gallery-surface-'));
@@ -93,6 +140,15 @@ test('Gallery vertical slice is empty, preview-only, explicit-commit, replayable
     assert.equal(fs.existsSync(fixture.databaseFilePath), false);
     assert.equal(fs.existsSync(fixture.objectRootPath), false);
 
+    const missingAlbumDelete = await requestJson(fixture.server.baseUrl!, '/gallery/albums/missing', 'DELETE');
+    assert.equal(missingAlbumDelete.response.status, 404);
+    const missingAlbumPatch = await requestJson(fixture.server.baseUrl!, '/gallery/albums/missing', 'PATCH', { name: 'Still Missing' });
+    assert.equal(missingAlbumPatch.response.status, 404);
+    const missingAlbumMediaAdd = await requestJson(fixture.server.baseUrl!, '/gallery/albums/missing/media', 'POST', { mediaId: 'missing-media' });
+    assert.equal(missingAlbumMediaAdd.response.status, 404);
+    assert.equal(fs.existsSync(fixture.databaseFilePath), false);
+    assert.equal(fs.existsSync(fixture.objectRootPath), false);
+
     const previewResponse = await postJson(fixture.server.baseUrl!, '/gallery/preview', { backup: source });
     const previewBody = await previewResponse.json() as {
       ok: boolean;
@@ -128,6 +184,7 @@ test('Gallery vertical slice is empty, preview-only, explicit-commit, replayable
       ok: boolean;
       data: {
         committedMediaCount: number;
+        committedAlbumCount: number;
         uniqueObjectCount: number;
         deduplicatedRefCount: number;
         isIdempotentReplay: boolean;
@@ -136,6 +193,7 @@ test('Gallery vertical slice is empty, preview-only, explicit-commit, replayable
     assert.equal(commitResponse.status, 200);
     assert.equal(commitBody.ok, true);
     assert.equal(commitBody.data.committedMediaCount, 1);
+    assert.equal(commitBody.data.committedAlbumCount, 1);
     assert.equal(commitBody.data.uniqueObjectCount, 1);
     assert.equal(commitBody.data.isIdempotentReplay, false);
     assert.equal(fs.existsSync(fixture.databaseFilePath), true);
@@ -147,6 +205,7 @@ test('Gallery vertical slice is empty, preview-only, explicit-commit, replayable
     assert.match(galleryPage, /data-testid="gallery-import-success"/);
     assert.match(galleryPage, /data-testid="gallery-grid"/);
     assert.match(galleryPage, /photo\.png/);
+    assert.match(galleryPage, /B046 Synthetic Album/);
     assert.doesNotMatch(galleryPage, /synthetic\/family-photo\.png/);
     assert.doesNotMatch(galleryPage, /gallery\.sqlite|objectRelativeKey|sourceBackupHash/);
 
@@ -204,6 +263,120 @@ test('Gallery vertical slice is empty, preview-only, explicit-commit, replayable
   }
 });
 
+test('Gallery albums support import, CRUD, membership, restart persistence, and media preservation', async () => {
+  const fixture = await createServerFixture();
+  const source = galleryBackupWithTwoMedia();
+  const albumId = 'album-created-b047';
+  let serverToStop = fixture.server;
+
+  try {
+    const previewResponse = await postJson(fixture.server.baseUrl!, '/gallery/preview', { backup: source });
+    const previewBody = await previewResponse.json() as {
+      ok: boolean;
+      data: { albumCount: number; previewToken: string; commitReady: boolean };
+    };
+    assert.equal(previewResponse.status, 200);
+    assert.equal(previewBody.ok, true);
+    assert.equal(previewBody.data.albumCount, 1);
+    assert.equal(previewBody.data.commitReady, true);
+
+    const commitResponse = await postJson(fixture.server.baseUrl!, '/gallery/commit', {
+      previewToken: previewBody.data.previewToken,
+    });
+    const commitBody = await commitResponse.json() as {
+      ok: boolean;
+      data: { committedMediaCount: number; committedAlbumCount: number };
+    };
+    assert.equal(commitResponse.status, 200);
+    assert.equal(commitBody.ok, true);
+    assert.equal(commitBody.data.committedMediaCount, 2);
+    assert.equal(commitBody.data.committedAlbumCount, 1);
+
+    const importedAlbumPage = await (await fetch(`${fixture.server.baseUrl}/gallery/albums/album-b046`)).text();
+    assert.match(importedAlbumPage, /B046 Synthetic Album/);
+    assert.match(importedAlbumPage, /Migrated B046 album metadata/);
+    assert.match(importedAlbumPage, /data-testid="gallery-album-cover"/);
+
+    const created = await requestJson(fixture.server.baseUrl!, '/gallery/albums', 'POST', {
+      id: albumId,
+      name: 'B047 Working Album',
+      description: 'Created through the canonical surface.',
+    });
+    assert.equal(created.response.status, 201);
+    assert.equal(created.body.ok, true);
+    assert.equal(created.body.data.album.id, albumId);
+
+    const firstAdd = await requestJson(fixture.server.baseUrl!, `/gallery/albums/${albumId}/media`, 'POST', {
+      mediaId: 'media-b046-png',
+    });
+    assert.equal(firstAdd.response.status, 200);
+    assert.deepEqual(firstAdd.body.data.album.mediaIds, ['media-b046-png']);
+    const duplicateAdd = await requestJson(fixture.server.baseUrl!, `/gallery/albums/${albumId}/media`, 'POST', {
+      mediaId: 'media-b046-png',
+    });
+    assert.equal(duplicateAdd.response.status, 200);
+    assert.deepEqual(duplicateAdd.body.data.album.mediaIds, ['media-b046-png']);
+
+    const secondAdd = await requestJson(fixture.server.baseUrl!, `/gallery/albums/${albumId}/media`, 'POST', {
+      mediaId: 'media-b046-second',
+    });
+    assert.equal(secondAdd.response.status, 200);
+    assert.deepEqual(secondAdd.body.data.album.mediaIds, ['media-b046-png', 'media-b046-second']);
+
+    const renamed = await requestJson(fixture.server.baseUrl!, `/gallery/albums/${albumId}`, 'PATCH', {
+      name: 'B047 Renamed Album',
+      description: 'Renamed and persisted.',
+    });
+    assert.equal(renamed.response.status, 200);
+    assert.equal(renamed.body.data.album.name, 'B047 Renamed Album');
+    assert.equal(renamed.body.data.album.description, 'Renamed and persisted.');
+
+    const covered = await requestJson(fixture.server.baseUrl!, `/gallery/albums/${albumId}`, 'PATCH', {
+      coverMediaId: 'media-b046-second',
+    });
+    assert.equal(covered.response.status, 200);
+    assert.equal(covered.body.data.album.coverMediaId, 'media-b046-second');
+    const albumPage = await (await fetch(`${fixture.server.baseUrl}/gallery/albums/${albumId}`)).text();
+    assert.match(albumPage, /B047 Renamed Album/);
+    assert.match(albumPage, /data-testid="gallery-album-cover"/);
+    assert.match(albumPage, /media-b046-second/);
+
+    const removed = await requestJson(fixture.server.baseUrl!, `/gallery/albums/${albumId}/media/media-b046-second`, 'DELETE');
+    assert.equal(removed.response.status, 200);
+    assert.deepEqual(removed.body.data.album.mediaIds, ['media-b046-png']);
+    assert.equal(removed.body.data.album.coverMediaId, undefined);
+    const removedMediaViewer = await fetch(`${fixture.server.baseUrl}/gallery/media/media-b046-second`);
+    assert.equal(removedMediaViewer.status, 200);
+    const removedMediaContent = await fetch(`${fixture.server.baseUrl}/gallery/media/media-b046-second/content`);
+    assert.equal(removedMediaContent.status, 200);
+    assert.deepEqual(Buffer.from(await removedMediaContent.arrayBuffer()), SECOND_MEDIA_BYTES);
+
+    await fixture.server.stop();
+    const restarted = createOutcomeLabServer({
+      port: 0,
+      galleryDatabaseFilePath: fixture.databaseFilePath,
+      galleryObjectRootPath: fixture.objectRootPath,
+      galleryScopeId: 'trusted-b046-scope',
+    });
+    await restarted.start();
+    serverToStop = restarted;
+    const afterRestartPage = await (await fetch(`${restarted.baseUrl}/gallery/albums/${albumId}`)).text();
+    assert.match(afterRestartPage, /B047 Renamed Album/);
+    assert.match(afterRestartPage, /data-testid="gallery-album-media-grid"/);
+    assert.match(afterRestartPage, /data-testid="gallery-album-available-media" data-media-id="media-b046-second"/);
+
+    const deleted = await requestJson(restarted.baseUrl!, `/gallery/albums/${albumId}`, 'DELETE');
+    assert.equal(deleted.response.status, 200);
+    const mainAfterDelete = await (await fetch(`${restarted.baseUrl}/gallery`)).text();
+    assert.doesNotMatch(mainAfterDelete, /B047 Renamed Album/);
+    assert.match(mainAfterDelete, /data-testid="gallery-media-count">2 items/);
+    assert.equal((await fetch(`${restarted.baseUrl}/gallery/media/media-b046-png`)).status, 200);
+    assert.equal((await fetch(`${restarted.baseUrl}/gallery/media/media-b046-second`)).status, 200);
+  } finally {
+    await serverToStop.stop();
+  }
+});
+
 test('Gallery rejects unsafe source references and protects canonical binary access', async () => {
   const fixture = await createServerFixture();
   try {
@@ -216,7 +389,7 @@ test('Gallery rejects unsafe source references and protects canonical binary acc
     };
     assert.equal(previewResponse.status, 200);
     assert.equal(previewBody.ok, true);
-    assert.equal(previewBody.data.commitReady, false);
+    assert.equal(previewBody.data.commitReady, true);
     assert.equal(previewBody.data.rejectedMediaCount, 1);
     assert.equal(fs.existsSync(fixture.databaseFilePath), false);
 

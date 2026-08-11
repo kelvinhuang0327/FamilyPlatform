@@ -7,9 +7,12 @@ import {
   SqliteGalleryImportRepository,
   GalleryImportRepositoryError,
 } from '../src/gallery-migration/repository.js';
+import { executeGalleryImportCommit } from '../src/gallery-migration/commit.js';
+import { syntheticGalleryBackupV2 } from './fixtures/synthetic-gallery-backup-v2.js';
+import { computeObjectRelativeKey } from '../src/gallery-migration/storage.js';
 
 describe('Gallery Import SQLite Repository', () => {
-  it('transactionally initializes STRICT schema with user_version = 1', () => {
+  it('transactionally initializes STRICT schema with user_version = 2', () => {
     const tmpDir = path.join('/private/tmp', `fp2-b020-test-repo-${Date.now()}`);
     fs.mkdirSync(tmpDir, { recursive: true });
     const dbPath = path.join(tmpDir, 'test.sqlite');
@@ -20,9 +23,9 @@ describe('Gallery Import SQLite Repository', () => {
 
       const db = new DatabaseSync(dbPath);
       const versionRow = db.prepare('PRAGMA user_version').get();
-      assert.equal(versionRow?.user_version, 1);
+      assert.equal(versionRow?.user_version, 2);
 
-      const tables = ['gallery_import_runs', 'gallery_committed_media', 'gallery_object_references', 'gallery_rollback_audits'];
+      const tables = ['gallery_import_runs', 'gallery_committed_media', 'gallery_object_references', 'gallery_rollback_audits', 'gallery_albums'];
       for (const table of tables) {
         const schemaRow = db.prepare("SELECT sql FROM sqlite_schema WHERE type = 'table' AND name = ?").get(table);
         assert.equal(typeof schemaRow?.sql, 'string');
@@ -100,6 +103,49 @@ describe('Gallery Import SQLite Repository', () => {
       const content = fs.readFileSync(dbPath);
       // No raw binary image headers or raw photo data stored directly in tables
       assert.equal(content.includes(Buffer.from('synthetic-image-payload-valid-png-1')), false);
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it('upgrades a pre-album schema without fabricating metadata or losing media and objects', () => {
+    const tmpDir = path.join('/private/tmp', `fp2-b047-test-repo-upgrade-${Date.now()}`);
+    fs.mkdirSync(tmpDir, { recursive: true });
+    const dbPath = path.join(tmpDir, 'test.sqlite');
+    const objectRootPath = path.join(tmpDir, 'objects');
+
+    try {
+      const committed = executeGalleryImportCommit({
+        inputBackup: syntheticGalleryBackupV2,
+        databaseFilePath: dbPath,
+        objectRootPath,
+      });
+      const beforeUpgradeRepository = new SqliteGalleryImportRepository(dbPath);
+      const mediaBeforeUpgrade = beforeUpgradeRepository.listCommittedMedia();
+      const objectReference = beforeUpgradeRepository.listObjectReferencesByRun(committed.importRunId)[0];
+      assert.ok(objectReference);
+      beforeUpgradeRepository.close();
+
+      const preAlbumDatabase = new DatabaseSync(dbPath);
+      preAlbumDatabase.exec('DROP TABLE gallery_albums; PRAGMA user_version = 1;');
+      preAlbumDatabase.close();
+
+      const upgradedRepository = new SqliteGalleryImportRepository(dbPath);
+      assert.deepEqual(upgradedRepository.listCommittedMedia(), mediaBeforeUpgrade);
+      assert.deepEqual(upgradedRepository.listAlbums(), []);
+      upgradedRepository.close();
+
+      const upgradedDatabase = new DatabaseSync(dbPath);
+      assert.equal(upgradedDatabase.prepare('PRAGMA user_version').get()?.user_version, 2);
+      const albumSchema = upgradedDatabase.prepare(
+        "SELECT sql FROM sqlite_schema WHERE type = 'table' AND name = 'gallery_albums'",
+      ).get();
+      assert.equal(typeof albumSchema?.sql, 'string');
+      assert.equal((albumSchema?.sql as string).toUpperCase().includes('STRICT'), true);
+      upgradedDatabase.close();
+
+      assert.equal(fs.existsSync(path.join(objectRootPath, computeObjectRelativeKey(objectReference.contentSha256))), true);
+      assert.equal(mediaBeforeUpgrade.some(media => media.albumIds?.includes('album-synthetic-vacation')), true);
     } finally {
       fs.rmSync(tmpDir, { recursive: true, force: true });
     }

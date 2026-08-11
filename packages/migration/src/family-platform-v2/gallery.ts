@@ -7,6 +7,11 @@ import {
 export interface GalleryAlbumV2 {
   id: string;
   name: string;
+  description?: string;
+  coverPhotoId?: string;
+  photoIds?: string[];
+  createdAt?: number;
+  updatedAt?: number;
   [key: string]: unknown;
 }
 

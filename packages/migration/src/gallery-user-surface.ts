@@ -15,6 +15,7 @@ import {
 } from './gallery-migration/preview.js';
 import {
   SqliteGalleryImportRepository,
+  type GalleryAlbumRecord,
   type GalleryCommittedMediaRecord,
 } from './gallery-migration/repository.js';
 import {
@@ -25,8 +26,10 @@ import {
 export const GALLERY_USER_SURFACE_PATH = '/gallery';
 export const GALLERY_PREVIEW_PATH = `${GALLERY_USER_SURFACE_PATH}/preview`;
 export const GALLERY_COMMIT_PATH = `${GALLERY_USER_SURFACE_PATH}/commit`;
+export const GALLERY_ALBUMS_PATH = `${GALLERY_USER_SURFACE_PATH}/albums`;
 
 const GALLERY_MEDIA_PATH_PREFIX = `${GALLERY_USER_SURFACE_PATH}/media/`;
+const GALLERY_ALBUM_PATH_PREFIX = `${GALLERY_ALBUMS_PATH}/`;
 const MAX_IMPORT_BODY_BYTES = 2 * 1024 * 1024;
 const MAX_MEDIA_ID_LENGTH = 256;
 
@@ -36,7 +39,11 @@ interface GalleryPreviewSession {
 }
 
 type GalleryPageState =
-  | { readonly status: 'success'; readonly media: readonly GalleryCommittedMediaRecord[] }
+  | {
+      readonly status: 'success';
+      readonly media: readonly GalleryCommittedMediaRecord[];
+      readonly albums: readonly GalleryAlbumRecord[];
+    }
   | { readonly status: 'error'; readonly message: string };
 
 type GalleryMediaPageState =
@@ -64,6 +71,7 @@ interface GalleryCommitResponse {
   readonly committedMediaCount: number;
   readonly uniqueObjectCount: number;
   readonly deduplicatedRefCount: number;
+  readonly committedAlbumCount?: number | undefined;
   readonly isIdempotentReplay: boolean;
 }
 
@@ -181,6 +189,9 @@ const mediaPagePath = (mediaId: string): string =>
 
 const mediaContentPath = (mediaId: string): string => `${mediaPagePath(mediaId)}/content`;
 
+const albumPagePath = (albumId: string): string =>
+  `${GALLERY_ALBUM_PATH_PREFIX}${encodeURIComponent(albumId)}`;
+
 const safeMediaIdFromPath = (rawId: string): string | undefined => {
   try {
     const mediaId = decodeURIComponent(rawId);
@@ -200,11 +211,40 @@ const safeMediaIdFromPath = (rawId: string): string | undefined => {
   }
 };
 
+const safeAlbumIdFromPath = (rawId: string): string | undefined => {
+  try {
+    const albumId = decodeURIComponent(rawId);
+    if (
+      albumId.length === 0
+      || albumId.length > MAX_MEDIA_ID_LENGTH
+      || albumId.includes('/')
+      || albumId.includes('\\')
+      || albumId.includes('\0')
+      || albumId.includes('..')
+    ) {
+      return undefined;
+    }
+    return albumId;
+  } catch {
+    return undefined;
+  }
+};
+
 const listCanonicalMedia = (databaseFilePath: string): GalleryCommittedMediaRecord[] => {
   if (!fs.existsSync(databaseFilePath)) return [];
   const repository = new SqliteGalleryImportRepository(databaseFilePath);
   try {
     return repository.listCommittedMedia();
+  } finally {
+    repository.close();
+  }
+};
+
+const listCanonicalAlbums = (databaseFilePath: string): GalleryAlbumRecord[] => {
+  if (!fs.existsSync(databaseFilePath)) return [];
+  const repository = new SqliteGalleryImportRepository(databaseFilePath);
+  try {
+    return repository.listAlbums();
   } finally {
     repository.close();
   }
@@ -218,6 +258,19 @@ const findCanonicalMedia = (
   const repository = new SqliteGalleryImportRepository(databaseFilePath);
   try {
     return repository.findCommittedMediaById(mediaId);
+  } finally {
+    repository.close();
+  }
+};
+
+const findCanonicalAlbum = (
+  databaseFilePath: string,
+  albumId: string,
+): GalleryAlbumRecord | undefined => {
+  if (!fs.existsSync(databaseFilePath)) return undefined;
+  const repository = new SqliteGalleryImportRepository(databaseFilePath);
+  try {
+    return repository.getAlbum(albumId);
   } finally {
     repository.close();
   }
@@ -262,13 +315,14 @@ const safePreviewResponse = (preview: GalleryMigrationPreviewResult): GalleryPre
     unresolvedAlbumRefCount: preview.unresolvedAlbumRefCount,
     unresolvedTagRefCount: preview.unresolvedTagRefCount,
     warningCount,
-    commitReady: preview.status === 'success' && preview.acceptedCount > 0,
+    commitReady: preview.status === 'success' && (preview.acceptedCount > 0 || preview.albumCount > 0),
   };
 };
 
 const safeCommitResponse = (result: GalleryImportCommitResult): GalleryCommitResponse => ({
   status: result.status,
   committedMediaCount: result.committedMediaCount,
+  committedAlbumCount: result.committedAlbumCount,
   uniqueObjectCount: result.uniqueObjectCount,
   deduplicatedRefCount: result.deduplicatedRefCount,
   isIdempotentReplay: result.isIdempotentReplay,
@@ -289,6 +343,48 @@ ${media.map(item => {
 }).join('\n')}
       </div>`;
 };
+
+const renderAlbumCards = (albums: readonly GalleryAlbumRecord[]): string => {
+  if (albums.length === 0) {
+    return '<p class="empty-state" data-testid="gallery-albums-empty">No Albums have been created yet.</p>';
+  }
+  return `<div class="album-grid" data-testid="gallery-album-grid">
+${albums.map(album => `        <a class="album-card" href="${escapeHtml(albumPagePath(album.id))}" data-testid="gallery-album-card" data-album-id="${escapeHtml(album.id)}">
+          <span class="album-card-icon" aria-hidden="true">▣</span><span class="album-card-copy"><strong>${escapeHtml(album.name)}</strong><span>${album.mediaIds.length} media item${album.mediaIds.length === 1 ? '' : 's'}</span>${album.description ? `<span>${escapeHtml(album.description)}</span>` : ''}</span>
+        </a>`).join('\n')}
+      </div>`;
+};
+
+const renderAlbumsPanel = (albums: readonly GalleryAlbumRecord[]): string => `
+      <section class="panel albums-panel" aria-labelledby="gallery-albums-title" data-testid="gallery-albums">
+        <div class="section-heading"><div><p class="eyebrow">DURABLE ALBUMS</p><h2 id="gallery-albums-title">Albums</h2><p class="record-meta">Organize canonical media without moving or copying the underlying files.</p></div><span class="count-badge" data-testid="gallery-album-count">${albums.length} album${albums.length === 1 ? '' : 's'}</span></div>
+        <form class="album-create-form" data-testid="gallery-create-album-form">
+          <label class="field-label" for="gallery-create-album-name">Create an album</label>
+          <div class="album-form-grid"><input id="gallery-create-album-name" data-testid="gallery-create-album-name" name="name" required maxlength="240" placeholder="Album name"><input id="gallery-create-album-description" data-testid="gallery-create-album-description" name="description" maxlength="4000" placeholder="Description (optional)"><button type="submit" data-testid="gallery-create-album-button">Create album</button></div>
+          <p class="state" data-testid="gallery-album-status" aria-live="polite"></p>
+        </form>
+        ${renderAlbumCards(albums)}
+      </section>
+      <script>
+        (() => {
+          const form = document.querySelector('[data-testid="gallery-create-album-form"]');
+          const nameInput = document.querySelector('[data-testid="gallery-create-album-name"]');
+          const descriptionInput = document.querySelector('[data-testid="gallery-create-album-description"]');
+          const status = document.querySelector('[data-testid="gallery-album-status"]');
+          form.addEventListener('submit', async (event) => {
+            event.preventDefault();
+            status.textContent = 'Creating album…';
+            try {
+              const response = await fetch('/gallery/albums', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ name: nameInput.value, description: descriptionInput.value }) });
+              const body = await response.json();
+              if (!response.ok || !body.ok) throw new Error('create failed');
+              window.location.assign('/gallery/albums/' + encodeURIComponent(body.data.album.id));
+            } catch {
+              status.textContent = 'The album could not be created.';
+            }
+          });
+        })();
+      </script>`;
 
 const renderImportPanel = (): string => `
       <section class="panel import-panel" aria-labelledby="gallery-import-title">
@@ -398,6 +494,7 @@ const renderGalleryPage = (state: GalleryPageState, imported: boolean): string =
         <div class="section-heading"><div><p class="eyebrow">CANONICAL GALLERY</p><h2 id="gallery-media-title">Your media</h2></div><span class="count-badge" data-testid="gallery-media-count">${state.media.length} item${state.media.length === 1 ? '' : 's'}</span></div>
         ${renderMediaCards(state.media)}
       </section>
+      ${renderAlbumsPanel(state.albums)}
       ${renderImportPanel()}`;
 
   return `<!doctype html>
@@ -423,13 +520,14 @@ const renderGalleryPage = (state: GalleryPageState, imported: boolean): string =
       .media-card:hover, .media-card:focus-visible { border-color: #4d9b9b; box-shadow: 0 8px 20px rgb(28 48 64 / 11%); }
       .media-card img { display: block; width: 100%; aspect-ratio: 4 / 3; object-fit: cover; background: #eaf1f2; }
       .media-card-copy { display: grid; gap: 4px; padding: 12px; } .media-card-copy span { color: #52606d; font-size: .82rem; }
+      .album-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(210px, 1fr)); gap: 12px; margin-top: 18px; } .album-card { display: flex; min-width: 0; gap: 12px; padding: 14px; border: 1px solid #d7e0e5; border-radius: 12px; color: inherit; background: #fff; text-decoration: none; } .album-card:hover, .album-card:focus-visible { border-color: #4d9b9b; } .album-card-icon { display: grid; flex: 0 0 34px; place-items: center; width: 34px; height: 34px; border-radius: 10px; color: #fff; background: #327e82; } .album-card-copy { display: grid; min-width: 0; gap: 4px; } .album-card-copy span { color: #52606d; font-size: .82rem; overflow-wrap: anywhere; } .album-create-form { display: grid; gap: 10px; margin-top: 18px; } .album-form-grid { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr) auto; gap: 10px; } input { min-width: 0; padding: 10px 12px; border: 1px solid #c5d3da; border-radius: 8px; color: #17202a; background: #fbfdfe; font: inherit; }
       .empty-state, .error-state, .success-state { margin: 0; padding: 16px; border-radius: 10px; } .empty-state { background: #f0f5f6; color: #52606d; } .error-state { background: #fff4f4; color: #8a2730; } .success-state { background: #edf8f1; color: #21613a; }
       .import-panel { display: grid; gap: 10px; } .field-label { color: #52606d; font-size: .85rem; font-weight: 700; }
       textarea { width: 100%; resize: vertical; padding: 10px 12px; border: 1px solid #c5d3da; border-radius: 8px; color: #17202a; background: #fbfdfe; font: inherit; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: .85rem; }
       .import-actions { display: flex; flex-wrap: wrap; gap: 10px; margin-top: 4px; } button { padding: 10px 14px; border: 0; border-radius: 8px; color: #fff; background: #18556a; font: inherit; font-weight: 750; cursor: pointer; } button:disabled { cursor: not-allowed; opacity: .5; }
       .import-summary { margin: 0; padding: 10px 12px; border-radius: 8px; background: #eef6f8; color: #18556a; font-weight: 700; }
       .reference-chip { margin: 0 4px 4px 0; padding: 4px 8px; overflow-wrap: anywhere; } .visually-hidden { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; }
-      @media (max-width: 640px) { main { width: min(100% - 20px, 1160px); padding-top: 20px; } .app-header, .section-heading { display: grid; } .panel { padding: 16px; border-radius: 12px; } }
+      @media (max-width: 760px) { .album-form-grid { grid-template-columns: 1fr; } } @media (max-width: 640px) { main { width: min(100% - 20px, 1160px); padding-top: 20px; } .app-header, .section-heading { display: grid; } .panel { padding: 16px; border-radius: 12px; } }
     </style>
   </head>
   <body>
@@ -440,6 +538,104 @@ ${body}
   </body>
 </html>`;
 };
+
+const renderAlbumMediaCard = (
+  media: GalleryCommittedMediaRecord,
+  album: GalleryAlbumRecord,
+): string => {
+  const title = safeDisplayName(media);
+  const isCover = album.coverMediaId === media.mediaId;
+  return `<article class="album-media-card" data-testid="gallery-album-media-card" data-media-id="${escapeHtml(media.mediaId)}">
+          <a class="album-media-link" href="${escapeHtml(mediaPagePath(media.mediaId))}"><img src="${escapeHtml(mediaContentPath(media.mediaId))}" alt="${escapeHtml(title)}" loading="lazy"><strong>${escapeHtml(title)}</strong></a>
+          <div class="album-media-actions"><button type="button" data-action="remove" data-media-id="${escapeHtml(media.mediaId)}">Remove</button>${isCover ? '<span class="cover-badge" data-testid="gallery-album-cover">Cover</span>' : `<button type="button" data-action="cover" data-media-id="${escapeHtml(media.mediaId)}">Set cover</button>`}</div>
+        </article>`;
+};
+
+const renderAlbumAvailableMediaCard = (media: GalleryCommittedMediaRecord): string => {
+  const title = safeDisplayName(media);
+  return `<article class="album-media-card" data-testid="gallery-album-available-media" data-media-id="${escapeHtml(media.mediaId)}">
+          <a class="album-media-link" href="${escapeHtml(mediaPagePath(media.mediaId))}"><img src="${escapeHtml(mediaContentPath(media.mediaId))}" alt="${escapeHtml(title)}" loading="lazy"><strong>${escapeHtml(title)}</strong></a>
+          <div class="album-media-actions"><button type="button" data-action="add" data-media-id="${escapeHtml(media.mediaId)}">Add to album</button></div>
+        </article>`;
+};
+
+const renderAlbumPage = (
+  album: GalleryAlbumRecord,
+  albumMedia: readonly GalleryCommittedMediaRecord[],
+  availableMedia: readonly GalleryCommittedMediaRecord[],
+): string => `<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>${escapeHtml(album.name)} | Gallery</title>
+    <style>
+      :root { color-scheme: light; font-family: Inter, ui-sans-serif, system-ui, sans-serif; color: #17202a; background: #f4f7f8; }
+      * { box-sizing: border-box; } body { margin: 0; min-width: 320px; background: linear-gradient(145deg, #f4f7f8 0%, #eaf4f4 100%); }
+      main { width: min(1160px, calc(100% - 32px)); margin: 0 auto; padding: 32px 0 56px; } h1, h2, p { margin-top: 0; }
+      h1 { margin-bottom: 8px; font-size: clamp(1.9rem, 4vw, 3rem); overflow-wrap: anywhere; } h2 { margin-bottom: 6px; font-size: 1.25rem; }
+      .app-header, .section-heading { display: flex; align-items: flex-start; justify-content: space-between; gap: 16px; } .home-link, a { color: #18556a; font-weight: 750; text-decoration: none; } .home-link:hover, a:hover, a:focus-visible { text-decoration: underline; }
+      .eyebrow { margin-bottom: 6px; color: #327e82; font-size: .76rem; font-weight: 850; letter-spacing: .12em; } .record-meta, .state { color: #52606d; }
+      .panel { margin-top: 18px; padding: 22px; border: 1px solid #d7e0e5; border-radius: 16px; background: rgba(255,255,255,.94); box-shadow: 0 8px 24px rgb(28 48 64 / 6%); }
+      .album-editor { display: grid; gap: 10px; } .album-editor-grid { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 10px; } input { min-width: 0; padding: 10px 12px; border: 1px solid #c5d3da; border-radius: 8px; color: #17202a; background: #fbfdfe; font: inherit; }
+      button { padding: 9px 12px; border: 0; border-radius: 8px; color: #fff; background: #18556a; font: inherit; font-weight: 750; cursor: pointer; } button[data-action="remove"], button[data-action="delete"] { background: #9b3b45; } button:disabled { cursor: not-allowed; opacity: .5; }
+      .album-actions, .album-media-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; } .album-actions { margin-top: 14px; } .cover-badge { padding: 7px 10px; border-radius: 999px; color: #21613a; background: #edf8f1; font-size: .82rem; font-weight: 750; }
+      .media-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(190px, 1fr)); gap: 14px; margin-top: 18px; } .album-media-card { min-width: 0; overflow: hidden; border: 1px solid #d7e0e5; border-radius: 14px; background: #fff; box-shadow: 0 5px 16px rgb(28 48 64 / 5%); } .album-media-link { display: block; color: inherit; } .album-media-link img { display: block; width: 100%; aspect-ratio: 4 / 3; object-fit: cover; background: #eaf1f2; } .album-media-link strong { display: block; padding: 10px 12px 2px; overflow-wrap: anywhere; } .album-media-actions { padding: 8px 12px 12px; }
+      .empty-state { margin: 0; padding: 16px; border-radius: 10px; background: #f0f5f6; color: #52606d; } .status { min-height: 1.4em; margin: 0; }
+      @media (max-width: 640px) { main { width: min(100% - 20px, 1160px); padding-top: 20px; } .app-header, .section-heading, .album-editor-grid { display: grid; } .panel { padding: 16px; border-radius: 12px; } }
+    </style>
+  </head>
+  <body>
+    <main data-testid="gallery-album-page" data-album-id="${escapeHtml(album.id)}">
+      <header class="app-header"><div><p class="eyebrow">GALLERY ALBUM</p><h1 data-testid="gallery-album-title">${escapeHtml(album.name)}</h1><p class="record-meta">${album.description ? escapeHtml(album.description) : 'A durable collection of canonical family media.'}</p><p class="record-meta">${album.mediaIds.length} media item${album.mediaIds.length === 1 ? '' : 's'}${album.coverMediaId ? ' · cover selected' : ''}</p></div><a class="home-link" href="/gallery">← Back to Gallery</a></header>
+      <section class="panel album-editor" aria-labelledby="gallery-album-edit-title">
+        <h2 id="gallery-album-edit-title">Album settings</h2>
+        <form data-testid="gallery-rename-album-form"><div class="album-editor-grid"><input data-testid="gallery-rename-album-name" name="name" value="${escapeHtml(album.name)}" maxlength="240" required><button type="submit" data-testid="gallery-rename-album-button">Rename album</button></div></form>
+        <div class="album-actions"><button type="button" data-action="delete" data-testid="gallery-delete-album-button">Delete album</button><p class="status" data-testid="gallery-album-status" aria-live="polite"></p></div>
+      </section>
+      <section class="panel" aria-labelledby="gallery-album-media-title"><div class="section-heading"><div><p class="eyebrow">IN THIS ALBUM</p><h2 id="gallery-album-media-title">Album media</h2></div><span class="record-meta">${albumMedia.length} item${albumMedia.length === 1 ? '' : 's'}</span></div>${albumMedia.length > 0 ? `<div class="media-grid" data-testid="gallery-album-media-grid">${albumMedia.map(media => renderAlbumMediaCard(media, album)).join('\n')}</div>` : '<p class="empty-state" data-testid="gallery-album-empty">This album has no media yet.</p>'}</section>
+      <section class="panel" aria-labelledby="gallery-album-add-title"><div class="section-heading"><div><p class="eyebrow">CANONICAL MEDIA</p><h2 id="gallery-album-add-title">Add media</h2><p class="record-meta">Adding media changes only the album relationship; it does not copy or move the binary.</p></div></div>${availableMedia.length > 0 ? `<div class="media-grid" data-testid="gallery-album-available-grid">${availableMedia.map(renderAlbumAvailableMediaCard).join('\n')}</div>` : '<p class="empty-state" data-testid="gallery-album-no-available-media">All canonical media is already in this album.</p>'}</section>
+    </main>
+    <script>
+      (() => {
+        const root = document.querySelector('[data-testid="gallery-album-page"]');
+        const albumId = root.dataset.albumId;
+        const apiBase = '/gallery/albums/' + encodeURIComponent(albumId);
+        const status = document.querySelector('[data-testid="gallery-album-status"]');
+        const request = async (url, method, payload) => {
+          const response = await fetch(url, { method, headers: payload ? { 'content-type': 'application/json' } : undefined, body: payload ? JSON.stringify(payload) : undefined });
+          let body = null;
+          try { body = await response.json(); } catch {}
+          if (!response.ok || !body || !body.ok) throw new Error('request failed');
+          return body;
+        };
+        document.querySelector('[data-testid="gallery-rename-album-form"]').addEventListener('submit', async (event) => {
+          event.preventDefault();
+          const name = event.currentTarget.querySelector('input[name="name"]').value;
+          status.textContent = 'Renaming album…';
+          try { await request(apiBase, 'PATCH', { name }); window.location.reload(); } catch { status.textContent = 'The album could not be renamed.'; }
+        });
+        document.querySelectorAll('[data-action="add"]').forEach((button) => button.addEventListener('click', async () => {
+          status.textContent = 'Adding media…';
+          try { await request(apiBase + '/media', 'POST', { mediaId: button.dataset.mediaId }); window.location.reload(); } catch { status.textContent = 'The media could not be added.'; }
+        }));
+        document.querySelectorAll('[data-action="remove"]').forEach((button) => button.addEventListener('click', async () => {
+          status.textContent = 'Removing media…';
+          try { await request(apiBase + '/media/' + encodeURIComponent(button.dataset.mediaId), 'DELETE'); window.location.reload(); } catch { status.textContent = 'The media could not be removed.'; }
+        }));
+        document.querySelectorAll('[data-action="cover"]').forEach((button) => button.addEventListener('click', async () => {
+          status.textContent = 'Updating cover…';
+          try { await request(apiBase, 'PATCH', { coverMediaId: button.dataset.mediaId }); window.location.reload(); } catch { status.textContent = 'The cover could not be updated.'; }
+        }));
+        document.querySelector('[data-action="delete"]').addEventListener('click', async () => {
+          if (!window.confirm('Delete this album? The media will remain in Gallery.')) return;
+          status.textContent = 'Deleting album…';
+          try { await request(apiBase, 'DELETE'); window.location.assign('/gallery'); } catch { status.textContent = 'The album could not be deleted.'; }
+        });
+      })();
+    </script>
+  </body>
+</html>`;
 
 const renderMediaViewer = (state: GalleryMediaPageState): string => {
   const title = state.status === 'available' ? safeDisplayName(state.media) : 'Gallery media';
@@ -487,7 +683,11 @@ export function createGalleryUserSurface(options: GalleryUserSurfaceOptions): Ga
 
   const renderPage = (imported: boolean): string => {
     try {
-      return renderGalleryPage({ status: 'success', media: listCanonicalMedia(databaseFilePath) }, imported);
+      return renderGalleryPage({
+        status: 'success',
+        media: listCanonicalMedia(databaseFilePath),
+        albums: listCanonicalAlbums(databaseFilePath),
+      }, imported);
     } catch {
       return renderGalleryPage({
         status: 'error',
@@ -577,6 +777,221 @@ export function createGalleryUserSurface(options: GalleryUserSurfaceOptions): Ga
     }
   };
 
+  const handleAlbumCollection = async (req: http.IncomingMessage, res: http.ServerResponse): Promise<void> => {
+    if (req.method === 'GET') {
+      try {
+        sendJson(res, 200, { ok: true, data: { albums: listCanonicalAlbums(databaseFilePath) } });
+      } catch {
+        sendJsonError(res, 503, 'gallery_unavailable');
+      }
+      return;
+    }
+    if (req.method !== 'POST') {
+      sendMethodNotAllowed(res, 'GET, POST');
+      return;
+    }
+
+    let body: Record<string, unknown> | undefined;
+    try {
+      body = parseJsonBody(await readRequestBody(req));
+    } catch {
+      sendJsonError(res, 413, 'invalid_request');
+      return;
+    }
+    if (!body || typeof body.name !== 'string' || body.name.trim().length === 0) {
+      sendJsonError(res, 400, 'invalid_album');
+      return;
+    }
+    if (body.description !== undefined && typeof body.description !== 'string') {
+      sendJsonError(res, 400, 'invalid_album');
+      return;
+    }
+    if (body.id !== undefined && typeof body.id !== 'string') {
+      sendJsonError(res, 400, 'invalid_album');
+      return;
+    }
+
+    const repository = new SqliteGalleryImportRepository(databaseFilePath);
+    try {
+      const album = repository.createAlbum({
+        id: typeof body.id === 'string' ? body.id : undefined,
+        name: body.name,
+        description: typeof body.description === 'string' ? body.description : undefined,
+      });
+      sendJson(res, 201, { ok: true, data: { album } });
+    } catch {
+      sendJsonError(res, 400, 'invalid_album');
+    } finally {
+      repository.close();
+    }
+  };
+
+  const handleAlbumItem = async (
+    req: http.IncomingMessage,
+    res: http.ServerResponse,
+    rawAlbumId: string,
+  ): Promise<void> => {
+    const albumId = safeAlbumIdFromPath(rawAlbumId);
+    if (albumId === undefined) {
+      sendJsonError(res, 404, 'not_found');
+      return;
+    }
+
+    if (req.method === 'GET') {
+      if (!fs.existsSync(databaseFilePath)) {
+        sendJsonError(res, 404, 'not_found');
+        return;
+      }
+      const repository = new SqliteGalleryImportRepository(databaseFilePath);
+      try {
+        const album = repository.getAlbum(albumId);
+        if (!album) {
+          sendJsonError(res, 404, 'not_found');
+          return;
+        }
+        const media = repository.listCommittedMedia();
+        const memberIds = new Set(album.mediaIds);
+        sendHtml(
+          res,
+          200,
+          renderAlbumPage(
+            album,
+            media.filter(item => memberIds.has(item.mediaId)),
+            media.filter(item => !memberIds.has(item.mediaId)),
+          ),
+        );
+      } catch {
+        sendJsonError(res, 503, 'gallery_unavailable');
+      } finally {
+        repository.close();
+      }
+      return;
+    }
+
+    if (req.method === 'DELETE') {
+      if (!fs.existsSync(databaseFilePath)) {
+        sendJsonError(res, 404, 'not_found');
+        return;
+      }
+      const repository = new SqliteGalleryImportRepository(databaseFilePath);
+      try {
+        repository.deleteAlbum(albumId);
+        sendJson(res, 200, { ok: true, data: { albumId } });
+      } catch (error) {
+        sendJsonError(res, error instanceof Error && error.message.includes('not found') ? 404 : 400, 'album_unavailable');
+      } finally {
+        repository.close();
+      }
+      return;
+    }
+
+    if (req.method !== 'PATCH') {
+      sendMethodNotAllowed(res, 'GET, PATCH, DELETE');
+      return;
+    }
+
+    let body: Record<string, unknown> | undefined;
+    try {
+      body = parseJsonBody(await readRequestBody(req));
+    } catch {
+      sendJsonError(res, 413, 'invalid_request');
+      return;
+    }
+    if (!body) {
+      sendJsonError(res, 400, 'invalid_album');
+      return;
+    }
+    const allowedFields = new Set(['name', 'description', 'coverMediaId']);
+    if (Object.keys(body).some(key => !allowedFields.has(key))) {
+      sendJsonError(res, 400, 'invalid_album');
+      return;
+    }
+    if (body.name !== undefined && typeof body.name !== 'string') {
+      sendJsonError(res, 400, 'invalid_album');
+      return;
+    }
+    if (body.description !== undefined && body.description !== null && typeof body.description !== 'string') {
+      sendJsonError(res, 400, 'invalid_album');
+      return;
+    }
+    if (body.coverMediaId !== undefined && body.coverMediaId !== null && typeof body.coverMediaId !== 'string') {
+      sendJsonError(res, 400, 'invalid_album');
+      return;
+    }
+
+    if (!fs.existsSync(databaseFilePath)) {
+      sendJsonError(res, 404, 'not_found');
+      return;
+    }
+    const repository = new SqliteGalleryImportRepository(databaseFilePath);
+    try {
+      const album = repository.updateAlbum(albumId, {
+        ...(typeof body.name === 'string' ? { name: body.name } : {}),
+        ...(body.description === null || typeof body.description === 'string' ? { description: body.description } : {}),
+        ...(body.coverMediaId === null || typeof body.coverMediaId === 'string' ? { coverMediaId: body.coverMediaId } : {}),
+      });
+      sendJson(res, 200, { ok: true, data: { album } });
+    } catch (error) {
+      sendJsonError(res, error instanceof Error && error.message.includes('not found') ? 404 : 400, 'album_unavailable');
+    } finally {
+      repository.close();
+    }
+  };
+
+  const handleAlbumMedia = async (
+    req: http.IncomingMessage,
+    res: http.ServerResponse,
+    rawAlbumId: string,
+    rawMediaId?: string,
+  ): Promise<void> => {
+    const albumId = safeAlbumIdFromPath(rawAlbumId);
+    const mediaId = rawMediaId === undefined ? undefined : safeMediaIdFromPath(rawMediaId);
+    if (albumId === undefined || (rawMediaId !== undefined && mediaId === undefined)) {
+      sendJsonError(res, 404, 'not_found');
+      return;
+    }
+    if (rawMediaId === undefined && req.method !== 'POST') {
+      sendMethodNotAllowed(res, 'POST');
+      return;
+    }
+    if (rawMediaId !== undefined && req.method !== 'DELETE') {
+      sendMethodNotAllowed(res, 'DELETE');
+      return;
+    }
+
+    let requestedMediaId = mediaId;
+    if (req.method === 'POST') {
+      let body: Record<string, unknown> | undefined;
+      try {
+        body = parseJsonBody(await readRequestBody(req));
+      } catch {
+        sendJsonError(res, 413, 'invalid_request');
+        return;
+      }
+      requestedMediaId = typeof body?.mediaId === 'string' ? safeMediaIdFromPath(body.mediaId) : undefined;
+      if (requestedMediaId === undefined) {
+        sendJsonError(res, 400, 'invalid_media');
+        return;
+      }
+    }
+
+    if (!fs.existsSync(databaseFilePath)) {
+      sendJsonError(res, 404, 'not_found');
+      return;
+    }
+    const repository = new SqliteGalleryImportRepository(databaseFilePath);
+    try {
+      const album = req.method === 'POST'
+        ? repository.addMediaToAlbum(albumId, requestedMediaId!)
+        : repository.removeMediaFromAlbum(albumId, requestedMediaId!);
+      sendJson(res, 200, { ok: true, data: { album } });
+    } catch (error) {
+      sendJsonError(res, error instanceof Error && error.message.includes('not found') ? 404 : 400, 'album_media_unavailable');
+    } finally {
+      repository.close();
+    }
+  };
+
   const handleContent = (res: http.ServerResponse, rawId: string): void => {
     const mediaId = safeMediaIdFromPath(rawId);
     if (mediaId === undefined) {
@@ -638,6 +1053,28 @@ export function createGalleryUserSurface(options: GalleryUserSurfaceOptions): Ga
       }
       if (req.method === 'POST' && url.pathname === GALLERY_COMMIT_PATH) {
         await handleCommit(req, res);
+        return;
+      }
+      if (url.pathname === GALLERY_ALBUMS_PATH) {
+        await handleAlbumCollection(req, res);
+        return;
+      }
+      if (url.pathname.startsWith(GALLERY_ALBUM_PATH_PREFIX)) {
+        const suffix = url.pathname.slice(GALLERY_ALBUM_PATH_PREFIX.length);
+        const segments = suffix.split('/');
+        if (segments.length === 1 && segments[0]) {
+          await handleAlbumItem(req, res, segments[0]);
+          return;
+        }
+        if (segments.length === 2 && segments[0] && segments[1] === 'media') {
+          await handleAlbumMedia(req, res, segments[0]);
+          return;
+        }
+        if (segments.length === 3 && segments[0] && segments[1] === 'media' && segments[2]) {
+          await handleAlbumMedia(req, res, segments[0], segments[2]);
+          return;
+        }
+        sendJsonError(res, 404, 'not_found');
         return;
       }
 
