@@ -1,5 +1,8 @@
 import * as http from 'node:http';
 import { renderColorMatchPage } from './color-match-page.js';
+import { renderMathChallengePage } from './math-challenge-page.js';
+import { renderMazePage } from './maze-page.js';
+import { renderMemoryCardPage } from './memory-card-page.js';
 import { renderShapeMatchPage } from './shape-match-page.js';
 import { renderKidsZoneLandingPage, renderStoryPage } from './story-page.js';
 
@@ -48,6 +51,15 @@ export const createKidsZoneStoryServer = (): http.Server => http.createServer((r
       return;
     case '/kids-zone/game/shape-match':
       writeHtml(response, 200, renderShapeMatchPage());
+      return;
+    case '/kids-zone/game/memory':
+      writeHtml(response, 200, renderMemoryCardPage());
+      return;
+    case '/kids-zone/game/math-challenge':
+      writeHtml(response, 200, renderMathChallengePage());
+      return;
+    case '/kids-zone/game/maze':
+      writeHtml(response, 200, renderMazePage());
       return;
     default:
       writeText(response, 404, 'Not Found');

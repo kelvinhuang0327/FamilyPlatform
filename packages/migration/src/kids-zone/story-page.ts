@@ -126,6 +126,39 @@ export const renderKidsZoneLandingPage = (): string => pageShell(
           </a>
         </div>
       </section>
+      <section class="card story-card">
+        <div class="story-emoji" aria-hidden="true">🎴</div>
+        <h2>記憶翻牌</h2>
+        <p class="subtitle">翻開卡片，找出相同的一對，鍛鍊記憶力。</p>
+        <div class="actions">
+          <a class="choice" href="/kids-zone/game/memory" data-testid="memory-card-entry">
+            <span class="choice-index">▶</span>
+            <span>開始記憶翻牌</span>
+          </a>
+        </div>
+      </section>
+      <section class="card story-card">
+        <div class="story-emoji" aria-hidden="true">🧮</div>
+        <h2>數學挑戰</h2>
+        <p class="subtitle">回答十五道數學題，挑戰你的計算能力。</p>
+        <div class="actions">
+          <a class="choice" href="/kids-zone/game/math-challenge" data-testid="math-challenge-entry">
+            <span class="choice-index">▶</span>
+            <span>開始數學挑戰</span>
+          </a>
+        </div>
+      </section>
+      <section class="card story-card">
+        <div class="story-emoji" aria-hidden="true">🌀</div>
+        <h2>迷宮大冒險</h2>
+        <p class="subtitle">收集星星，幫助小兔子找到胡蘿蔔。</p>
+        <div class="actions">
+          <a class="choice" href="/kids-zone/game/maze" data-testid="maze-entry">
+            <span class="choice-index">▶</span>
+            <span>開始迷宮冒險</span>
+          </a>
+        </div>
+      </section>
     </div>
   </main>`,
 );
