@@ -14,6 +14,13 @@ import type {
   AccountingStatementPreviewSummary,
 } from './session-workflow.js';
 import type { AccountingTransactionInput } from './transactions.js';
+import { projectAccountingLedgerView } from './ledger-view.js';
+import {
+  calculateAccountingMonthlySummary,
+  normalizeAccountingMonth,
+  shiftAccountingMonth,
+  type AccountingMonthlySummary,
+} from './monthly-summary.js';
 import {
   ACCOUNTING_EXPORT_CONTENT_TYPE,
   ACCOUNTING_EXPORT_FILENAME_PREFIX,
@@ -72,7 +79,11 @@ type TransactionFormValues = {
 type TransactionStatus = 'created' | 'updated' | 'deleted';
 
 type AccountingPageState =
-  | { readonly status: 'success'; readonly ledger: AccountingLedgerView }
+  | {
+      readonly status: 'success';
+      readonly ledger: AccountingLedgerView;
+      readonly monthlySummary?: AccountingMonthlySummary;
+    }
   | { readonly status: 'error'; readonly message: string };
 
 const escapeHtml = (value: string): string => value
@@ -107,6 +118,81 @@ const toEditableTransactionView = (
 
 const signedAmount = (transaction: AccountingLedgerView['transactions'][number]): number =>
   transaction.direction === 'expense' ? -transaction.amount : transaction.amount;
+
+const formatSummaryCurrency = (amount: number, type?: 'income' | 'expense'): string => {
+  const safeAmount = Number.isFinite(amount) ? amount : 0;
+  const roundedAmount = Math.round(safeAmount);
+  const prefix = type === 'income'
+    ? '+'
+    : type === 'expense'
+      ? '-'
+      : roundedAmount > 0
+        ? '+'
+        : roundedAmount < 0
+          ? '-'
+          : '';
+  return `${prefix}$${Math.abs(roundedAmount).toLocaleString()}`;
+};
+
+const formatSummaryRatio = (ratio: number | null): string =>
+  ratio !== null && Number.isFinite(ratio) ? `${Math.round(ratio * 100)}%` : 'N/A';
+
+const summaryMonthPath = (month: string): string =>
+  `${ACCOUNTING_USER_SURFACE_PATH}?month=${encodeURIComponent(month)}#accounting-monthly-summary`;
+
+const renderMonthlySummary = (summary: AccountingMonthlySummary): string => {
+  const previousMonth = shiftAccountingMonth(summary.month, -1);
+  const nextMonth = shiftAccountingMonth(summary.month, 1);
+  const insightMarkup = summary.status === 'empty'
+    ? `<p class="state empty" data-testid="accounting-summary-empty">本月沒有已提交的本地交易資料，先選擇其他月份或回到交易明細。</p>`
+    : `<section class="monthly-insights" data-testid="accounting-summary-insights" aria-labelledby="accounting-summary-insights-title">
+        <div class="monthly-insight-story">
+          <span class="summary-label">Deterministic insight</span>
+          <h3 id="accounting-summary-insights-title" data-testid="accounting-summary-headline">${escapeHtml(summary.headline)}</h3>
+          <p data-testid="accounting-summary-takeaway">${escapeHtml(summary.primaryTakeaway)}</p>
+        </div>
+        <div class="monthly-insight-columns">
+          <div>
+            <h4>Highlights</h4>
+            <div class="monthly-insight-list">${summary.highlightLines.map(line => `<p data-testid="accounting-summary-highlight">${escapeHtml(line)}</p>`).join('')}</div>
+          </div>
+          <div>
+            <h4>Reconciliation checks</h4>
+            <div class="monthly-insight-list">${summary.reviewLines.map(line => `<p data-testid="accounting-summary-review">${escapeHtml(line)}</p>`).join('')}</div>
+          </div>
+        </div>
+      </section>`;
+
+  return `<section class="panel monthly-summary" id="accounting-monthly-summary" data-testid="accounting-monthly-summary" aria-labelledby="accounting-monthly-summary-title">
+    <div class="monthly-summary-header">
+      <div>
+        <span class="summary-label">MONTHLY SUMMARY</span>
+        <h2 id="accounting-monthly-summary-title">Monthly Summary</h2>
+        <p class="record-meta">Calendar-month totals derived from committed canonical household transactions.</p>
+      </div>
+      <a class="action-link" href="#transactions-title" data-testid="accounting-summary-ledger-link">View ledger</a>
+    </div>
+    <nav class="monthly-period-nav" aria-label="Monthly Summary period navigation" data-testid="accounting-summary-period-navigation">
+      <a class="action-link" href="${escapeHtml(summaryMonthPath(previousMonth))}" data-testid="accounting-summary-previous">← Previous month</a>
+      <form class="monthly-period-form" method="get" action="${ACCOUNTING_USER_SURFACE_PATH}">
+        <label class="field-label" for="accounting-summary-month">Selected month</label>
+        <input id="accounting-summary-month" data-testid="accounting-summary-month" name="month" type="month" value="${escapeHtml(summary.month)}" required>
+        <button type="submit" data-testid="accounting-summary-open">Open month</button>
+      </form>
+      <strong data-testid="accounting-summary-period">${escapeHtml(summary.month)}</strong>
+      <a class="action-link" href="${escapeHtml(summaryMonthPath(nextMonth))}" data-testid="accounting-summary-next">Next month →</a>
+    </nav>
+    <div class="monthly-metrics" data-testid="accounting-summary-metrics">
+      <div class="monthly-metric-card"><span class="summary-label">Income</span><strong data-testid="accounting-summary-income">${formatSummaryCurrency(summary.incomeTotal, 'income')}</strong></div>
+      <div class="monthly-metric-card"><span class="summary-label">Expenses</span><strong data-testid="accounting-summary-expense">${formatSummaryCurrency(summary.expenseTotal, 'expense')}</strong></div>
+      <div class="monthly-metric-card"><span class="summary-label">Net</span><strong data-testid="accounting-summary-net">${formatSummaryCurrency(summary.netAmount)}</strong></div>
+      <div class="monthly-metric-card"><span class="summary-label">Expense / income</span><strong data-testid="accounting-summary-ratio">${formatSummaryRatio(summary.expenseToIncomeRatio)}</strong></div>
+      <div class="monthly-metric-card"><span class="summary-label">Transactions</span><strong data-testid="accounting-summary-count">${summary.transactionCount}</strong></div>
+    </div>
+    <p class="record-meta" data-testid="accounting-summary-date-range">Date range: ${escapeHtml(summary.dateRange)}</p>
+    ${insightMarkup}
+  </section>`;
+};
 
 const renderTransactionRows = (
   ledger: AccountingLedgerView,
@@ -582,6 +668,10 @@ export function renderAccountingPage(
       .summary-card, .panel { border: 1px solid #d7e0e5; border-radius: 16px; background: #fff; box-shadow: 0 8px 24px rgb(28 48 64 / 6%); }
       .summary-card { padding: 16px; } .summary-card strong { display: block; margin-top: 4px; font-size: 1.7rem; }
       .summary-label { color: #52606d; font-size: .85rem; font-weight: 700; }
+      .monthly-summary { margin-top: 22px; } .monthly-summary-header { display: flex; align-items: flex-start; justify-content: space-between; gap: 16px; } .monthly-summary-header h2 { margin-top: 4px; }
+      .monthly-period-nav { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 12px; margin-top: 18px; padding: 12px; border-radius: 12px; background: #f0f5f6; } .monthly-period-form { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; } .monthly-period-form .field-label { margin-right: 2px; } .monthly-period-form input { width: auto; min-width: 150px; } .monthly-period-form button { padding: 8px 10px; }
+      .monthly-metrics { display: grid; grid-template-columns: repeat(5, minmax(0, 1fr)); gap: 10px; margin-top: 18px; } .monthly-metric-card { min-width: 0; padding: 14px; border: 1px solid #d7e0e5; border-radius: 12px; background: #fbfdfe; } .monthly-metric-card strong { display: block; margin-top: 4px; overflow-wrap: anywhere; font-size: 1.45rem; }
+      .monthly-insights { margin-top: 18px; padding: 18px; border: 1px solid #e5d9b5; border-radius: 12px; background: #fffaf0; } .monthly-insight-story h3 { margin: 4px 0 8px; font-size: clamp(1.3rem, 3vw, 2rem); } .monthly-insight-story p { margin-bottom: 0; line-height: 1.6; } .monthly-insight-columns { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 16px; margin-top: 18px; } .monthly-insight-columns h4 { margin: 0 0 8px; } .monthly-insight-list { display: grid; gap: 8px; } .monthly-insight-list p { margin: 0; padding: 9px 10px; border-radius: 8px; background: #fff; line-height: 1.5; }
       .panel { margin-top: 18px; padding: 22px; } .panel h2 { margin-bottom: 4px; }
       .table-wrap { overflow-x: auto; } table { width: 100%; border-collapse: collapse; min-width: 560px; }
       th, td { padding: 10px 8px; border-bottom: 1px solid #e3eaee; text-align: left; vertical-align: top; }
@@ -595,15 +685,17 @@ export function renderAccountingPage(
       .preview-table th, .preview-table td { padding: 6px 8px; border-bottom: 1px solid #e3eaee; text-align: left; }
       .import-actions { display: flex; flex-wrap: wrap; gap: 10px; margin-top: 4px; } button { padding: 10px 14px; border: 0; border-radius: 8px; color: #fff; background: #18556a; font: inherit; font-weight: 750; cursor: pointer; } button:disabled { cursor: not-allowed; opacity: .5; } .import-summary { margin: 0; padding: 10px 12px; border-radius: 8px; background: #eef6f8; color: #18556a; font-weight: 700; }
       .visually-hidden { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; }
-      @media (max-width: 640px) { main { width: min(100% - 20px, 1120px); padding-top: 20px; } .app-header { display: grid; } .header-actions { justify-content: flex-start; } .summary { grid-template-columns: 1fr; } .panel { padding: 16px; border-radius: 12px; } }
+      @media (max-width: 900px) { .monthly-metrics { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
+      @media (max-width: 640px) { main { width: min(100% - 20px, 1120px); padding-top: 20px; } .app-header, .monthly-summary-header { display: grid; } .header-actions { justify-content: flex-start; } .summary, .monthly-metrics, .monthly-insight-columns { grid-template-columns: 1fr; } .monthly-period-nav { align-items: stretch; } .monthly-period-form { align-items: stretch; } .monthly-period-form input { flex: 1 1 140px; min-width: 0; } .panel { padding: 16px; border-radius: 12px; } }
     </style>
   </head>
   <body>
     <main data-testid="accounting-page">
       <header class="app-header">
         <div><h1>Accounting</h1><p class="lede">Authorized access to the canonical household ledger and its migration audit information.</p></div>
-        <div class="header-actions"><a class="export-link" href="${ACCOUNTING_EXPORT_PATH}" data-testid="accounting-export-xlsx">Export XLSX</a><a class="export-link" href="${ACCOUNTING_TRANSACTION_NEW_PATH}" data-testid="accounting-add-transaction">Add Transaction</a><a class="home-link" href="/">← Family Platform Home</a></div>
+        <div class="header-actions"><a class="export-link" href="${ACCOUNTING_EXPORT_PATH}" data-testid="accounting-export-xlsx">Export XLSX</a><a class="export-link" href="${ACCOUNTING_TRANSACTION_NEW_PATH}" data-testid="accounting-add-transaction">Add Transaction</a>${state.monthlySummary === undefined ? '' : `<a class="export-link" href="${escapeHtml(summaryMonthPath(state.monthlySummary.month))}" data-testid="accounting-monthly-summary-link">Monthly Summary</a>`}<a class="home-link" href="/">← Family Platform Home</a></div>
       </header>
+      ${state.monthlySummary === undefined ? '' : renderMonthlySummary(state.monthlySummary)}
       <section class="summary" aria-label="Accounting summary" data-testid="accounting-summary">
         <div class="summary-card"><span class="summary-label">Transactions</span><strong data-testid="accounting-transaction-count">${ledger.transactions.length}</strong></div>
         <div class="summary-card"><span class="summary-label">Balances</span><strong data-testid="accounting-balance-count">${ledger.balances.length}</strong></div>
@@ -1333,8 +1425,9 @@ export function createAccountingUserSurface(
           return;
         }
 
-        const result = await options.workflow.readLedgerView(context.actor);
+        const result = await options.workflow.readLedger(context.actor);
         if (result.status === 'success') {
+          const selectedMonth = normalizeAccountingMonth(url.searchParams.get('month'));
           const transactionStatus = transactionStatusFromUrl(url);
           const pageOptions = transactionStatus === undefined
             ? {
@@ -1347,7 +1440,11 @@ export function createAccountingUserSurface(
                 transactionStatus,
               };
           sendHtml(res, 200, renderAccountingPage(
-            { status: 'success', ledger: result.value },
+            {
+              status: 'success',
+              ledger: projectAccountingLedgerView(result.value),
+              monthlySummary: calculateAccountingMonthlySummary(result.value.transactions, selectedMonth),
+            },
             pageOptions,
           ));
           return;
