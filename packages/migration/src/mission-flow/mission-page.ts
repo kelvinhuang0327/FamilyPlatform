@@ -6,6 +6,7 @@ import {
   type Mission,
   type MissionState,
 } from './mission.js';
+import { MISSION_EXPORT_PATH } from './mission-pdf.js';
 
 const escapeHtml = (value: string): string => value
   .replaceAll('&', '&amp;')
@@ -77,10 +78,16 @@ const renderStyles = (): string => `<style>
     .home-link { color: #315f76; font-weight: 800; text-decoration: none; white-space: nowrap; }
     .home-link:hover, .home-link:focus-visible { text-decoration: underline; }
     .progress-card { display: flex; align-items: center; justify-content: space-between; gap: 1rem; margin-bottom: 1rem; padding: 1rem 1.15rem; border: 1px solid #d6e5ed; border-radius: 1.2rem; background: rgba(255,255,255,.9); box-shadow: 0 .5rem 1.4rem rgba(41, 76, 99, .08); }
+    .progress-card-summary { display: grid; gap: .25rem; }
     .progress-card p { margin: 0; font-weight: 800; }
-    .reset-button, .add-mission-button, .mission-edit-button, .mission-toggle, .subtask-toggle, .editor-cancel, .editor-submit, .editor-delete { cursor: pointer; }
+    .mission-export-status { color: #60738a; font-size: .8rem; font-weight: 700; }
+    .progress-card-actions { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: .6rem; }
+    .reset-button, .export-pdf-button, .add-mission-button, .mission-edit-button, .mission-toggle, .subtask-toggle, .editor-cancel, .editor-submit, .editor-delete { cursor: pointer; }
     .reset-button { border: 1px solid #b8cfdb; border-radius: .75rem; padding: .65rem .9rem; color: #31566d; background: #fff; font-weight: 800; }
     .reset-button:hover, .reset-button:focus-visible { background: #edf7fb; }
+    .export-pdf-button { border: 1px solid #315f76; border-radius: .75rem; padding: .65rem .9rem; color: #fff; background: #315f76; font-weight: 800; }
+    .export-pdf-button:hover, .export-pdf-button:focus-visible { background: #244b5f; }
+    .export-pdf-button:disabled { cursor: wait; opacity: .65; }
     .add-mission-button { width: 100%; margin-bottom: 1rem; border: 2px dashed #93b9c9; border-radius: 1rem; padding: .8rem 1rem; color: #315f76; background: #f7fcfe; font-weight: 900; }
     .add-mission-button:hover, .add-mission-button:focus-visible { border-color: #4c9abd; background: #edf8fc; }
     .editor-panel { margin-bottom: 1rem; padding: 1rem 1.15rem; border: 2px solid #9fc9d8; border-radius: 1.2rem; background: #fff; box-shadow: 0 .5rem 1.4rem rgba(41, 76, 99, .08); }
@@ -158,6 +165,8 @@ const renderClientScript = (initialState: MissionState): string => {
     const editorTitle = document.querySelector('[data-testid="mission-editor-title"]');
     const editorSubmit = document.querySelector('[data-testid="mission-editor-submit"]');
     const editorDelete = document.querySelector('[data-testid="mission-editor-delete"]');
+    const exportButton = document.querySelector('[data-testid="mission-export-pdf"]');
+    const exportStatus = document.querySelector('[data-testid="mission-export-status"]');
 
     const escapeHtml = (value) => String(value).replace(/[&<>"']/g, (character) => ({
       '&': '&amp;',
@@ -350,6 +359,38 @@ const renderClientScript = (initialState: MissionState): string => {
       render();
     });
 
+    const setExportStatus = (message) => {
+      exportStatus.textContent = message;
+      exportStatus.hidden = message.length === 0;
+    };
+
+    const downloadMissionPdf = async () => {
+      exportButton.disabled = true;
+      setExportStatus('Exporting PDF…');
+      try {
+        const form = document.createElement('form');
+        form.method = 'POST';
+        form.action = '${MISSION_EXPORT_PATH}';
+        form.enctype = 'application/x-www-form-urlencoded';
+        form.hidden = true;
+        const stateInput = document.createElement('input');
+        stateInput.type = 'hidden';
+        stateInput.name = 'missionState';
+        stateInput.value = JSON.stringify(missionState);
+        form.append(stateInput);
+        document.body.append(form);
+        form.submit();
+        form.remove();
+        setExportStatus('PDF requested.');
+      } catch {
+        setExportStatus('Unable to export PDF.');
+      } finally {
+        exportButton.disabled = false;
+      }
+    };
+
+    exportButton.addEventListener('click', () => void downloadMissionPdf());
+
     render();
     window.setInterval(render, 10000);
   </script>`;
@@ -381,8 +422,14 @@ export const renderMissionPage = (currentTime = currentTimeString()): string => 
         </div>
       </header>
       <section class="progress-card" aria-live="polite">
-        <p data-testid="mission-progress">完成 ${completedCount} / ${initialState.missions.length} 個任務</p>
-        <button class="reset-button" type="button" data-testid="mission-reset">重新開始</button>
+        <div class="progress-card-summary">
+          <p data-testid="mission-progress">完成 ${completedCount} / ${initialState.missions.length} 個任務</p>
+          <p class="mission-export-status" data-testid="mission-export-status" hidden></p>
+        </div>
+        <div class="progress-card-actions">
+          <button class="export-pdf-button" type="button" data-testid="mission-export-pdf">Export PDF</button>
+          <button class="reset-button" type="button" data-testid="mission-reset">重新開始</button>
+        </div>
       </section>
       <button class="add-mission-button" type="button" data-testid="mission-add">＋ 新增任務</button>
       <section class="editor-panel" data-testid="mission-editor" hidden>

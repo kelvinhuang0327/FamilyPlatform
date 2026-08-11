@@ -57,6 +57,7 @@ import { renderColorMatchPage } from '../kids-zone/color-match-page.js';
 import { renderShapeMatchPage } from '../kids-zone/shape-match-page.js';
 import { renderKidsZoneLandingPage, renderStoryPage } from '../kids-zone/story-page.js';
 import { renderMissionPage } from '../mission-flow/mission-page.js';
+import { MISSION_EXPORT_PATH, serveMissionPdfExport } from '../mission-flow/mission-server.js';
 import {
   createAccountingUserSurface,
   ACCOUNTING_USER_SURFACE_PATH,
@@ -351,6 +352,11 @@ export function createOutcomeLabServer(
 
       server = http.createServer((req, res) => {
         const url = new URL(req.url ?? '/', `http://${req.headers.host}`);
+
+        if (url.pathname === MISSION_EXPORT_PATH) {
+          void serveMissionPdfExport(req, res);
+          return;
+        }
 
         if (url.pathname === GALLERY_USER_SURFACE_PATH
           || url.pathname.startsWith(GALLERY_USER_SURFACE_PATH + '/')) {

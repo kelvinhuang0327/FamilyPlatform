@@ -208,6 +208,9 @@ test('Mission page is browser-visible, session-only, and excludes sensitive feat
   const page = renderMissionPage('18:55');
   assert.match(page, /data-testid="mission-page"/);
   assert.match(page, /data-testid="mission-add"/);
+  assert.match(page, /data-testid="mission-export-pdf"/);
+  assert.match(page, /Export PDF/);
+  assert.match(page, /\/mission\/export\.pdf/);
   assert.match(page, /data-testid="mission-editor"/);
   assert.match(page, /name="startTime"[^>]+required/);
   assert.match(page, /name="title"[^>]+required/);
@@ -221,7 +224,7 @@ test('Mission page is browser-visible, session-only, and excludes sensitive feat
   assert.match(page, /data-active="true"/);
   assert.match(page, /作業 A/);
   assert.match(page, /洗澡/);
-  assert.doesNotMatch(page, /localStorage|sessionStorage|indexedDB|childId|childName|reward|stars|streak|jspdf|pdf/i);
+  assert.doesNotMatch(page, /localStorage|sessionStorage|indexedDB|childId|childName|reward|stars|streak|parentPin|auth/i);
 });
 
 test('Mission route serves a fresh browser-visible checklist on every GET', async (t) => {

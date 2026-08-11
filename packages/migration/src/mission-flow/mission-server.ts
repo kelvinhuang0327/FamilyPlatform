@@ -1,5 +1,13 @@
 import * as http from 'node:http';
 import { renderMissionPage } from './mission-page.js';
+import {
+  generateMissionChecklistPdf,
+  MISSION_EXPORT_PATH,
+  MISSION_PDF_FILENAME,
+  parseMissionStatePayload,
+} from './mission-pdf.js';
+
+export { MISSION_EXPORT_PATH };
 
 export const MISSION_PATH = '/mission';
 
@@ -29,13 +37,81 @@ const writeText = (response: http.ServerResponse, statusCode: number, body: stri
   response.end(body);
 };
 
+const writePdf = (response: http.ServerResponse, body: Buffer): void => {
+  response.statusCode = 200;
+  response.setHeader('content-type', 'application/pdf');
+  response.setHeader('content-disposition', `attachment; filename="${MISSION_PDF_FILENAME}"`);
+  response.setHeader('cache-control', 'no-store');
+  response.setHeader('content-length', String(body.length));
+  response.end(body);
+};
+
+const MAX_REQUEST_BODY_BYTES = 512 * 1024;
+
+const readRequestBody = (request: http.IncomingMessage): Promise<Buffer> => new Promise((resolve, reject) => {
+  const chunks: Buffer[] = [];
+  let totalBytes = 0;
+  let tooLarge = false;
+
+  request.on('data', (chunk: Buffer | string) => {
+    const buffer = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+    totalBytes += buffer.length;
+    if (totalBytes <= MAX_REQUEST_BODY_BYTES) chunks.push(buffer);
+    else tooLarge = true;
+  });
+  request.on('end', () => {
+    if (tooLarge) reject(new Error('request-too-large'));
+    else resolve(Buffer.concat(chunks));
+  });
+  request.on('error', reject);
+});
+
+export const serveMissionPdfExport = async (
+  request: http.IncomingMessage,
+  response: http.ServerResponse,
+): Promise<void> => {
+  if (request.method !== 'POST') {
+    writeText(response, 405, 'Method Not Allowed');
+    return;
+  }
+
+  const contentType = request.headers['content-type'] ?? '';
+  const isJsonRequest = /^application\/json(?:\s*;|$)/i.test(contentType);
+  const isFormRequest = /^application\/x-www-form-urlencoded(?:\s*;|$)/i.test(contentType);
+  if (!isJsonRequest && !isFormRequest) {
+    writeText(response, 415, 'Mission export requires a structured session state.');
+    return;
+  }
+
+  try {
+    const requestBody = await readRequestBody(request);
+    const payloadText = isJsonRequest
+      ? requestBody.toString('utf8')
+      : new URLSearchParams(requestBody.toString('utf8')).get('missionState') ?? '';
+    const payload: unknown = JSON.parse(payloadText);
+    const state = parseMissionStatePayload(payload);
+    if (state === null) {
+      writeText(response, 400, 'Invalid Mission session state.');
+      return;
+    }
+    writePdf(response, generateMissionChecklistPdf(state));
+  } catch {
+    writeText(response, 400, 'Invalid Mission session state.');
+  }
+};
+
 export const createMissionServer = (): http.Server => http.createServer((request, response) => {
+  const requestUrl = new URL(request.url ?? '/', 'http://127.0.0.1');
+  if (requestUrl.pathname === MISSION_EXPORT_PATH) {
+    void serveMissionPdfExport(request, response);
+    return;
+  }
+
   if (request.method !== 'GET') {
     writeText(response, 405, 'Method Not Allowed');
     return;
   }
 
-  const requestUrl = new URL(request.url ?? '/', 'http://127.0.0.1');
   if (requestUrl.pathname === MISSION_PATH) {
     writeHtml(response, 200, renderMissionPage());
     return;
