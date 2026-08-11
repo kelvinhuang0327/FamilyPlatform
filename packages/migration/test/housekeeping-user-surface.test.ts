@@ -6,6 +6,8 @@ import * as path from 'node:path';
 import {
   createAccountingTrustedSessionResolver,
   createHousekeepingUserSurface,
+  HOUSEKEEPING_DAILY_STATS_PATH,
+  HOUSEKEEPING_USER_SURFACE_STATS_API_PATH,
   readHousekeepingData,
   SqliteHousekeepingMigrationRepository,
   startAccountingOutcomeLabDemoLauncher,
@@ -278,6 +280,136 @@ describe('Housekeeping user-facing surface', () => {
       );
     } finally {
       await launcher.stop();
+    }
+  });
+
+  test('renders a selected-day report with stable historical earnings and no writes', async () => {
+    const directory = fs.mkdtempSync(path.join(runtimeRoot, 'daily-report-'));
+    const databaseFilePath = path.join(directory, 'housekeeping.sqlite');
+    const householdId = 'household-daily-report';
+    const surface = createHousekeepingUserSurface({
+      databaseFilePath,
+      resolveTrustedContext: trustedContextFor(householdId),
+      seedHouseholdId: householdId,
+      clock: { now: () => 1_784_937_600_000 },
+    });
+    const server = await startSurfaceServer(surface);
+
+    try {
+      const settingsUrl = `${server.baseUrl}/housekeeping/api/settings`;
+      const recordsUrl = `${server.baseUrl}/housekeeping/api/records`;
+      const initialSettings = await request(settingsUrl);
+      const highRate = await request(settingsUrl, jsonInit('PATCH', {
+        roomBonusConfigs: [{
+          ...initialSettings.json.settings.roomBonusConfigs[0],
+          checkout: 1700,
+        }],
+      }));
+      assert.equal(highRate.status, 200);
+
+      const sameDayRecord = await request(recordsUrl, jsonInit('POST', {
+        housekeeperName: '同日房務員',
+        date: '2026-07-20',
+        roomNumber: '101',
+        cleaningType: 'checkout',
+      }));
+      assert.equal(sameDayRecord.status, 200);
+      assert.equal(sameDayRecord.json.value.totalBonus, 200);
+
+      const adjacentDayRecord = await request(recordsUrl, jsonInit('POST', {
+        housekeeperName: '隔日房務員',
+        date: '2026-07-21',
+        roomNumber: '101',
+        cleaningType: 'checkout',
+      }));
+      assert.equal(adjacentDayRecord.status, 200);
+
+      const currentSettings = await request(settingsUrl, jsonInit('PATCH', {
+        roomBonusConfigs: [{
+          ...highRate.json.value.roomBonusConfigs[0],
+          checkout: 2200,
+        }],
+      }));
+      assert.equal(currentSettings.status, 200);
+
+      const readMigrationRuns = () => {
+        const repository = new SqliteHousekeepingMigrationRepository(databaseFilePath);
+        try {
+          return readHousekeepingData(repository, householdId).migrationRuns;
+        } finally {
+          repository.close();
+        }
+      };
+      const migrationRunsBefore = readMigrationRuns();
+      const recordsBefore = await request(recordsUrl);
+      const settingsBefore = await request(settingsUrl);
+      const selectedDay = await request(
+        `${server.baseUrl}${HOUSEKEEPING_USER_SURFACE_STATS_API_PATH}?date=2026-07-20`,
+      );
+      assert.equal(selectedDay.status, 200);
+      assert.equal(selectedDay.json.stats.date, '2026-07-20');
+      assert.equal(selectedDay.json.stats.recordCount, 2);
+      assert.equal(selectedDay.json.stats.totalRooms, 2);
+      assert.equal(selectedDay.json.stats.totalBonus, 475);
+      assert.equal(selectedDay.json.stats.historicalSettledBonus, 475);
+      assert.equal(selectedDay.json.stats.currentSettingsEstimate, 2900);
+      assert.equal(selectedDay.json.stats.calculatedBonus, 2900);
+      assert.deepEqual(selectedDay.json.stats.statusCounts, {
+        pending: 1,
+        confirmed: 1,
+        audited: 0,
+      });
+      assert.deepEqual(selectedDay.json.stats.roomBreakdown.find(
+        (item: { cleaningType: string }) => item.cleaningType === 'checkout',
+      ), {
+        cleaningType: 'checkout',
+        count: 2,
+        currentSettingsAmount: 4400,
+      });
+      assert.deepEqual(
+        selectedDay.json.stats.records.map((record: { date: string }) => record.date),
+        ['2026-07-20', '2026-07-20'],
+      );
+
+      const adjacentDay = await request(
+        `${server.baseUrl}${HOUSEKEEPING_USER_SURFACE_STATS_API_PATH}?date=2026-07-21`,
+      );
+      assert.equal(adjacentDay.json.stats.recordCount, 1);
+      assert.equal(adjacentDay.json.stats.historicalSettledBonus, 200);
+
+      const emptyDay = await request(
+        `${server.baseUrl}${HOUSEKEEPING_USER_SURFACE_STATS_API_PATH}?date=2026-07-23`,
+      );
+      assert.equal(emptyDay.status, 200);
+      assert.equal(emptyDay.json.stats.recordCount, 0);
+      assert.equal(emptyDay.json.stats.totalRooms, 0);
+      assert.equal(emptyDay.json.stats.historicalSettledBonus, 0);
+      assert.equal(emptyDay.json.stats.currentSettingsEstimate, 0);
+      assert.deepEqual(emptyDay.json.stats.records, []);
+
+      const forgedHousehold = await request(
+        `${server.baseUrl}${HOUSEKEEPING_USER_SURFACE_STATS_API_PATH}?date=2026-07-20&householdId=other-household`,
+      );
+      assert.equal(forgedHousehold.json.stats.historicalSettledBonus, 475);
+      assert.equal(forgedHousehold.json.stats.records.length, 2);
+
+      const reportPage = await request(`${server.baseUrl}${HOUSEKEEPING_DAILY_STATS_PATH}`);
+      assert.equal(reportPage.status, 200);
+      assert.match(reportPage.bodyText, /Daily Stats/);
+      assert.match(reportPage.bodyText, /previous-day/);
+      assert.match(reportPage.bodyText, /next-day/);
+      assert.match(reportPage.bodyText, /data-empty-state/);
+      assert.match(reportPage.bodyText, /href="\/housekeeping"/);
+      assert.match(reportPage.bodyText, /href="\/"/);
+
+      const recordsAfter = await request(recordsUrl);
+      const settingsAfter = await request(settingsUrl);
+      assert.deepEqual(recordsAfter.json.records, recordsBefore.json.records);
+      assert.deepEqual(settingsAfter.json.settings, settingsBefore.json.settings);
+      assert.deepEqual(readMigrationRuns(), migrationRunsBefore);
+    } finally {
+      await server.close();
+      fs.rmSync(directory, { recursive: true, force: true });
     }
   });
 

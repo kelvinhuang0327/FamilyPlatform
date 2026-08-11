@@ -40,6 +40,7 @@ import type {
 import type { UpdateHousekeepingSettingsChanges } from './service.js';
 
 export const HOUSEKEEPING_USER_SURFACE_PATH = '/housekeeping';
+export const HOUSEKEEPING_DAILY_STATS_PATH = '/housekeeping/stats';
 export const HOUSEKEEPING_USER_SURFACE_API_PATH = '/housekeeping/api/records';
 export const HOUSEKEEPING_USER_SURFACE_SETTINGS_API_PATH = '/housekeeping/api/settings';
 export const HOUSEKEEPING_USER_SURFACE_STATS_API_PATH = '/housekeeping/api/stats';
@@ -146,14 +147,38 @@ interface PublicHousekeepingRecord {
   readonly dailySummary?: CommittedHousekeepingRecord['dailySummary'];
 }
 
+interface PublicHousekeepingRoomBreakdown {
+  readonly cleaningType: HousekeepingCleaningType;
+  readonly count: number;
+  readonly currentSettingsAmount: number;
+}
+
 interface PublicHousekeepingStats {
   readonly date?: string;
   readonly recordCount: number;
   readonly totalRooms: number;
+  /** Backward-compatible alias for the persisted historical total. */
   readonly totalBonus: number;
+  readonly historicalSettledBonus: number;
+  /** Backward-compatible alias for the current-settings estimate. */
   readonly calculatedBonus: number;
+  readonly currentSettingsEstimate: number;
   readonly standardDeduction: number;
+  readonly statusCounts: Record<HousekeepingRecordStatus, number>;
+  readonly roomBreakdown: readonly PublicHousekeepingRoomBreakdown[];
+  readonly records: readonly PublicHousekeepingRecord[];
 }
+
+const HOUSEKEEPING_CLEANING_TYPES: readonly HousekeepingCleaningType[] = [
+  'checkout',
+  'vacant',
+  'stay',
+  'stay_deep',
+  'stay_bedding',
+  'public',
+  'simple_stay',
+  'maintenance',
+];
 
 export interface HousekeepingUserSurfaceOptions {
   readonly databaseFilePath?: string | undefined;
@@ -224,28 +249,56 @@ const publicStats = (
   const relevantRecords = date === undefined
     ? records
     : records.filter(record => record.date === date);
-  const totalBonus = relevantRecords.reduce((sum, record) => sum + record.totalBonus, 0);
+  const historicalSettledBonus = relevantRecords.reduce((sum, record) => sum + record.totalBonus, 0);
   const totalRooms = relevantRecords.reduce((sum, record) => sum + record.rooms.length, 0);
-  if (settings === undefined) {
-    return {
-      ...(date === undefined ? {} : { date }),
-      recordCount: relevantRecords.length,
-      totalRooms,
-      totalBonus,
-      calculatedBonus: 0,
-      standardDeduction: 0,
-    };
-  }
-  const calculations = relevantRecords.map(record => calculateHousekeepingBonus({ record, settings }));
+  const statusCounts: Record<HousekeepingRecordStatus, number> = {
+    pending: 0,
+    confirmed: 0,
+    audited: 0,
+  };
+  const roomBreakdown = new Map<HousekeepingCleaningType, PublicHousekeepingRoomBreakdown>(
+    HOUSEKEEPING_CLEANING_TYPES.map(cleaningType => [cleaningType, {
+      cleaningType,
+      count: 0,
+      currentSettingsAmount: 0,
+    }]),
+  );
+  const calculations = settings === undefined
+    ? []
+    : relevantRecords.map(record => calculateHousekeepingBonus({ record, settings }));
   const grossBonus = calculations.reduce((sum, calculation) => sum + calculation.grossBonus, 0);
   const standardDeduction = calculations[0]?.standardDeduction ?? 0;
+  relevantRecords.forEach((record, recordIndex) => {
+    statusCounts[record.status] += 1;
+    record.rooms.forEach((room, roomIndex) => {
+      const current = roomBreakdown.get(room.cleaningType) ?? {
+        cleaningType: room.cleaningType,
+        count: 0,
+        currentSettingsAmount: 0,
+      };
+      roomBreakdown.set(room.cleaningType, {
+        cleaningType: current.cleaningType,
+        count: current.count + 1,
+        currentSettingsAmount: current.currentSettingsAmount
+          + (calculations[recordIndex]?.rooms[roomIndex]?.amount ?? 0),
+      });
+    });
+  });
+  const currentSettingsEstimate = settings === undefined
+    ? 0
+    : Math.max(0, grossBonus - standardDeduction);
   return {
     ...(date === undefined ? {} : { date }),
     recordCount: relevantRecords.length,
     totalRooms,
-    totalBonus,
-    calculatedBonus: Math.max(0, grossBonus - standardDeduction),
+    totalBonus: historicalSettledBonus,
+    historicalSettledBonus,
+    calculatedBonus: currentSettingsEstimate,
+    currentSettingsEstimate,
     standardDeduction,
+    statusCounts,
+    roomBreakdown: [...roomBreakdown.values()],
+    records: relevantRecords.map(record => publicRecord(record, settings)),
   };
 };
 
@@ -630,7 +683,7 @@ const renderHousekeepingHtml = (): string => `<!doctype html>
     </section>
 
     <section class="panel" aria-labelledby="stats-title">
-      <div class="record-header"><div><h2 id="stats-title">Daily result</h2><p class="record-meta">Historical totals use confirmed record snapshots; the estimate reuses current canonical settings.</p></div><button id="stats-reload-button" class="secondary" type="button">Refresh result</button></div>
+      <div class="record-header"><div><h2 id="stats-title">Daily result</h2><p class="record-meta">Historical totals use persisted record snapshots; the estimate reuses current canonical settings.</p></div><div class="record-actions"><a class="home-link" href="/housekeeping/stats">Open Daily Stats report</a><button id="stats-reload-button" class="secondary" type="button">Refresh result</button></div></div>
       <div class="form-grid"><label>Date <input id="stats-date" type="date"></label></div>
       <div id="stats-state" class="state">Loading Housekeeping result…</div>
       <div id="stats-result" class="calculation-summary" hidden></div>
@@ -1053,6 +1106,177 @@ const renderHousekeepingHtml = (): string => `<!doctype html>
 </body>
 </html>`;
 
+const renderHousekeepingDailyStatsHtml = (): string => `<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Daily Stats | Housekeeping | Family Platform</title>
+  <style>
+    :root { color-scheme: light; font-family: Inter, ui-sans-serif, system-ui, sans-serif; color: #17202a; background: #f4f7f8; }
+    * { box-sizing: border-box; }
+    body { margin: 0; }
+    main { width: min(1120px, calc(100% - 32px)); margin: 0 auto; padding: 32px 0 56px; }
+    h1, h2, h3, p { margin-top: 0; }
+    h1 { margin-bottom: 8px; font-size: clamp(1.75rem, 4vw, 2.5rem); }
+    h2 { margin-bottom: 16px; font-size: 1.2rem; }
+    h3 { margin-bottom: 8px; font-size: 1rem; }
+    .lede { max-width: 760px; color: #52606d; margin-bottom: 18px; }
+    .app-header, .report-toolbar, .section-header { display: flex; align-items: flex-start; justify-content: space-between; gap: 16px; }
+    .nav-links { display: flex; flex-wrap: wrap; gap: 12px; }
+    .home-link, .back-link { color: #18556a; font-weight: 750; text-decoration: none; white-space: nowrap; }
+    .home-link:hover, .home-link:focus-visible, .back-link:hover, .back-link:focus-visible { text-decoration: underline; }
+    .panel { background: #fff; border: 1px solid #d7e0e5; border-radius: 16px; box-shadow: 0 8px 24px rgb(28 48 64 / 6%); padding: 22px; margin-top: 18px; }
+    .report-toolbar { align-items: end; flex-wrap: wrap; }
+    .date-control { min-width: 220px; flex: 1 1 220px; }
+    label { display: grid; gap: 7px; color: #364152; font-size: .9rem; font-weight: 650; }
+    input, button { font: inherit; }
+    input { width: 100%; min-height: 42px; border: 1px solid #b8c7d1; border-radius: 9px; padding: 8px 10px; background: #fff; color: #17202a; }
+    input:focus, button:focus-visible { outline: 3px solid #9ed8e5; outline-offset: 2px; }
+    button { min-height: 42px; border: 0; border-radius: 9px; padding: 8px 14px; background: #126782; color: #fff; cursor: pointer; font-weight: 700; }
+    button.secondary { background: #e9f1f4; color: #18556a; }
+    button:disabled { cursor: wait; opacity: .62; }
+    .state { color: #52606d; padding: 22px 0 6px; }
+    .state.error { color: #8a2730; }
+    .stats-grid { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 14px; margin-top: 18px; }
+    .metric { border: 1px solid #d7e0e5; border-radius: 12px; padding: 16px; background: #fbfdfd; }
+    .metric-label { color: #52606d; font-size: .82rem; font-weight: 700; }
+    .metric-value { margin: 5px 0 0; font-size: 1.5rem; font-weight: 800; }
+    .note { color: #52606d; font-size: .9rem; }
+    .empty-state { border: 1px dashed #b8c7d1; border-radius: 12px; padding: 22px; margin-top: 18px; color: #52606d; background: #f8fbfc; }
+    .table-wrap { overflow-x: auto; }
+    table { width: 100%; border-collapse: collapse; }
+    th, td { padding: 10px 8px; border-bottom: 1px solid #e3eaee; text-align: left; vertical-align: top; }
+    th { color: #52606d; font-size: .78rem; text-transform: uppercase; letter-spacing: .04em; }
+    .number { text-align: right; white-space: nowrap; }
+    .status-line { margin: 16px 0 0; color: #52606d; }
+    .record-list { display: grid; gap: 12px; }
+    .record-card { border: 1px solid #d7e0e5; border-radius: 12px; padding: 16px; background: #fbfdfd; }
+    .record-card-header { display: flex; justify-content: space-between; gap: 12px; }
+    .record-card h3 { margin-bottom: 4px; }
+    .record-meta { color: #52606d; font-size: .88rem; }
+    .room-summary { margin: 12px 0 0; padding: 10px 12px; border-radius: 9px; background: #f0f5f6; color: #364152; }
+    .historical { color: #1b5e31; font-weight: 750; }
+    @media (max-width: 850px) { .stats-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
+    @media (max-width: 560px) { main { width: min(100% - 20px, 1120px); padding-top: 20px; } .panel { padding: 16px; border-radius: 12px; } .app-header, .section-header, .report-toolbar { display: grid; } .stats-grid { grid-template-columns: 1fr; } .nav-links { justify-content: flex-start; } .record-card-header { display: grid; } }
+  </style>
+</head>
+<body>
+  <main>
+    <header class="app-header">
+      <div>
+        <nav class="nav-links" aria-label="Housekeeping navigation"><a class="back-link" href="/housekeeping">← Housekeeping</a><a class="home-link" href="/">Family Platform Home</a></nav>
+        <h1>Daily Stats</h1>
+        <p class="lede">Read-only daily operations for the trusted household. Historical settled earnings come from persisted record snapshots; the current-settings estimate is shown separately.</p>
+      </div>
+    </header>
+
+    <section class="panel" aria-labelledby="report-title">
+      <div class="section-header"><div><h2 id="report-title">Housekeeping daily report</h2><p class="note">The report uses the legacy work-date field and includes every record status for the selected day.</p></div></div>
+      <form id="stats-form" class="report-toolbar">
+        <label class="date-control">Date <input id="stats-date" type="date" required></label>
+        <button id="previous-day" class="secondary" type="button">Previous day</button>
+        <button id="next-day" class="secondary" type="button">Next day</button>
+        <button type="submit">View report</button>
+      </form>
+      <div id="stats-state" class="state">Loading daily report…</div>
+      <div id="report-content" hidden>
+        <p id="selected-date" class="status-line"></p>
+        <div id="summary-grid" class="stats-grid"></div>
+        <p id="empty-state" class="empty-state" data-empty-state hidden>No Housekeeping records for this date.</p>
+
+        <section class="panel" aria-labelledby="breakdown-title">
+          <h2 id="breakdown-title">Work type breakdown</h2>
+          <p class="note">Per-type amounts are current-settings estimates. Historical settled earnings are shown in the record list and summary card.</p>
+          <div class="table-wrap"><table><thead><tr><th>Work type</th><th class="number">Rooms</th><th class="number">Current-settings estimate</th></tr></thead><tbody id="breakdown-body"></tbody></table></div>
+          <p id="status-line" class="status-line"></p>
+        </section>
+
+        <section class="panel" aria-labelledby="records-title">
+          <h2 id="records-title">Records for selected day</h2>
+          <div id="records-list" class="record-list"></div>
+        </section>
+      </div>
+    </section>
+  </main>
+  <script>
+    (() => {
+      const form = document.getElementById('stats-form');
+      const dateInput = document.getElementById('stats-date');
+      const previousDay = document.getElementById('previous-day');
+      const nextDay = document.getElementById('next-day');
+      const state = document.getElementById('stats-state');
+      const content = document.getElementById('report-content');
+      const selectedDate = document.getElementById('selected-date');
+      const summaryGrid = document.getElementById('summary-grid');
+      const emptyState = document.getElementById('empty-state');
+      const breakdownBody = document.getElementById('breakdown-body');
+      const statusLine = document.getElementById('status-line');
+      const recordsList = document.getElementById('records-list');
+
+      const escapeHtml = (value) => String(value ?? '').replace(/[&<>'"]/g, (character) => ({
+        '&': '&amp;', '<': '&lt;', '>': '&gt;', "'": '&#39;', '"': '&quot;'
+      })[character]);
+      const money = (value) => 'NT$ ' + Number(value ?? 0).toLocaleString();
+      const dateWithOffset = (date, offset) => {
+        const value = new Date(date + 'T00:00:00Z');
+        value.setUTCDate(value.getUTCDate() + offset);
+        return value.toISOString().slice(0, 10);
+      };
+      const requestReport = async (date) => {
+        const response = await fetch('/housekeeping/api/stats?date=' + encodeURIComponent(date), { method: 'GET' });
+        const payload = await response.json().catch(() => ({}));
+        if (!response.ok || payload.ok === false) throw new Error(payload.error?.message || 'Daily report could not be loaded.');
+        return payload;
+      };
+      const metric = (label, value, className) => '<div class="metric"><div class="metric-label">' + escapeHtml(label) + '</div><div class="metric-value ' + (className || '') + '">' + escapeHtml(value) + '</div></div>';
+      const recordCard = (record) => {
+        const rooms = Array.isArray(record.rooms) ? record.rooms : [];
+        const roomText = rooms.length === 0 ? 'No room details' : rooms.map((room) => escapeHtml(room.roomNumber) + ' · ' + escapeHtml(room.cleaningType)).join(', ');
+        return '<article class="record-card"><div class="record-card-header"><div><h3>' + escapeHtml(record.housekeeperName) + '</h3><div class="record-meta">Status: ' + escapeHtml(record.status) + ' · ' + rooms.length + ' room(s)</div></div><div class="historical">' + money(record.totalBonus) + ' settled</div></div><p class="room-summary">' + roomText + '</p></article>';
+      };
+      const renderReport = (payload) => {
+        const stats = payload.stats;
+        const reportRecords = Array.isArray(stats.records) ? stats.records : [];
+        const breakdown = Array.isArray(stats.roomBreakdown) ? stats.roomBreakdown : [];
+        selectedDate.textContent = 'Selected date: ' + stats.date;
+        summaryGrid.innerHTML = [
+          metric('Work records', stats.recordCount),
+          metric('Rooms / work count', stats.totalRooms),
+          metric('Historical settled bonus', money(stats.historicalSettledBonus ?? stats.totalBonus), 'historical'),
+          metric('Current-settings estimate', money(stats.currentSettingsEstimate ?? stats.calculatedBonus))
+        ].join('');
+        emptyState.hidden = reportRecords.length !== 0;
+        breakdownBody.innerHTML = breakdown.map((row) => '<tr><td>' + escapeHtml(row.cleaningType) + '</td><td class="number">' + escapeHtml(row.count) + '</td><td class="number">' + money(row.currentSettingsAmount) + '</td></tr>').join('') || '<tr><td colspan="3">No room work recorded.</td></tr>';
+        const statusCounts = stats.statusCounts || {};
+        statusLine.textContent = 'Statuses included: pending ' + Number(statusCounts.pending || 0) + ' · confirmed ' + Number(statusCounts.confirmed || 0) + ' · audited ' + Number(statusCounts.audited || 0) + ' · standard deduction used for estimate ' + money(stats.standardDeduction);
+        recordsList.innerHTML = reportRecords.map(recordCard).join('') || '<p class="state">No records for this date.</p>';
+        content.hidden = false;
+      };
+      const loadReport = async () => {
+        const date = dateInput.value;
+        if (!date) return;
+        state.className = 'state';
+        state.textContent = 'Loading daily report…';
+        try {
+          renderReport(await requestReport(date));
+          state.textContent = 'Daily report loaded from canonical read-only data.';
+        } catch (error) {
+          content.hidden = true;
+          state.className = 'state error';
+          state.textContent = error instanceof Error ? error.message : 'Daily report could not be loaded.';
+        }
+      };
+      dateInput.value = new Date().toISOString().slice(0, 10);
+      form.addEventListener('submit', (event) => { event.preventDefault(); void loadReport(); });
+      previousDay.addEventListener('click', () => { dateInput.value = dateWithOffset(dateInput.value, -1); void loadReport(); });
+      nextDay.addEventListener('click', () => { dateInput.value = dateWithOffset(dateInput.value, 1); void loadReport(); });
+      void loadReport();
+    })();
+  </script>
+</body>
+</html>`;
+
 export function createHousekeepingUserSurface(
   options: HousekeepingUserSurfaceOptions,
 ): HousekeepingUserSurface {
@@ -1070,6 +1294,7 @@ export function createHousekeepingUserSurface(
   if (seedHouseholdId !== undefined) seedHousekeepingRepository(repository, seedHouseholdId, clock);
   const service = createHousekeepingCommandService({ repository, clock });
   const pageHtml = renderHousekeepingHtml();
+  const dailyStatsHtml = renderHousekeepingDailyStatsHtml();
 
   const handleApiRequest = async (
     req: http.IncomingMessage,
@@ -1191,6 +1416,14 @@ export function createHousekeepingUserSurface(
           return;
         }
         sendHtml(res, pageHtml);
+        return;
+      }
+      if (url.pathname === HOUSEKEEPING_DAILY_STATS_PATH) {
+        if (req.method !== 'GET') {
+          sendMethodNotAllowed(res, 'GET');
+          return;
+        }
+        sendHtml(res, dailyStatsHtml);
         return;
       }
       if (url.pathname === HOUSEKEEPING_USER_SURFACE_SETTINGS_API_PATH
