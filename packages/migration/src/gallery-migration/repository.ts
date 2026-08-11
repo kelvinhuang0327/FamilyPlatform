@@ -400,6 +400,40 @@ export class SqliteGalleryImportRepository {
     });
   }
 
+  listCommittedMedia(): GalleryCommittedMediaRecord[] {
+    this.#assertOpen();
+    return databaseCall(() => {
+      const rows = this.#database.prepare(`
+        SELECT media.import_run_id, media.media_id, media.content_sha256, media.mime_type,
+               media.byte_length, media.object_relative_key, media.display_name,
+               media.album_ids_json, media.tag_ids_json, media.source_created_at, media.committed_at
+        FROM gallery_committed_media media
+        JOIN gallery_import_runs run ON run.import_run_id = media.import_run_id
+        WHERE run.status = 'committed'
+        ORDER BY media.entry_order ASC
+      `).all();
+      return rows.map(row => this.#decodeMediaRow(row));
+    });
+  }
+
+  findCommittedMediaById(mediaId: string): GalleryCommittedMediaRecord | undefined {
+    this.#assertOpen();
+    return databaseCall(() => {
+      const row = this.#database.prepare(`
+        SELECT media.import_run_id, media.media_id, media.content_sha256, media.mime_type,
+               media.byte_length, media.object_relative_key, media.display_name,
+               media.album_ids_json, media.tag_ids_json, media.source_created_at, media.committed_at
+        FROM gallery_committed_media media
+        JOIN gallery_import_runs run ON run.import_run_id = media.import_run_id
+        WHERE run.status = 'committed' AND media.media_id = ?
+        ORDER BY media.entry_order DESC
+        LIMIT 1
+      `).get(mediaId);
+      if (!row) return undefined;
+      return this.#decodeMediaRow(row);
+    });
+  }
+
   listObjectReferencesByRun(importRunId: string): GalleryObjectReferenceRecord[] {
     this.#assertOpen();
     return databaseCall(() => {

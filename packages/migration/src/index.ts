@@ -28,6 +28,7 @@ export * from './family-platform-v2/accounting.js';
 export * from './family-platform-v2/envelope.js';
 export * from './family-platform-v2/gallery.js';
 export * from './family-platform-v2/housekeeping.js';
+export * from './gallery-user-surface.js';
 export * from './gallery-migration/index.js';
 export * from './housekeeping/index.js';
 export * from './accounting-outcome-lab/index.js';

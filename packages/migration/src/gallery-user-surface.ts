@@ -1,0 +1,670 @@
+import * as http from 'node:http';
+import * as fs from 'node:fs';
+import * as path from 'node:path';
+import { randomUUID } from 'node:crypto';
+
+import { ALLOWED_IMAGE_MIMES } from './family-platform-v2/gallery.js';
+import {
+  executeGalleryImportCommit,
+  GalleryCommitError,
+  type GalleryImportCommitResult,
+} from './gallery-migration/commit.js';
+import {
+  runGalleryMigrationPreview,
+  type GalleryMigrationPreviewResult,
+} from './gallery-migration/preview.js';
+import {
+  SqliteGalleryImportRepository,
+  type GalleryCommittedMediaRecord,
+} from './gallery-migration/repository.js';
+import {
+  computeObjectRelativeKey,
+  SqliteGalleryContentStorage,
+} from './gallery-migration/storage.js';
+
+export const GALLERY_USER_SURFACE_PATH = '/gallery';
+export const GALLERY_PREVIEW_PATH = `${GALLERY_USER_SURFACE_PATH}/preview`;
+export const GALLERY_COMMIT_PATH = `${GALLERY_USER_SURFACE_PATH}/commit`;
+
+const GALLERY_MEDIA_PATH_PREFIX = `${GALLERY_USER_SURFACE_PATH}/media/`;
+const MAX_IMPORT_BODY_BYTES = 2 * 1024 * 1024;
+const MAX_MEDIA_ID_LENGTH = 256;
+
+interface GalleryPreviewSession {
+  readonly backup: unknown;
+  readonly preview: GalleryMigrationPreviewResult;
+}
+
+type GalleryPageState =
+  | { readonly status: 'success'; readonly media: readonly GalleryCommittedMediaRecord[] }
+  | { readonly status: 'error'; readonly message: string };
+
+type GalleryMediaPageState =
+  | { readonly status: 'available'; readonly media: GalleryCommittedMediaRecord }
+  | { readonly status: 'not_found' }
+  | { readonly status: 'unavailable' };
+
+interface GalleryPreviewResponse {
+  readonly status: GalleryMigrationPreviewResult['status'];
+  readonly acceptedMediaCount: number;
+  readonly rejectedMediaCount: number;
+  readonly duplicateMediaCount: number;
+  readonly privacyExcludedCount: number;
+  readonly acceptedByteTotal: number;
+  readonly albumCount: number;
+  readonly tagCount: number;
+  readonly unresolvedAlbumRefCount: number;
+  readonly unresolvedTagRefCount: number;
+  readonly warningCount: number;
+  readonly commitReady: boolean;
+}
+
+interface GalleryCommitResponse {
+  readonly status: GalleryImportCommitResult['status'];
+  readonly committedMediaCount: number;
+  readonly uniqueObjectCount: number;
+  readonly deduplicatedRefCount: number;
+  readonly isIdempotentReplay: boolean;
+}
+
+const isRecord = (value: unknown): value is Record<string, unknown> =>
+  typeof value === 'object' && value !== null && !Array.isArray(value);
+
+const escapeHtml = (value: string): string => value
+  .replaceAll('&', '&amp;')
+  .replaceAll('<', '&lt;')
+  .replaceAll('>', '&gt;')
+  .replaceAll('"', '&quot;')
+  .replaceAll("'", '&#39;');
+
+const sendJson = (res: http.ServerResponse, status: number, payload: unknown): void => {
+  if (res.headersSent || !res.writable) return;
+  const body = JSON.stringify(payload);
+  res.writeHead(status, {
+    'Content-Type': 'application/json; charset=utf-8',
+    'Cache-Control': 'no-store',
+  });
+  res.end(body);
+};
+
+const sendJsonError = (res: http.ServerResponse, status: number, code: string): void => {
+  sendJson(res, status, { ok: false, error: { code } });
+};
+
+const sendHtml = (res: http.ServerResponse, status: number, body: string): void => {
+  if (res.headersSent || !res.writable) return;
+  res.writeHead(status, {
+    'Content-Type': 'text/html; charset=utf-8',
+    'Cache-Control': 'no-store',
+  });
+  res.end(body);
+};
+
+const sendMethodNotAllowed = (res: http.ServerResponse, allowed: string): void => {
+  res.setHeader('Allow', allowed);
+  sendJsonError(res, 405, 'method_not_allowed');
+};
+
+const readRequestBody = (req: http.IncomingMessage): Promise<string> => new Promise((resolve, reject) => {
+  const declaredLength = req.headers['content-length'];
+  if (typeof declaredLength === 'string') {
+    const parsedLength = Number(declaredLength);
+    if (Number.isFinite(parsedLength) && parsedLength > MAX_IMPORT_BODY_BYTES) {
+      req.resume();
+      reject(new Error('request body too large'));
+      return;
+    }
+  }
+
+  const chunks: Buffer[] = [];
+  let totalBytes = 0;
+  let settled = false;
+
+  const settleError = (error: Error): void => {
+    if (settled) return;
+    settled = true;
+    chunks.length = 0;
+    reject(error);
+  };
+
+  req.on('data', (chunk: Buffer) => {
+    if (settled) return;
+    totalBytes += chunk.length;
+    if (totalBytes > MAX_IMPORT_BODY_BYTES) {
+      req.resume();
+      settleError(new Error('request body too large'));
+      return;
+    }
+    chunks.push(chunk);
+  });
+  req.on('aborted', () => settleError(new Error('request aborted')));
+  req.on('error', error => settleError(error instanceof Error ? error : new Error('request failed')));
+  req.on('end', () => {
+    if (settled) return;
+    settled = true;
+    resolve(Buffer.concat(chunks).toString('utf8'));
+  });
+});
+
+const parseJsonBody = (body: string): Record<string, unknown> | undefined => {
+  try {
+    const parsed: unknown = JSON.parse(body);
+    return isRecord(parsed) ? parsed : undefined;
+  } catch {
+    return undefined;
+  }
+};
+
+const formatTimestamp = (value: number | undefined): string | undefined => {
+  if (value === undefined) return undefined;
+  const date = new Date(value);
+  return Number.isNaN(date.getTime()) ? undefined : date.toISOString();
+};
+
+const safeDisplayName = (media: GalleryCommittedMediaRecord): string => {
+  const raw = typeof media.displayName === 'string' ? media.displayName : '';
+  const normalized = raw.replaceAll('\\', '/');
+  const candidate = normalized.split('/').at(-1)?.replace(/[\u0000-\u001f\u007f]/g, '').trim() ?? '';
+  if (candidate.length === 0 || candidate === '.' || candidate === '..') return 'Gallery media';
+  return candidate.slice(0, 160);
+};
+
+const safeReferenceList = (references: readonly string[] | undefined): string => {
+  if (!references || references.length === 0) return '<span class="record-meta">None recorded</span>';
+  return references
+    .map(reference => `<span class="reference-chip">${escapeHtml(reference)}</span>`)
+    .join(' ');
+};
+
+const mediaPagePath = (mediaId: string): string =>
+  `${GALLERY_MEDIA_PATH_PREFIX}${encodeURIComponent(mediaId)}`;
+
+const mediaContentPath = (mediaId: string): string => `${mediaPagePath(mediaId)}/content`;
+
+const safeMediaIdFromPath = (rawId: string): string | undefined => {
+  try {
+    const mediaId = decodeURIComponent(rawId);
+    if (
+      mediaId.length === 0
+      || mediaId.length > MAX_MEDIA_ID_LENGTH
+      || mediaId.includes('/')
+      || mediaId.includes('\\')
+      || mediaId.includes('\0')
+      || mediaId.includes('..')
+    ) {
+      return undefined;
+    }
+    return mediaId;
+  } catch {
+    return undefined;
+  }
+};
+
+const listCanonicalMedia = (databaseFilePath: string): GalleryCommittedMediaRecord[] => {
+  if (!fs.existsSync(databaseFilePath)) return [];
+  const repository = new SqliteGalleryImportRepository(databaseFilePath);
+  try {
+    return repository.listCommittedMedia();
+  } finally {
+    repository.close();
+  }
+};
+
+const findCanonicalMedia = (
+  databaseFilePath: string,
+  mediaId: string,
+): GalleryCommittedMediaRecord | undefined => {
+  if (!fs.existsSync(databaseFilePath)) return undefined;
+  const repository = new SqliteGalleryImportRepository(databaseFilePath);
+  try {
+    return repository.findCommittedMediaById(mediaId);
+  } finally {
+    repository.close();
+  }
+};
+
+const readCanonicalMediaObject = (
+  objectRootPath: string,
+  media: GalleryCommittedMediaRecord,
+): Buffer => {
+  if (!ALLOWED_IMAGE_MIMES.has(media.mimeType)) {
+    throw new Error('unsupported canonical media type');
+  }
+  if (media.objectRelativeKey !== computeObjectRelativeKey(media.contentSha256)) {
+    throw new Error('canonical object reference mismatch');
+  }
+  if (!fs.existsSync(objectRootPath)) {
+    throw new Error('canonical object store unavailable');
+  }
+  const storage = new SqliteGalleryContentStorage(objectRootPath);
+  const data = storage.readObject(media.contentSha256);
+  if (data.byteLength !== media.byteLength) {
+    throw new Error('canonical object length mismatch');
+  }
+  return data;
+};
+
+const safePreviewResponse = (preview: GalleryMigrationPreviewResult): GalleryPreviewResponse => {
+  const warningCount = preview.rejectedCount
+    + preview.duplicateCount
+    + preview.privacyExcludedCount
+    + preview.unresolvedAlbumRefCount
+    + preview.unresolvedTagRefCount;
+  return {
+    status: preview.status,
+    acceptedMediaCount: preview.acceptedCount,
+    rejectedMediaCount: preview.rejectedCount,
+    duplicateMediaCount: preview.duplicateCount,
+    privacyExcludedCount: preview.privacyExcludedCount,
+    acceptedByteTotal: preview.acceptedByteTotal,
+    albumCount: preview.albumCount,
+    tagCount: preview.tagCount,
+    unresolvedAlbumRefCount: preview.unresolvedAlbumRefCount,
+    unresolvedTagRefCount: preview.unresolvedTagRefCount,
+    warningCount,
+    commitReady: preview.status === 'success' && preview.acceptedCount > 0,
+  };
+};
+
+const safeCommitResponse = (result: GalleryImportCommitResult): GalleryCommitResponse => ({
+  status: result.status,
+  committedMediaCount: result.committedMediaCount,
+  uniqueObjectCount: result.uniqueObjectCount,
+  deduplicatedRefCount: result.deduplicatedRefCount,
+  isIdempotentReplay: result.isIdempotentReplay,
+});
+
+const renderMediaCards = (media: readonly GalleryCommittedMediaRecord[]): string => {
+  if (media.length === 0) {
+    return '<p class="empty-state" data-testid="gallery-empty">No canonical Gallery media has been committed yet.</p>';
+  }
+
+  return `<div class="media-grid" data-testid="gallery-grid">
+${media.map(item => {
+  const title = safeDisplayName(item);
+  return `        <a class="media-card" href="${escapeHtml(mediaPagePath(item.mediaId))}" data-testid="gallery-media-card">
+          <img src="${escapeHtml(mediaContentPath(item.mediaId))}" alt="${escapeHtml(title)}" loading="lazy" data-testid="gallery-media-thumbnail">
+          <span class="media-card-copy"><strong>${escapeHtml(title)}</strong><span>${escapeHtml(formatTimestamp(item.sourceCreatedAt) ?? 'Date unavailable')}</span></span>
+        </a>`;
+}).join('\n')}
+      </div>`;
+};
+
+const renderImportPanel = (): string => `
+      <section class="panel import-panel" aria-labelledby="gallery-import-title">
+        <h2 id="gallery-import-title">Import a supported Gallery backup</h2>
+        <p class="record-meta">Supported source: <code>family-platform-local-backup</code> version 2 JSON with a Gallery domain. Preview is non-mutating; Commit Import is the only Gallery mutation.</p>
+        <label class="field-label" for="gallery-source-input">Backup JSON</label>
+        <textarea id="gallery-source-input" data-testid="gallery-source-input" rows="8" spellcheck="false" placeholder="Paste one supported Gallery Backup v2 JSON source"></textarea>
+        <div class="import-actions">
+          <button type="button" data-testid="gallery-preview-button">Preview import</button>
+          <button type="button" data-testid="gallery-commit-button" disabled>Commit Import</button>
+        </div>
+        <p class="state" data-testid="gallery-import-status" aria-live="polite">Choose a supported source, then preview it.</p>
+        <p class="import-summary" data-testid="gallery-preview-summary" hidden></p>
+      </section>
+      <script>
+        (() => {
+          const sourceInput = document.querySelector('[data-testid="gallery-source-input"]');
+          const previewButton = document.querySelector('[data-testid="gallery-preview-button"]');
+          const commitButton = document.querySelector('[data-testid="gallery-commit-button"]');
+          const status = document.querySelector('[data-testid="gallery-import-status"]');
+          const summary = document.querySelector('[data-testid="gallery-preview-summary"]');
+          let previewToken = null;
+
+          const setStatus = (message, state) => {
+            status.textContent = message;
+            status.dataset.state = state;
+          };
+
+          const resetPreview = () => {
+            previewToken = null;
+            commitButton.disabled = true;
+            summary.hidden = true;
+            summary.textContent = '';
+          };
+
+          const postJson = async (url, payload) => {
+            const response = await fetch(url, {
+              method: 'POST',
+              headers: { 'content-type': 'application/json' },
+              body: JSON.stringify(payload),
+            });
+            let body;
+            try { body = await response.json(); } catch { body = { ok: false, error: { code: 'invalid_response' } }; }
+            return { response, body };
+          };
+
+          previewButton.addEventListener('click', async () => {
+            resetPreview();
+            let backup;
+            try {
+              backup = JSON.parse(sourceInput.value);
+            } catch {
+              setStatus('Source must be valid JSON.', 'error');
+              return;
+            }
+            setStatus('Validating source and preparing a non-mutating preview…', 'pending');
+            try {
+              const result = await postJson('/gallery/preview', { backup });
+              const data = result.body.data;
+              if (data) {
+                summary.textContent = 'Preview: ' + data.acceptedMediaCount + ' media item(s), ' + data.warningCount + ' warning(s), ' + data.acceptedByteTotal + ' byte(s).';
+                summary.hidden = false;
+              }
+              if (!result.body.ok) {
+                setStatus('The source was rejected safely. Check the supported Gallery Backup v2 structure.', 'error');
+                return;
+              }
+              previewToken = data.previewToken;
+              if (!data.commitReady) {
+                setStatus('Preview found no committable media. Correct the source and preview it again.', 'error');
+                return;
+              }
+              commitButton.disabled = false;
+              setStatus('Preview succeeded. Choose Commit Import explicitly to persist canonical media.', 'success');
+            } catch {
+              setStatus('The preview could not be created.', 'error');
+            }
+          });
+
+          commitButton.addEventListener('click', async () => {
+            if (previewToken === null) return;
+            commitButton.disabled = true;
+            setStatus('Committing through the canonical Gallery importer…', 'pending');
+            try {
+              const result = await postJson('/gallery/commit', { previewToken });
+              if (!result.body.ok) {
+                setStatus('The import could not be committed. Preview the source again and retry.', 'error');
+                commitButton.disabled = false;
+                return;
+              }
+              window.location.assign('/gallery?imported=1');
+            } catch {
+              setStatus('The import could not be committed.', 'error');
+              commitButton.disabled = false;
+            }
+          });
+
+          sourceInput.addEventListener('input', resetPreview);
+        })();
+      </script>`;
+
+const renderGalleryPage = (state: GalleryPageState, imported: boolean): string => {
+  const body = state.status === 'error'
+    ? `<p class="error-state" data-testid="gallery-error">${escapeHtml(state.message)}</p>`
+    : `${imported ? '<p class="success-state" data-testid="gallery-import-success">Gallery import committed. Canonical media is now available below.</p>' : ''}
+      <section class="panel" aria-labelledby="gallery-media-title">
+        <div class="section-heading"><div><p class="eyebrow">CANONICAL GALLERY</p><h2 id="gallery-media-title">Your media</h2></div><span class="count-badge" data-testid="gallery-media-count">${state.media.length} item${state.media.length === 1 ? '' : 's'}</span></div>
+        ${renderMediaCards(state.media)}
+      </section>
+      ${renderImportPanel()}`;
+
+  return `<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>Gallery | Family Platform</title>
+    <style>
+      :root { color-scheme: light; font-family: Inter, ui-sans-serif, system-ui, sans-serif; color: #17202a; background: #f4f7f8; }
+      * { box-sizing: border-box; }
+      body { margin: 0; min-width: 320px; background: linear-gradient(145deg, #f4f7f8 0%, #eaf4f4 100%); }
+      main { width: min(1160px, calc(100% - 32px)); margin: 0 auto; padding: 32px 0 56px; }
+      h1, h2, p { margin-top: 0; } h1 { margin-bottom: 8px; font-size: clamp(1.9rem, 4vw, 3rem); } h2 { margin-bottom: 6px; font-size: 1.25rem; }
+      .app-header, .section-heading { display: flex; align-items: flex-start; justify-content: space-between; gap: 16px; }
+      .home-link { color: #18556a; font-weight: 750; text-decoration: none; white-space: nowrap; } .home-link:hover, .home-link:focus-visible { text-decoration: underline; }
+      .lede, .record-meta, .state { color: #52606d; } .lede { max-width: 740px; line-height: 1.55; }
+      .eyebrow { margin-bottom: 6px; color: #327e82; font-size: .76rem; font-weight: 850; letter-spacing: .12em; }
+      .panel { margin-top: 18px; padding: 22px; border: 1px solid #d7e0e5; border-radius: 16px; background: rgba(255, 255, 255, .94); box-shadow: 0 8px 24px rgb(28 48 64 / 6%); }
+      .count-badge, .reference-chip { display: inline-block; border-radius: 999px; background: #edf6f4; color: #22666a; font-size: .82rem; font-weight: 750; }
+      .count-badge { padding: 7px 10px; white-space: nowrap; } .media-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(210px, 1fr)); gap: 14px; margin-top: 18px; }
+      .media-card { min-width: 0; overflow: hidden; border: 1px solid #d7e0e5; border-radius: 14px; color: inherit; background: #fff; text-decoration: none; box-shadow: 0 5px 16px rgb(28 48 64 / 5%); }
+      .media-card:hover, .media-card:focus-visible { border-color: #4d9b9b; box-shadow: 0 8px 20px rgb(28 48 64 / 11%); }
+      .media-card img { display: block; width: 100%; aspect-ratio: 4 / 3; object-fit: cover; background: #eaf1f2; }
+      .media-card-copy { display: grid; gap: 4px; padding: 12px; } .media-card-copy span { color: #52606d; font-size: .82rem; }
+      .empty-state, .error-state, .success-state { margin: 0; padding: 16px; border-radius: 10px; } .empty-state { background: #f0f5f6; color: #52606d; } .error-state { background: #fff4f4; color: #8a2730; } .success-state { background: #edf8f1; color: #21613a; }
+      .import-panel { display: grid; gap: 10px; } .field-label { color: #52606d; font-size: .85rem; font-weight: 700; }
+      textarea { width: 100%; resize: vertical; padding: 10px 12px; border: 1px solid #c5d3da; border-radius: 8px; color: #17202a; background: #fbfdfe; font: inherit; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: .85rem; }
+      .import-actions { display: flex; flex-wrap: wrap; gap: 10px; margin-top: 4px; } button { padding: 10px 14px; border: 0; border-radius: 8px; color: #fff; background: #18556a; font: inherit; font-weight: 750; cursor: pointer; } button:disabled { cursor: not-allowed; opacity: .5; }
+      .import-summary { margin: 0; padding: 10px 12px; border-radius: 8px; background: #eef6f8; color: #18556a; font-weight: 700; }
+      .reference-chip { margin: 0 4px 4px 0; padding: 4px 8px; overflow-wrap: anywhere; } .visually-hidden { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; }
+      @media (max-width: 640px) { main { width: min(100% - 20px, 1160px); padding-top: 20px; } .app-header, .section-heading { display: grid; } .panel { padding: 16px; border-radius: 12px; } }
+    </style>
+  </head>
+  <body>
+    <main data-testid="gallery-page">
+      <header class="app-header"><div><p class="eyebrow">FAMILY PLATFORM</p><h1>Gallery</h1><p class="lede">Browse canonical family media and import one supported Gallery Backup v2 source.</p></div><a class="home-link" href="/">← Family Platform Home</a></header>
+${body}
+    </main>
+  </body>
+</html>`;
+};
+
+const renderMediaViewer = (state: GalleryMediaPageState): string => {
+  const title = state.status === 'available' ? safeDisplayName(state.media) : 'Gallery media';
+  const message = state.status === 'not_found'
+    ? 'This Gallery media item was not found.'
+    : 'This Gallery media item is temporarily unavailable.';
+  if (state.status !== 'available') {
+    return `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>${escapeHtml(title)} | Gallery</title><style>body{margin:0;min-width:320px;font-family:Inter,ui-sans-serif,system-ui,sans-serif;color:#17202a;background:#f4f7f8}main{width:min(760px,calc(100% - 32px));margin:0 auto;padding:32px 0}.links{display:flex;gap:14px;flex-wrap:wrap}.links a{color:#18556a;font-weight:750}.state{padding:16px;border-radius:10px;background:${state.status === 'not_found' ? '#fff4f4' : '#fff8e8'};color:#6f4c14}</style></head><body><main data-testid="gallery-media-page"><h1>${escapeHtml(title)}</h1><p class="state" data-testid="gallery-media-${state.status === 'not_found' ? 'not-found' : 'unavailable'}">${message}</p><p class="links"><a href="/gallery">← Back to Gallery</a><a href="/">Family Platform Home</a></p></main></body></html>`;
+  }
+
+  const media = state.media;
+  const date = formatTimestamp(media.sourceCreatedAt);
+  return `<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>${escapeHtml(title)} | Gallery</title><style>
+      :root { color-scheme: light; font-family: Inter, ui-sans-serif, system-ui, sans-serif; color: #17202a; background: #f4f7f8; } * { box-sizing: border-box; } body { margin: 0; min-width: 320px; background: linear-gradient(145deg, #f4f7f8 0%, #eaf4f4 100%); } main { width: min(1120px, calc(100% - 32px)); margin: 0 auto; padding: 32px 0 56px; } h1, h2, p { margin-top: 0; } h1 { margin-bottom: 8px; font-size: clamp(1.8rem, 4vw, 2.7rem); overflow-wrap: anywhere; } .app-header { display: flex; align-items: flex-start; justify-content: space-between; gap: 16px; } .home-link, a { color: #18556a; font-weight: 750; text-decoration: none; } .home-link:hover, a:hover, a:focus-visible { text-decoration: underline; } .viewer { margin-top: 22px; padding: 18px; border: 1px solid #d7e0e5; border-radius: 16px; background: #fff; box-shadow: 0 8px 24px rgb(28 48 64 / 6%); } .viewer img { display: block; width: 100%; max-height: 70vh; object-fit: contain; border-radius: 10px; background: #eaf1f2; } .metadata { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 14px; margin-top: 18px; } .metadata-block { min-width: 0; padding: 12px; border-radius: 10px; background: #f0f5f6; } .metadata-block strong, .metadata-block span { display: block; } .metadata-block strong { margin-bottom: 6px; color: #52606d; font-size: .78rem; text-transform: uppercase; letter-spacing: .04em; } .metadata-block span { overflow-wrap: anywhere; } .reference-chip { display: inline-block; margin: 0 4px 4px 0; padding: 4px 8px; border-radius: 999px; background: #edf6f4; color: #22666a; font-size: .82rem; } .viewer-links { display: flex; gap: 14px; flex-wrap: wrap; margin-top: 18px; } @media (max-width: 640px) { main { width: min(100% - 20px, 1120px); padding-top: 20px; } .app-header { display: grid; } .viewer { padding: 12px; } .metadata { grid-template-columns: 1fr; } }
+    </style></head><body><main data-testid="gallery-media-page"><header class="app-header"><div><p>CANONICAL GALLERY</p><h1>${escapeHtml(title)}</h1></div><a class="home-link" href="/">← Family Platform Home</a></header><section class="viewer"><img src="${escapeHtml(mediaContentPath(media.mediaId))}" alt="${escapeHtml(title)}" data-testid="gallery-media"><div class="metadata"><div class="metadata-block"><strong>Format</strong><span>${escapeHtml(media.mimeType)}</span></div><div class="metadata-block"><strong>Date</strong><span>${escapeHtml(date ?? 'Unavailable')}</span></div><div class="metadata-block"><strong>Size</strong><span>${escapeHtml(String(media.byteLength))} bytes</span></div><div class="metadata-block"><strong>Albums</strong><span>${safeReferenceList(media.albumIds)}</span></div><div class="metadata-block"><strong>Tags</strong><span>${safeReferenceList(media.tagIds)}</span></div></div><nav class="viewer-links" aria-label="Gallery navigation"><a href="/gallery">← Back to Gallery</a><a href="/">Family Platform Home</a></nav></section></main></body></html>`;
+};
+
+export interface GalleryUserSurfaceOptions {
+  readonly databaseFilePath: string;
+  readonly objectRootPath: string;
+  readonly scopeId?: string | undefined;
+}
+
+export interface GalleryUserSurface {
+  handleRequest(req: http.IncomingMessage, res: http.ServerResponse): Promise<void>;
+  close(): void;
+}
+
+export function createGalleryUserSurface(options: GalleryUserSurfaceOptions): GalleryUserSurface {
+  if (typeof options?.databaseFilePath !== 'string' || options.databaseFilePath.trim().length === 0) {
+    throw new TypeError('Gallery database file path is required.');
+  }
+  if (options.databaseFilePath === ':memory:') {
+    throw new TypeError('Gallery database file path must be durable.');
+  }
+  if (typeof options?.objectRootPath !== 'string' || options.objectRootPath.trim().length === 0) {
+    throw new TypeError('Gallery object root path is required.');
+  }
+
+  const databaseFilePath = path.resolve(options.databaseFilePath);
+  const objectRootPath = path.resolve(options.objectRootPath);
+  const scopeId = options.scopeId?.trim() || 'default-scope';
+  const previewSessions = new Map<string, GalleryPreviewSession>();
+
+  const renderPage = (imported: boolean): string => {
+    try {
+      return renderGalleryPage({ status: 'success', media: listCanonicalMedia(databaseFilePath) }, imported);
+    } catch {
+      return renderGalleryPage({
+        status: 'error',
+        message: 'Gallery is unavailable in the current trusted runtime.',
+      }, false);
+    }
+  };
+
+  const handlePreview = async (req: http.IncomingMessage, res: http.ServerResponse): Promise<void> => {
+    let body: Record<string, unknown> | undefined;
+    try {
+      body = parseJsonBody(await readRequestBody(req));
+    } catch {
+      sendJsonError(res, 413, 'invalid_request');
+      return;
+    }
+    if (!body || !Object.hasOwn(body, 'backup')) {
+      sendJsonError(res, 400, 'invalid_request');
+      return;
+    }
+
+    let preview: GalleryMigrationPreviewResult;
+    try {
+      preview = runGalleryMigrationPreview(body.backup, true);
+    } catch {
+      sendJsonError(res, 400, 'invalid_source');
+      return;
+    }
+
+    const data = safePreviewResponse(preview);
+    if (preview.status !== 'success') {
+      sendJson(res, 400, { ok: false, error: { code: 'invalid_source' }, data });
+      return;
+    }
+
+    const previewToken = `gallery-preview-${randomUUID()}`;
+    previewSessions.set(previewToken, {
+      backup: structuredClone(body.backup),
+      preview,
+    });
+    sendJson(res, 200, {
+      ok: true,
+      data: {
+        ...data,
+        previewToken,
+      },
+    });
+  };
+
+  const handleCommit = async (req: http.IncomingMessage, res: http.ServerResponse): Promise<void> => {
+    let body: Record<string, unknown> | undefined;
+    try {
+      body = parseJsonBody(await readRequestBody(req));
+    } catch {
+      sendJsonError(res, 413, 'invalid_request');
+      return;
+    }
+    const previewToken = typeof body?.previewToken === 'string' ? body.previewToken.trim() : '';
+    if (!previewToken) {
+      sendJsonError(res, 400, 'invalid_request');
+      return;
+    }
+    const session = previewSessions.get(previewToken);
+    if (!session || !session.preview.status || !safePreviewResponse(session.preview).commitReady) {
+      sendJsonError(res, 409, 'preview_unavailable');
+      return;
+    }
+
+    try {
+      const result = executeGalleryImportCommit({
+        inputBackup: structuredClone(session.backup),
+        databaseFilePath,
+        objectRootPath,
+        scopeId,
+      });
+      sendJson(res, 200, { ok: true, data: safeCommitResponse(result) });
+    } catch (error) {
+      if (error instanceof GalleryCommitError && error.errorCode === 'ERR_INVALID_BACKUP_ENVELOPE') {
+        sendJsonError(res, 400, 'invalid_source');
+        return;
+      }
+      if (error instanceof GalleryCommitError && error.errorCode === 'ERR_CONFLICTING_SOURCE_REPLAY') {
+        sendJsonError(res, 409, 'conflicting_source_replay');
+        return;
+      }
+      sendJsonError(res, 503, 'gallery_unavailable');
+    }
+  };
+
+  const handleContent = (res: http.ServerResponse, rawId: string): void => {
+    const mediaId = safeMediaIdFromPath(rawId);
+    if (mediaId === undefined) {
+      sendJsonError(res, 404, 'not_found');
+      return;
+    }
+    try {
+      const media = findCanonicalMedia(databaseFilePath, mediaId);
+      if (!media) {
+        sendJsonError(res, 404, 'not_found');
+        return;
+      }
+      const data = readCanonicalMediaObject(objectRootPath, media);
+      res.writeHead(200, {
+        'Content-Type': media.mimeType,
+        'Content-Length': String(data.byteLength),
+        'Cache-Control': 'no-store',
+        'X-Content-Type-Options': 'nosniff',
+      });
+      res.end(data);
+    } catch {
+      sendJsonError(res, 404, 'media_unavailable');
+    }
+  };
+
+  const handleViewer = (res: http.ServerResponse, rawId: string): void => {
+    const mediaId = safeMediaIdFromPath(rawId);
+    if (mediaId === undefined) {
+      sendHtml(res, 404, renderMediaViewer({ status: 'not_found' }));
+      return;
+    }
+    try {
+      const media = findCanonicalMedia(databaseFilePath, mediaId);
+      if (!media) {
+        sendHtml(res, 404, renderMediaViewer({ status: 'not_found' }));
+        return;
+      }
+      readCanonicalMediaObject(objectRootPath, media);
+      sendHtml(res, 200, renderMediaViewer({ status: 'available', media }));
+    } catch {
+      sendHtml(res, 503, renderMediaViewer({ status: 'unavailable' }));
+    }
+  };
+
+  return {
+    async handleRequest(req, res) {
+      const url = new URL(req.url ?? '/', `http://${req.headers.host ?? 'localhost'}`);
+      const isGalleryPath = url.pathname === GALLERY_USER_SURFACE_PATH
+        || url.pathname === `${GALLERY_USER_SURFACE_PATH}/`
+        || url.pathname.startsWith(`${GALLERY_USER_SURFACE_PATH}/`);
+      if (!isGalleryPath) {
+        sendJsonError(res, 404, 'not_found');
+        return;
+      }
+
+      if (req.method === 'POST' && url.pathname === GALLERY_PREVIEW_PATH) {
+        await handlePreview(req, res);
+        return;
+      }
+      if (req.method === 'POST' && url.pathname === GALLERY_COMMIT_PATH) {
+        await handleCommit(req, res);
+        return;
+      }
+
+      if (req.method !== 'GET') {
+        sendMethodNotAllowed(res, 'GET, POST');
+        return;
+      }
+
+      if (url.pathname === GALLERY_USER_SURFACE_PATH || url.pathname === `${GALLERY_USER_SURFACE_PATH}/`) {
+        sendHtml(res, 200, renderPage(url.searchParams.get('imported') === '1'));
+        return;
+      }
+
+      if (url.pathname.startsWith(`${GALLERY_MEDIA_PATH_PREFIX}`)) {
+        const suffix = url.pathname.slice(GALLERY_MEDIA_PATH_PREFIX.length);
+        if (suffix.endsWith('/content')) {
+          handleContent(res, suffix.slice(0, -'/content'.length));
+          return;
+        }
+        handleViewer(res, suffix);
+        return;
+      }
+
+      sendJsonError(res, 404, 'not_found');
+    },
+    close() {
+      previewSessions.clear();
+    },
+  };
+}

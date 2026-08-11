@@ -10,6 +10,9 @@ export interface AccountingOutcomeLabDemoLauncherOptions {
   readonly resolveHousekeepingTrustedContext?: AccountingTrustedContextResolver;
   readonly housekeepingSeedHouseholdId?: string | undefined;
   readonly accountingUserSurface?: AccountingUserSurface | undefined;
+  readonly galleryDatabaseFilePath?: string | undefined;
+  readonly galleryObjectRootPath?: string | undefined;
+  readonly galleryScopeId?: string | undefined;
 }
 
 export interface AccountingOutcomeLabDemoLauncherInstance {
@@ -46,6 +49,9 @@ export async function startAccountingOutcomeLabDemoLauncher(
     resolveHousekeepingTrustedContext: options.resolveHousekeepingTrustedContext,
     housekeepingSeedHouseholdId: options.housekeepingSeedHouseholdId,
     accountingUserSurface: options.accountingUserSurface,
+    galleryDatabaseFilePath: options.galleryDatabaseFilePath,
+    galleryObjectRootPath: options.galleryObjectRootPath,
+    galleryScopeId: options.galleryScopeId,
   });
   const bound = await server.start();
 

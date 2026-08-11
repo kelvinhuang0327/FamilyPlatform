@@ -37,6 +37,7 @@ test('Family Home exposes the current product areas and every entry reaches an e
     assert.match(home, /Kids Zone/);
     assert.match(home, /Mission Flow/);
     assert.match(home, /Accounting/);
+    assert.match(home, /Gallery/);
 
     const homeLinks = [...home.matchAll(/href="([^"]+)" data-testid="(?:housekeeping|kids-zone|mission|accounting)-entry"/g)]
       .map(match => match[1]!);

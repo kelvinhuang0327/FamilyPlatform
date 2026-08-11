@@ -1,4 +1,5 @@
 import * as http from 'node:http';
+import * as path from 'node:path';
 import type {
   AccountingAuthorizationPort,
   AccountingCapability,
@@ -47,6 +48,11 @@ import {
   type HousekeepingUserSurface,
 } from '../housekeeping/user-surface.js';
 import { renderFamilyHomePage } from '../family-home.js';
+import {
+  createGalleryUserSurface,
+  GALLERY_USER_SURFACE_PATH,
+  type GalleryUserSurface,
+} from '../gallery-user-surface.js';
 import { renderColorMatchPage } from '../kids-zone/color-match-page.js';
 import { renderShapeMatchPage } from '../kids-zone/shape-match-page.js';
 import { renderKidsZoneLandingPage, renderStoryPage } from '../kids-zone/story-page.js';
@@ -73,6 +79,8 @@ const DEFAULT_DEMO_HOUSEKEEPING_AUTHORIZATION_EPOCH = 'authorization-epoch-house
 const DEFAULT_DEMO_ACCOUNTING_HOUSEHOLD_ID = 'household-1';
 const DEFAULT_DEMO_ACCOUNTING_SUBJECT_ID = 'subject-housekeeping-demo';
 const DEFAULT_DEMO_ACCOUNTING_AUTHORIZATION_EPOCH = 'authorization-epoch-housekeeping-demo';
+const DEFAULT_GALLERY_DATABASE_FILE_PATH = path.join(process.cwd(), '.runtime', 'gallery-canonical.sqlite');
+const DEFAULT_GALLERY_OBJECT_ROOT_PATH = path.join(process.cwd(), '.runtime', 'gallery-canonical-objects');
 
 const createDefaultDemoHousekeepingTrustedContextResolver = (): AccountingTrustedContextResolver => {
   const session: AccountingVerifiedSession = {
@@ -206,6 +214,9 @@ export interface OutcomeLabServerOptions {
   readonly resolveHousekeepingTrustedContext?: AccountingTrustedContextResolver | undefined;
   readonly housekeepingSeedHouseholdId?: string | undefined;
   readonly accountingUserSurface?: AccountingUserSurface | undefined;
+  readonly galleryDatabaseFilePath?: string | undefined;
+  readonly galleryObjectRootPath?: string | undefined;
+  readonly galleryScopeId?: string | undefined;
 }
 
 export interface OutcomeLabServer {
@@ -226,6 +237,7 @@ export function createOutcomeLabServer(
   let activePort: number | undefined = undefined;
   let housekeepingSurface: HousekeepingUserSurface | null = null;
   let accountingSurface: AccountingUserSurface | null = null;
+  let gallerySurface: GalleryUserSurface | null = null;
 
   const createDefaultAccountingUserSurface = (): AccountingUserSurface => {
     const repository = new InMemoryAccountingMigrationRepository();
@@ -315,6 +327,11 @@ export function createOutcomeLabServer(
         seedHouseholdId: options.housekeepingSeedHouseholdId ?? DEFAULT_DEMO_HOUSEKEEPING_HOUSEHOLD_ID,
       });
       accountingSurface = options.accountingUserSurface ?? createDefaultAccountingUserSurface();
+      gallerySurface = createGalleryUserSurface({
+        databaseFilePath: options.galleryDatabaseFilePath ?? DEFAULT_GALLERY_DATABASE_FILE_PATH,
+        objectRootPath: options.galleryObjectRootPath ?? DEFAULT_GALLERY_OBJECT_ROOT_PATH,
+        scopeId: options.galleryScopeId,
+      });
 
       const sendHtml = (res: http.ServerResponse, body: string) => {
         res.writeHead(200, {
@@ -334,6 +351,12 @@ export function createOutcomeLabServer(
 
       server = http.createServer((req, res) => {
         const url = new URL(req.url ?? '/', `http://${req.headers.host}`);
+
+        if (url.pathname === GALLERY_USER_SURFACE_PATH
+          || url.pathname.startsWith(GALLERY_USER_SURFACE_PATH + '/')) {
+          void gallerySurface?.handleRequest(req, res);
+          return;
+        }
 
         if (url.pathname === HOUSEKEEPING_USER_SURFACE_PATH
           || url.pathname.startsWith(HOUSEKEEPING_USER_SURFACE_PATH + '/')) {
@@ -478,6 +501,10 @@ export function createOutcomeLabServer(
       if (accountingSurface) {
         accountingSurface.close();
         accountingSurface = null;
+      }
+      if (gallerySurface) {
+        gallerySurface.close();
+        gallerySurface = null;
       }
     },
   };
