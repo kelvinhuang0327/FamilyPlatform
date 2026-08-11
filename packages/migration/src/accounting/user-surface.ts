@@ -10,6 +10,8 @@ import type {
 import type {
   AccountingMigrationSessionWorkflow,
   AccountingPreviewSessionSummary,
+  AccountingStatementFileInput,
+  AccountingStatementPreviewSummary,
 } from './session-workflow.js';
 import type { AccountingTransactionInput } from './transactions.js';
 import {
@@ -24,6 +26,8 @@ export const ACCOUNTING_TRANSACTION_PATH = `${ACCOUNTING_USER_SURFACE_PATH}/tran
 export const ACCOUNTING_TRANSACTION_NEW_PATH = `${ACCOUNTING_TRANSACTION_PATH}/new`;
 const ACCOUNTING_PREVIEW_PATH = `${ACCOUNTING_USER_SURFACE_PATH}/preview`;
 const ACCOUNTING_COMMIT_PATH = `${ACCOUNTING_USER_SURFACE_PATH}/commit`;
+export const ACCOUNTING_STATEMENT_PREVIEW_PATH = `${ACCOUNTING_USER_SURFACE_PATH}/statement/preview`;
+export const ACCOUNTING_STATEMENT_COMMIT_PATH = `${ACCOUNTING_USER_SURFACE_PATH}/statement/commit`;
 const MAX_IMPORT_BODY_BYTES = 1024 * 1024;
 
 type AccountingLedgerWorkflow = Pick<
@@ -31,6 +35,9 @@ type AccountingLedgerWorkflow = Pick<
   | 'startPreview'
   | 'preparePlan'
   | 'commitPlan'
+  | 'startStatementPreview'
+  | 'prepareStatementPlan'
+  | 'commitStatementPlan'
   | 'readLedger'
   | 'readLedgerView'
   | 'createTransaction'
@@ -264,6 +271,179 @@ const renderImportPanel = (): string => `
         })();
       </script>`;
 
+const renderStatementImportPanel = (): string => `
+      <section class="panel import-panel" aria-labelledby="statement-import-title" data-testid="accounting-statement-import">
+        <h2 id="statement-import-title">Import CSV/XLSX Statement</h2>
+        <p class="record-meta">Choose a CSV or XLSX statement. Preview is non-mutating; only an explicit commit writes accepted rows to this trusted household ledger.</p>
+        <label class="field-label" for="accounting-statement-file">Statement file</label>
+        <input id="accounting-statement-file" data-testid="accounting-statement-file" type="file" accept=".csv,.xlsx">
+        <label class="field-label" for="accounting-statement-currency">Currency (required)</label>
+        <input id="accounting-statement-currency" data-testid="accounting-statement-currency" placeholder="e.g. TWD" autocomplete="off">
+        <div class="import-actions">
+          <button type="button" data-testid="accounting-statement-preview-button" disabled>Preview Statement</button>
+          <button type="button" data-testid="accounting-statement-commit-button" disabled>Commit Statement</button>
+        </div>
+        <p class="state" data-testid="accounting-statement-status" aria-live="polite">Choose a .csv or .xlsx file, then preview it.</p>
+        <div class="import-summary" data-testid="accounting-statement-preview-summary" hidden></div>
+      </section>
+      <script>
+        (() => {
+          const fileInput = document.querySelector('[data-testid="accounting-statement-file"]');
+          const currencyInput = document.querySelector('[data-testid="accounting-statement-currency"]');
+          const previewButton = document.querySelector('[data-testid="accounting-statement-preview-button"]');
+          const commitButton = document.querySelector('[data-testid="accounting-statement-commit-button"]');
+          const status = document.querySelector('[data-testid="accounting-statement-status"]');
+          const summary = document.querySelector('[data-testid="accounting-statement-preview-summary"]');
+          let selectedFile = null;
+          let previewSessionId = null;
+          let previewData = null;
+
+          const setStatus = (message, state) => {
+            status.textContent = message;
+            status.dataset.state = state;
+          };
+
+          const resetPreview = () => {
+            previewSessionId = null;
+            previewData = null;
+            commitButton.disabled = true;
+            summary.hidden = true;
+            summary.replaceChildren();
+          };
+
+          const postJson = async (path, payload) => {
+            const response = await fetch(path, {
+              method: 'POST',
+              headers: { 'content-type': 'application/json' },
+              body: JSON.stringify(payload),
+            });
+            let body;
+            try { body = await response.json(); } catch { body = { ok: false, error: { code: 'invalid_response' } }; }
+            return { response, body };
+          };
+
+          const base64For = async (file) => {
+            const bytes = new Uint8Array(await file.arrayBuffer());
+            let binary = '';
+            for (let offset = 0; offset < bytes.length; offset += 0x8000) {
+              binary += String.fromCharCode(...bytes.subarray(offset, offset + 0x8000));
+            }
+            return btoa(binary);
+          };
+
+          const addText = (parent, text) => {
+            const element = document.createElement('div');
+            element.textContent = text;
+            parent.appendChild(element);
+          };
+
+          const renderPreview = (data) => {
+            summary.replaceChildren();
+            summary.hidden = false;
+            addText(summary, 'File: ' + data.fileName + ' (' + data.format.toUpperCase() + ')');
+            if (data.worksheetName) addText(summary, 'Worksheet: ' + data.worksheetName);
+            addText(summary, 'Rows: ' + data.totalRowCount + ' | Accepted: ' + data.acceptedRowCount + ' | Rejected: ' + data.rejectedRowCount);
+            addText(summary, 'Warnings: ' + data.warningCount + ' | Errors: ' + data.errorCount);
+            if (data.rows.length > 0) {
+              const table = document.createElement('table');
+              table.className = 'preview-table';
+              table.innerHTML = '<thead><tr><th>Row</th><th>Date</th><th>Type</th><th>Amount</th><th>Category</th><th>Description</th></tr></thead>';
+              const body = document.createElement('tbody');
+              for (const row of data.rows) {
+                const tr = document.createElement('tr');
+                for (const value of [row.rowNumber, row.date, row.type, row.amount, row.mainCategory + (row.subCategory ? ' / ' + row.subCategory : ''), row.description]) {
+                  const td = document.createElement('td');
+                  td.textContent = String(value);
+                  tr.appendChild(td);
+                }
+                body.appendChild(tr);
+              }
+              table.appendChild(body);
+              summary.appendChild(table);
+            }
+            if (data.rejections.length > 0) {
+              const rejectionTitle = document.createElement('strong');
+              rejectionTitle.textContent = 'Rejected rows';
+              summary.appendChild(rejectionTitle);
+              for (const rejection of data.rejections) {
+                addText(summary, (rejection.rowNumber ? 'Row ' + rejection.rowNumber + ': ' : '') + rejection.reason);
+              }
+            }
+          };
+
+          fileInput.addEventListener('change', () => {
+            selectedFile = fileInput.files?.[0] ?? null;
+            resetPreview();
+            previewButton.disabled = selectedFile === null;
+            if (selectedFile === null) {
+              setStatus('Choose a .csv or .xlsx file, then preview it.', 'pending');
+            } else {
+              setStatus('Ready to preview ' + selectedFile.name + '.', 'pending');
+            }
+          });
+
+          currencyInput.addEventListener('input', () => {
+            if (previewData) commitButton.disabled = previewData.acceptedRowCount === 0 || previewData.errorCount > 0 || currencyInput.value.trim() === '';
+          });
+
+          previewButton.addEventListener('click', async () => {
+            if (selectedFile === null) return;
+            resetPreview();
+            previewButton.disabled = true;
+            setStatus('Parsing the statement and preparing a non-mutating preview…', 'pending');
+            try {
+              const result = await postJson('${ACCOUNTING_STATEMENT_PREVIEW_PATH}', {
+                fileName: selectedFile.name,
+                contentBase64: await base64For(selectedFile),
+              });
+              if (!result.body.ok) {
+                setStatus('The statement preview could not be created.', 'error');
+                previewButton.disabled = false;
+                return;
+              }
+              previewSessionId = result.body.data.previewSessionId;
+              previewData = result.body.data;
+              renderPreview(previewData);
+              if (previewData.errorCount > 0) {
+                setStatus('The statement has structural errors. Correct it and preview again.', 'error');
+              } else if (previewData.acceptedRowCount === 0) {
+                setStatus('No valid transaction rows are available to commit.', 'error');
+              } else if (currencyInput.value.trim() === '') {
+                setStatus('Preview succeeded. Enter the source currency before committing.', 'success');
+              } else {
+                setStatus('Preview succeeded. Inspect the rows, then choose Commit Statement explicitly.', 'success');
+              }
+              commitButton.disabled = previewData.acceptedRowCount === 0 || previewData.errorCount > 0 || currencyInput.value.trim() === '';
+            } catch {
+              setStatus('The statement preview could not be created.', 'error');
+              previewButton.disabled = false;
+            }
+            previewButton.disabled = false;
+          });
+
+          commitButton.addEventListener('click', async () => {
+            if (previewSessionId === null || previewData === null || currencyInput.value.trim() === '') return;
+            commitButton.disabled = true;
+            setStatus('Committing accepted rows through the canonical Accounting path…', 'pending');
+            try {
+              const result = await postJson('${ACCOUNTING_STATEMENT_COMMIT_PATH}', {
+                previewSessionId,
+                currency: currencyInput.value.trim(),
+              });
+              if (!result.body.ok) {
+                setStatus('The statement could not be committed. Preview it again if the session expired.', 'error');
+                commitButton.disabled = false;
+                return;
+              }
+              window.location.assign('/accounting?statementImported=1');
+            } catch {
+              setStatus('The statement could not be committed.', 'error');
+              commitButton.disabled = false;
+            }
+          });
+        })();
+      </script>`;
+
 const defaultTransactionFormValues = (): TransactionFormValues => ({
   date: new Date().toISOString().slice(0, 10),
   type: 'expense',
@@ -348,6 +528,7 @@ export function renderAccountingPage(
   state: AccountingPageState,
   options: {
     readonly imported?: boolean;
+    readonly statementImported?: boolean;
     readonly transactionStatus?: TransactionStatus;
   } = {},
 ): string {
@@ -410,6 +591,8 @@ export function renderAccountingPage(
       .import-panel { display: grid; gap: 10px; } .field-label { color: #52606d; font-size: .85rem; font-weight: 700; }
       textarea, input { width: 100%; padding: 10px 12px; border: 1px solid #c5d3da; border-radius: 8px; color: #17202a; background: #fbfdfe; font: inherit; }
       textarea { resize: vertical; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: .85rem; }
+      .preview-table { display: block; max-width: 100%; overflow-x: auto; margin-top: 12px; border-collapse: collapse; white-space: nowrap; }
+      .preview-table th, .preview-table td { padding: 6px 8px; border-bottom: 1px solid #e3eaee; text-align: left; }
       .import-actions { display: flex; flex-wrap: wrap; gap: 10px; margin-top: 4px; } button { padding: 10px 14px; border: 0; border-radius: 8px; color: #fff; background: #18556a; font: inherit; font-weight: 750; cursor: pointer; } button:disabled { cursor: not-allowed; opacity: .5; } .import-summary { margin: 0; padding: 10px 12px; border-radius: 8px; background: #eef6f8; color: #18556a; font-weight: 700; }
       .visually-hidden { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; }
       @media (max-width: 640px) { main { width: min(100% - 20px, 1120px); padding-top: 20px; } .app-header { display: grid; } .header-actions { justify-content: flex-start; } .summary { grid-template-columns: 1fr; } .panel { padding: 16px; border-radius: 12px; } }
@@ -428,9 +611,11 @@ export function renderAccountingPage(
         <div class="summary-card"><span class="summary-label">Derived balance</span><strong data-testid="accounting-ledger-balance">${derivedBalance}</strong></div>
       </section>
       ${options.imported === true ? '<p class="state" data-testid="accounting-import-success">Import committed successfully. The ledger below is the refreshed canonical view.</p>' : ''}
+      ${options.statementImported === true ? '<p class="state notice" data-testid="accounting-statement-import-success">Statement import committed successfully. The ledger below is the refreshed canonical view.</p>' : ''}
       ${transactionNotice}
       ${isEmpty ? '<p class="state empty" data-testid="accounting-empty">Your canonical Accounting ledger is empty.</p>' : ''}
       ${renderImportPanel()}
+      ${renderStatementImportPanel()}
       <section class="panel" aria-labelledby="transactions-title"><h2 id="transactions-title">Transactions</h2><p class="record-meta">Active transaction rows from the canonical ledger. Edit opens the approved user fields without exposing source metadata.</p>${renderTransactionRows(ledger)}</section>
       <section class="panel" aria-labelledby="balances-title"><h2 id="balances-title">Balances</h2><p class="record-meta">Active balance snapshots from the canonical ledger.</p>${renderBalanceRows(ledger)}</section>
       <section class="panel" aria-labelledby="runs-title"><h2 id="runs-title">Migration history</h2><p class="record-meta">Audit rows for this authorized household.</p>${renderMigrationRows(ledger)}</section>
@@ -543,6 +728,33 @@ const parseCommitRequest = (value: unknown): {
       stringKeys.map(key => [key, currencyMap[key] as string]),
     ),
   };
+};
+
+const decodeBase64 = (value: unknown): Uint8Array | undefined => {
+  if (typeof value !== 'string' || value.length === 0 || value.length % 4 !== 0) return undefined;
+  if (!/^[A-Za-z0-9+/]*={0,2}$/.test(value)) return undefined;
+  try {
+    const decoded = Buffer.from(value, 'base64');
+    return decoded.byteLength === 0 ? undefined : new Uint8Array(decoded);
+  } catch {
+    return undefined;
+  }
+};
+
+const parseStatementPreviewRequest = (value: unknown): AccountingStatementFileInput | undefined => {
+  if (!isPlainObject(value) || !hasExactKeys(value, ['fileName', 'contentBase64'])) return undefined;
+  if (!isNonEmptyString(value.fileName)) return undefined;
+  const bytes = decodeBase64(value.contentBase64);
+  return bytes === undefined ? undefined : { fileName: value.fileName, bytes };
+};
+
+const parseStatementCommitRequest = (value: unknown): {
+  readonly previewSessionId: string;
+  readonly currency: string;
+} | undefined => {
+  if (!isPlainObject(value) || !hasExactKeys(value, ['previewSessionId', 'currency'])) return undefined;
+  if (!isNonEmptyString(value.previewSessionId) || !isNonEmptyString(value.currency)) return undefined;
+  return { previewSessionId: value.previewSessionId, currency: value.currency };
 };
 
 const readRequestBody = (req: http.IncomingMessage): Promise<string> => new Promise((resolve, reject) => {
@@ -714,6 +926,14 @@ const sanitizedPreview = (value: AccountingPreviewSessionSummary): Omit<
   warningCount: value.warningCount,
 });
 
+const sanitizedStatementPreview = (
+  value: AccountingStatementPreviewSummary,
+): AccountingStatementPreviewSummary => ({
+  ...value,
+  rows: value.rows.slice(0, 20),
+  rejections: value.rejections.slice(0, 20),
+});
+
 export interface AccountingUserSurfaceOptions {
   readonly workflow: AccountingLedgerWorkflow;
   readonly resolveTrustedContext: AccountingTrustedContextResolver;
@@ -732,6 +952,9 @@ export function createAccountingUserSurface(
     || typeof options.workflow.startPreview !== 'function'
     || typeof options.workflow.preparePlan !== 'function'
     || typeof options.workflow.commitPlan !== 'function'
+    || typeof options.workflow.startStatementPreview !== 'function'
+    || typeof options.workflow.prepareStatementPlan !== 'function'
+    || typeof options.workflow.commitStatementPlan !== 'function'
     || typeof options.workflow.createTransaction !== 'function'
     || typeof options.workflow.updateTransaction !== 'function'
     || typeof options.workflow.deleteTransaction !== 'function') {
@@ -749,6 +972,8 @@ export function createAccountingUserSurface(
         && url.pathname !== ACCOUNTING_USER_SURFACE_PATH + '/'
         && url.pathname !== ACCOUNTING_PREVIEW_PATH
         && url.pathname !== ACCOUNTING_COMMIT_PATH
+        && url.pathname !== ACCOUNTING_STATEMENT_PREVIEW_PATH
+        && url.pathname !== ACCOUNTING_STATEMENT_COMMIT_PATH
         && url.pathname !== ACCOUNTING_EXPORT_PATH
         && transactionRoute === undefined) {
         sendJsonError(res, 404, 'not_found');
@@ -922,6 +1147,78 @@ export function createAccountingUserSurface(
           return;
         }
 
+        if (req.method === 'POST' && url.pathname === ACCOUNTING_STATEMENT_PREVIEW_PATH) {
+          let parsedBody: unknown;
+          try {
+            parsedBody = JSON.parse(await readRequestBody(req));
+          } catch {
+            sendJsonError(res, 400, 'invalid_request');
+            return;
+          }
+          const request = parseStatementPreviewRequest(parsedBody);
+          if (request === undefined) {
+            sendJsonError(res, 400, 'invalid_request');
+            return;
+          }
+          const result = await options.workflow.startStatementPreview(
+            context.actor,
+            request,
+            context.authorizationEpoch,
+          );
+          if (result.status === 'error') {
+            sendJsonError(res, statusForWorkflowError(result.error.code), result.error.code);
+            return;
+          }
+          sendJson(res, 200, { ok: true, data: sanitizedStatementPreview(result.value) });
+          return;
+        }
+
+        if (req.method === 'POST' && url.pathname === ACCOUNTING_STATEMENT_COMMIT_PATH) {
+          let parsedBody: unknown;
+          try {
+            parsedBody = JSON.parse(await readRequestBody(req));
+          } catch {
+            sendJsonError(res, 400, 'invalid_request');
+            return;
+          }
+          const request = parseStatementCommitRequest(parsedBody);
+          if (request === undefined) {
+            sendJsonError(res, 400, 'invalid_request');
+            return;
+          }
+          const prepared = await options.workflow.prepareStatementPlan(
+            context.actor,
+            request.previewSessionId,
+            request.currency,
+            context.authorizationEpoch,
+          );
+          if (prepared.status === 'error') {
+            sendJson(res, statusForWorkflowError(prepared.error.code), {
+              ok: false,
+              error: { code: prepared.error.code },
+            });
+            return;
+          }
+          if (!prepared.value.ready) {
+            sendJsonError(res, 409, 'plan_not_ready');
+            return;
+          }
+          const committed = await options.workflow.commitStatementPlan(
+            context.actor,
+            prepared.value.planSessionId,
+            context.authorizationEpoch,
+          );
+          if (committed.status === 'error') {
+            sendJson(res, statusForWorkflowError(committed.error.code), {
+              ok: false,
+              error: { code: committed.error.code },
+            });
+            return;
+          }
+          sendJson(res, 200, { ok: true, data: committed.value });
+          return;
+        }
+
         if (req.method === 'POST' && url.pathname === ACCOUNTING_PREVIEW_PATH) {
           let parsedBody: unknown;
           try {
@@ -1042,9 +1339,11 @@ export function createAccountingUserSurface(
           const pageOptions = transactionStatus === undefined
             ? {
                 imported: url.searchParams.get('imported') === '1',
+                statementImported: url.searchParams.get('statementImported') === '1',
               }
             : {
                 imported: url.searchParams.get('imported') === '1',
+                statementImported: url.searchParams.get('statementImported') === '1',
                 transactionStatus,
               };
           sendHtml(res, 200, renderAccountingPage(

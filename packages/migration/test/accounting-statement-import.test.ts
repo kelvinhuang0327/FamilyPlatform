@@ -1,0 +1,389 @@
+import assert from 'node:assert/strict';
+import { test } from 'node:test';
+import * as XLSX from 'xlsx';
+import {
+  createAccountingTrustedSessionResolver,
+  createAccountingUserSurface,
+  createOutcomeLabServer,
+  createAccountingXlsxBuffer,
+  parseAccountingStatement,
+  type AccountingStatementRow,
+} from '../src/index.js';
+import { createSessionWorkflowContext } from './fixtures/accounting-session-workflow.js';
+import { createSqliteAccountingRepositoryFixture } from './fixtures/accounting-sqlite-migration-repository.js';
+import { ObservedAccountingMigrationRepository, syntheticActor } from './fixtures/accounting-authorization-service.js';
+
+const bytes = (value: string): Uint8Array => Buffer.from(value, 'utf8');
+
+const normalizedRows = (rows: readonly AccountingStatementRow[]) => rows.map(row => ({
+  date: row.date,
+  type: row.type,
+  amount: row.amount,
+  bank: row.bank,
+  member: row.member,
+  mainCategory: row.mainCategory,
+  subCategory: row.subCategory,
+  description: row.description,
+}));
+
+const xlsxBytes = (sheets: readonly { name: string; rows: readonly unknown[][] }[]): Uint8Array => {
+  const workbook = XLSX.utils.book_new();
+  for (const sheet of sheets) {
+    XLSX.utils.book_append_sheet(workbook, XLSX.utils.aoa_to_sheet(sheet.rows.map(row => [...row])), sheet.name);
+  }
+  return XLSX.write(workbook, { bookType: 'xlsx', type: 'buffer' }) as Buffer;
+};
+
+const postJson = (baseUrl: string, path: string, payload: unknown) => fetch(`${baseUrl}${path}`, {
+  method: 'POST',
+  headers: { 'content-type': 'application/json' },
+  body: JSON.stringify(payload),
+});
+
+const trustedResolverFor = (actor: ReturnType<typeof syntheticActor>) =>
+  createAccountingTrustedSessionResolver({
+    resolveVerifiedSession: () => ({
+      subjectId: actor.subjectId,
+      actor,
+      authorizedHouseholdId: actor.householdId,
+      authorizationEpoch: 'statement-import-authorization-epoch',
+      active: true as const,
+      revoked: false as const,
+    }),
+  });
+
+test('parses legacy bank CSV semantics with quoted fields, BOM, CRLF, blanks, and partial rejection', () => {
+  const result = parseAccountingStatement({
+    fileName: 'synthetic-bank.csv',
+    bytes: bytes(
+      '\ufeff交易日期,摘要,提款,存款,轉入帳戶/備註,對方帳號,餘額\r\n'
+      + '114/10/03,"午餐, 家庭",250,,"餐飲, 含水果",,42822\r\n'
+      + '\r\n'
+      + '114/10/04,薪資轉帳,,1000,公司薪資,,43822\r\n'
+      + '114/10/99,錯誤日期,,100,,,,\r\n'
+      + '114/10/05,錯誤金額,Infinity,,,,,\r\n',
+    ),
+  });
+
+  assert.equal(result.format, 'csv');
+  assert.equal(result.totalRowCount, 4);
+  assert.equal(result.acceptedRows.length, 2);
+  assert.equal(result.rejectedRows.length, 2);
+  assert.deepEqual(normalizedRows(result.acceptedRows), [
+    {
+      date: '2025/10/03',
+      type: 'expense',
+      amount: 250,
+      bank: '玉山銀行',
+      member: '家用',
+      mainCategory: '其他',
+      subCategory: '',
+      description: '午餐, 家庭 - 餐飲, 含水果',
+    },
+    {
+      date: '2025/10/04',
+      type: 'income',
+      amount: 1000,
+      bank: '玉山銀行',
+      member: '家用',
+      mainCategory: '收入',
+      subCategory: '薪資',
+      description: '薪資轉帳 - 公司薪資',
+    },
+  ]);
+  assert.deepEqual(result.rejectedRows.map(row => row.code), ['invalid_date', 'invalid_amount']);
+});
+
+test('standard CSV and XLSX normalize to the same canonical transaction values', () => {
+  const rows: unknown[][] = [
+    ['日期', '銀行別', '主分類', '子分類', '說明', '成員', '金額', '類型'],
+    ['2025/10/03', '玉山銀行', '收入', '薪資', '薪資轉帳', '家用', 50_000, '收入'],
+    ['2025/10/04', '現金', '生活費用', '餐飲', '午餐, 家庭', '家用', -250, '支出'],
+  ];
+  const csv = parseAccountingStatement({
+    fileName: 'standard.csv',
+    bytes: bytes(rows.map(row => row.map(value => {
+      const text = String(value);
+      return /[",\n]/.test(text) ? `"${text.replaceAll('"', '""')}"` : text;
+    }).join(',')).join('\n')),
+  });
+  const workbook = parseAccountingStatement({
+    fileName: 'standard.xlsx',
+    bytes: xlsxBytes([
+      { name: 'Summary', rows: [['項目', '值'], ['交易筆數', 2]] },
+      { name: 'Transactions', rows },
+    ]),
+  });
+
+  assert.equal(csv.worksheetName, undefined);
+  assert.equal(workbook.worksheetName, 'Transactions');
+  assert.deepEqual(normalizedRows(csv.acceptedRows), normalizedRows(workbook.acceptedRows));
+  assert.deepEqual(csv.rejectedRows, []);
+  assert.deepEqual(workbook.rejectedRows, []);
+});
+
+test('falls back to the first XLSX worksheet only when Transactions is absent', () => {
+  const result = parseAccountingStatement({
+    fileName: 'ledger.xlsx',
+    bytes: xlsxBytes([
+      {
+        name: 'Ledger',
+        rows: [
+          ['日期', '銀行別', '主分類', '子分類', '說明', '成員', '金額', '類型'],
+          ['2025/10/05', '現金', '生活費用', '餐飲', '午餐', '家用', -80, '支出'],
+        ],
+      },
+      { name: 'Summary', rows: [['項目', '值'], ['交易筆數', 1]] },
+    ]),
+  });
+
+  assert.equal(result.worksheetName, 'Ledger');
+  assert.equal(result.acceptedRows[0]?.description, '午餐');
+  assert.equal(result.acceptedRows[0]?.type, 'expense');
+});
+
+test('rejects unsafe statement shapes without accepted rows or destination control', () => {
+  const malformedCsv = parseAccountingStatement({
+    fileName: 'broken.csv',
+    bytes: bytes('交易日期,摘要,提款,存款\n114/10/03,"unclosed,250,,'),
+  });
+  const unsupported = parseAccountingStatement({
+    fileName: 'statement.pdf',
+    bytes: bytes('not parsed'),
+  });
+  const missingHeaders = parseAccountingStatement({
+    fileName: 'missing.csv',
+    bytes: bytes('date,amount\n2025/10/03,10'),
+  });
+  const invalidType = parseAccountingStatement({
+    fileName: 'invalid-type.csv',
+    bytes: bytes(
+      '日期,銀行別,主分類,子分類,說明,成員,金額,類型\n'
+      + '2025/10/03,現金,其他,,safe,家用,10,transfer',
+    ),
+  });
+  const corruptXlsx = parseAccountingStatement({
+    fileName: 'corrupt.xlsx',
+    bytes: bytes('not an xlsx workbook'),
+  });
+  const noTransactionSheet = parseAccountingStatement({
+    fileName: 'summary-only.xlsx',
+    bytes: xlsxBytes([{ name: 'Summary', rows: [['項目', '值'], ['交易筆數', 2]] }]),
+  });
+
+  assert.equal(malformedCsv.fileIssues[0]?.code, 'malformed_csv');
+  assert.equal(unsupported.fileIssues[0]?.code, 'unsupported_extension');
+  assert.equal(missingHeaders.fileIssues[0]?.code, 'missing_required_headers');
+  assert.equal(invalidType.rejectedRows[0]?.code, 'unsupported_transaction_type');
+  assert.equal(corruptXlsx.fileIssues[0]?.code, 'malformed_xlsx');
+  assert.equal(noTransactionSheet.fileIssues[0]?.code, 'no_valid_transaction_sheet');
+  for (const result of [malformedCsv, unsupported, missingHeaders, invalidType, corruptXlsx, noTransactionSheet]) {
+    assert.equal(result.acceptedRows.length, 0);
+  }
+});
+
+test('does not map a household column from a statement into canonical row fields', () => {
+  const result = parseAccountingStatement({
+    fileName: 'household-column.csv',
+    bytes: bytes(
+      '日期,銀行別,主分類,子分類,說明,成員,金額,類型,householdId\n'
+      + '2025/10/03,現金,其他,,safe,家用,10,支出,household-attacker',
+    ),
+  });
+
+  assert.equal(result.acceptedRows.length, 1);
+  assert.equal('householdId' in (result.acceptedRows[0] ?? {}), false);
+  assert.equal(result.acceptedRows[0]?.description, 'safe');
+});
+
+test('statement surface previews without ledger writes, enforces household scope, and replays idempotently', async () => {
+  const repository = new ObservedAccountingMigrationRepository();
+  const context = createSessionWorkflowContext({ repository });
+  const householdA = syntheticActor('statement-household-a', 'statement-subject-a');
+  const householdB = syntheticActor('statement-household-b', 'statement-subject-b');
+  const serverA = createOutcomeLabServer({
+    port: 0,
+    accountingUserSurface: createAccountingUserSurface({
+      workflow: context.workflow,
+      resolveTrustedContext: trustedResolverFor(householdA),
+    }),
+  });
+  const serverB = createOutcomeLabServer({
+    port: 0,
+    accountingUserSurface: createAccountingUserSurface({
+      workflow: context.workflow,
+      resolveTrustedContext: trustedResolverFor(householdB),
+    }),
+  });
+  await serverA.start();
+  await serverB.start();
+
+  const statement = bytes(
+    '交易日期,摘要,提款,存款,轉入帳戶/備註\n'
+    + '114/10/03,"午餐, 家庭",250,,餐飲\n'
+    + '114/10/04,薪資轉帳,,1000,公司薪資\n',
+  );
+  const payload = {
+    fileName: 'synthetic-bank.csv',
+    contentBase64: Buffer.from(statement).toString('base64'),
+  };
+
+  try {
+    const page = await (await fetch(`${serverA.baseUrl}/accounting`)).text();
+    assert.match(page, /Import CSV\/XLSX Statement/);
+    assert.match(page, /data-testid="accounting-statement-file"/);
+
+    const previewResponse = await postJson(
+      serverA.baseUrl as string,
+      '/accounting/statement/preview?householdId=attacker-household',
+      payload,
+    );
+    const previewBody = await previewResponse.json() as {
+      ok: boolean;
+      data: {
+        previewSessionId: string;
+        format: string;
+        acceptedRowCount: number;
+        rejectedRowCount: number;
+        errorCount: number;
+        rows: Array<{ description: string }>;
+      };
+    };
+    assert.equal(previewResponse.status, 200);
+    assert.equal(previewBody.ok, true);
+    assert.equal(previewBody.data.format, 'csv');
+    assert.equal(previewBody.data.acceptedRowCount, 2);
+    assert.equal(previewBody.data.rejectedRowCount, 0);
+    assert.equal(previewBody.data.errorCount, 0);
+    assert.equal(previewBody.data.rows[0]?.description, '午餐, 家庭 - 餐飲');
+    assert.equal(repository.transactionCalls, 0);
+
+    const beforeCommit = await (await fetch(`${serverA.baseUrl}/accounting`)).text();
+    assert.match(beforeCommit, /data-testid="accounting-transactions-empty"/);
+    assert.match(beforeCommit, /data-testid="accounting-ledger-balance">0/);
+    assert.equal(repository.transactionCalls, 0);
+
+    const forged = await postJson(`${serverB.baseUrl}`, '/accounting/statement/commit', {
+      previewSessionId: previewBody.data.previewSessionId,
+      currency: 'TWD',
+    });
+    assert.equal(forged.status, 409);
+    assert.equal(repository.transactionCalls, 0);
+
+    const committed = await postJson(`${serverA.baseUrl}`, '/accounting/statement/commit', {
+      previewSessionId: previewBody.data.previewSessionId,
+      currency: 'TWD',
+    });
+    const committedBody = await committed.json() as {
+      ok: boolean;
+      data: { status: string; committedTransactionCount: number; committedBalanceCount: number };
+    };
+    assert.equal(committed.status, 200);
+    assert.equal(committedBody.ok, true);
+    assert.equal(committedBody.data.status, 'committed');
+    assert.equal(committedBody.data.committedTransactionCount, 2);
+    assert.equal(committedBody.data.committedBalanceCount, 0);
+    assert.equal(repository.transactionCalls, 1);
+
+    const afterCommit = await (await fetch(`${serverA.baseUrl}/accounting?statementImported=1`)).text();
+    assert.match(afterCommit, /data-testid="accounting-statement-import-success"/);
+    assert.match(afterCommit, /data-testid="accounting-transaction-count">2/);
+    assert.match(afterCommit, /data-testid="accounting-ledger-balance">750/);
+    const foreignLedger = await (await fetch(`${serverB.baseUrl}/accounting`)).text();
+    assert.match(foreignLedger, /data-testid="accounting-transactions-empty"/);
+
+    const replayPreview = await postJson(`${serverA.baseUrl}`, '/accounting/statement/preview', payload);
+    const replayPreviewBody = await replayPreview.json() as { data: { previewSessionId: string } };
+    const replayCommit = await postJson(`${serverA.baseUrl}`, '/accounting/statement/commit', {
+      previewSessionId: replayPreviewBody.data.previewSessionId,
+      currency: 'TWD',
+    });
+    const replayBody = await replayCommit.json() as {
+      data: { status: string; committedTransactionCount: number };
+    };
+    assert.equal(replayCommit.status, 200);
+    assert.equal(replayBody.data.status, 'existing');
+    assert.equal(replayBody.data.committedTransactionCount, 0);
+    assert.equal(repository.transactionCalls, 2);
+    const afterReplay = await (await fetch(`${serverA.baseUrl}/accounting`)).text();
+    assert.match(afterReplay, /data-testid="accounting-transaction-count">2/);
+  } finally {
+    await serverA.stop();
+    await serverB.stop();
+  }
+});
+
+test('statement rows survive SQLite reopen and remain canonical CRUD/export consumers', async testContext => {
+  const fixture = await createSqliteAccountingRepositoryFixture(testContext);
+  const repository = fixture.openRepository();
+  const context = createSessionWorkflowContext({ repository });
+  const actor = syntheticActor('statement-sqlite-household', 'statement-sqlite-subject');
+  const statement = xlsxBytes([
+    {
+      name: 'Transactions',
+      rows: [
+        ['日期', '銀行別', '主分類', '子分類', '說明', '成員', '金額', '類型'],
+        ['2025/10/03', 'Synthetic Bank', '收入', '薪資', 'Synthetic income', '家用', 500, '收入'],
+        ['2025/10/04', 'Synthetic Bank', '其他', '', 'Synthetic expense', '家用', -80, '支出'],
+      ],
+    },
+  ]);
+  const preview = await context.workflow.startStatementPreview(actor, {
+    fileName: 'synthetic.xlsx',
+    bytes: statement,
+  });
+  assert.equal(preview.status, 'success');
+  if (preview.status !== 'success') return;
+  const plan = await context.workflow.prepareStatementPlan(
+    actor,
+    preview.value.previewSessionId,
+    'TWD',
+  );
+  assert.equal(plan.status, 'success');
+  if (plan.status !== 'success' || !plan.value.ready) return;
+  const committed = await context.workflow.commitStatementPlan(actor, plan.value.planSessionId);
+  assert.equal(committed.status, 'success');
+  assert.equal(repository.listActiveTransactions(actor.householdId).length, 2);
+  repository.close();
+
+  const reopened = fixture.openRepository();
+  const reopenedContext = createSessionWorkflowContext({ repository: reopened });
+  const reopenedLedger = await reopenedContext.workflow.readLedger(actor);
+  assert.equal(reopenedLedger.status, 'success');
+  if (reopenedLedger.status !== 'success') return;
+  assert.equal(reopenedLedger.value.transactions.length, 2);
+  assert.equal(
+    reopenedLedger.value.transactions.reduce(
+      (sum, transaction) => sum + (transaction.direction === 'expense' ? -transaction.sourceMagnitude : transaction.sourceMagnitude),
+      0,
+    ),
+    420,
+  );
+
+  const firstTransaction = reopenedLedger.value.transactions[0];
+  if (firstTransaction === undefined) return;
+  const update = await reopenedContext.workflow.updateTransaction(actor, firstTransaction.recordId, {
+    date: '2025/10/05',
+    type: 'income',
+    amount: 600,
+    bank: 'Edited Bank',
+    member: '家用',
+    mainCategory: '收入',
+    subCategory: '調整',
+    description: 'Edited imported statement row',
+  });
+  assert.equal(update.status, 'success');
+  const exportLedger = await reopenedContext.workflow.readLedger(actor);
+  assert.equal(exportLedger.status, 'success');
+  if (exportLedger.status !== 'success') return;
+  const exported = XLSX.read(createAccountingXlsxBuffer(exportLedger.value), { type: 'buffer' });
+  const transactionsSheet = exported.Sheets.Transactions;
+  if (transactionsSheet === undefined) throw new Error('Transactions export sheet is missing.');
+  const exportedRows = XLSX.utils.sheet_to_json<unknown[]>(transactionsSheet, {
+    header: 1,
+    raw: true,
+    defval: '',
+  });
+  assert.ok(exportedRows.some(row => row.includes('Edited imported statement row')));
+  assert.ok(exportedRows.some(row => row.includes(600)));
+});

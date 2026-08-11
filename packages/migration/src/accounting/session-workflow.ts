@@ -2,6 +2,8 @@ import type {
   AccountingActorContext,
   AccountingAuthorizationPort,
   AccountingCommitResult,
+  AccountingMigrationPreview,
+  AccountingPreviewIssue,
   AccountingLedger,
   AccountingLedgerView,
   AccountingPlanSession,
@@ -11,6 +13,8 @@ import type {
   AccountingSessionId,
   AccountingSessionIdGenerator,
   Clock,
+  HouseholdId,
+  ImportBatchMetadata,
 } from '@family-platform/domain';
 import type {
   AccountingMigrationServiceErrorCode,
@@ -23,6 +27,18 @@ import type {
   AccountingTransactionInput,
   AccountingTransactionOperation,
 } from './transactions.js';
+import {
+  MAX_ACCOUNTING_STATEMENT_BYTES,
+  parseAccountingStatement,
+  type AccountingStatementFormat,
+  type AccountingStatementParseResult,
+  type AccountingStatementRow,
+  type AccountingStatementRejectedRow,
+} from './statement-import.js';
+import {
+  createAccountingIdempotencyKey,
+  createSourceFingerprint,
+} from './idempotency.js';
 import type {
   AccountingAtomicPlanCommitCapable,
   AccountingSessionRepository,
@@ -78,6 +94,44 @@ export interface AccountingCommitSessionSummary {
   readonly committedBalanceCount: number;
 }
 
+export interface AccountingStatementFileInput {
+  readonly fileName: string;
+  readonly bytes: Uint8Array;
+}
+
+export interface AccountingStatementPreviewRow {
+  readonly rowNumber: number;
+  readonly date: string;
+  readonly type: 'income' | 'expense';
+  readonly amount: number;
+  readonly mainCategory: string;
+  readonly subCategory: string;
+  readonly description: string;
+}
+
+export interface AccountingStatementPreviewRejection {
+  readonly rowNumber?: number;
+  readonly code: string;
+  readonly reason: string;
+}
+
+export interface AccountingStatementPreviewSummary {
+  readonly previewSessionId: AccountingSessionId;
+  readonly expiresAt: number;
+  readonly fileName: string;
+  readonly format: AccountingStatementFormat | 'unknown';
+  readonly worksheetName?: string;
+  readonly totalRowCount: number;
+  readonly acceptedRowCount: number;
+  readonly rejectedRowCount: number;
+  readonly duplicateCount: number;
+  readonly errorCount: number;
+  readonly warningCount: number;
+  readonly currencyRequired: boolean;
+  readonly rows: readonly AccountingStatementPreviewRow[];
+  readonly rejections: readonly AccountingStatementPreviewRejection[];
+}
+
 export interface AccountingMigrationSessionWorkflowDependencies {
   readonly service: AccountingMigrationService;
   readonly sessionRepository: AccountingSessionRepository;
@@ -98,13 +152,29 @@ export interface AccountingMigrationSessionWorkflow {
     rawBackup: unknown,
     authorizationEpoch?: string,
   ): Promise<AccountingSessionWorkflowResult<AccountingPreviewSessionSummary>>;
+  startStatementPreview(
+    actor: AccountingActorContext,
+    input: AccountingStatementFileInput,
+    authorizationEpoch?: string,
+  ): Promise<AccountingSessionWorkflowResult<AccountingStatementPreviewSummary>>;
   preparePlan(
     actor: AccountingActorContext,
     previewSessionId: AccountingSessionId,
     currencyByTransactionLegacyId: CurrencyByTransactionLegacyId,
     authorizationEpoch?: string,
   ): Promise<AccountingSessionWorkflowResult<AccountingPlanSessionSummary>>;
+  prepareStatementPlan(
+    actor: AccountingActorContext,
+    previewSessionId: AccountingSessionId,
+    currency: string,
+    authorizationEpoch?: string,
+  ): Promise<AccountingSessionWorkflowResult<AccountingPlanSessionSummary>>;
   commitPlan(
+    actor: AccountingActorContext,
+    planSessionId: AccountingSessionId,
+    authorizationEpoch?: string,
+  ): Promise<AccountingSessionWorkflowResult<AccountingCommitSessionSummary>>;
+  commitStatementPlan(
     actor: AccountingActorContext,
     planSessionId: AccountingSessionId,
     authorizationEpoch?: string,
@@ -239,6 +309,158 @@ const hasAtomicPlanCommit = (
 ): sessionRepository is AccountingSessionRepository & AccountingAtomicPlanCommitCapable =>
   typeof (sessionRepository as Partial<AccountingAtomicPlanCommitCapable>).runAtomicPlanCommit === 'function';
 
+const STATEMENT_PREVIEW_ROW_LIMIT = 20;
+
+const safeStatementFileName = (fileName: string): string => {
+  const basename = fileName.split(/[\\/]/).pop()?.trim() ?? '';
+  return (basename || 'statement').slice(0, 255);
+};
+
+const statementPreviewText = (value: string): string =>
+  value.replace(/[\u0000-\u001F\u007F]/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 160);
+
+const statementFileIssueCode = (
+  code: string,
+): AccountingPreviewIssue['code'] => {
+  if (code === 'unsupported_extension') return 'UNSUPPORTED_FORMAT';
+  if (code === 'missing_required_headers' || code === 'no_valid_transaction_sheet' || code === 'too_many_rows') {
+    return 'INVALID_COLLECTION';
+  }
+  return 'INVALID_ENVELOPE';
+};
+
+const statementPreviewFor = (
+  parsed: AccountingStatementParseResult,
+  householdId: HouseholdId,
+  sourceFingerprint: string,
+  fileName: string,
+  createdAt: number,
+): AccountingMigrationPreview => {
+  const importBatch: ImportBatchMetadata = {
+    id: sourceFingerprint,
+    label: 'Accounting statement import',
+    sourceFileName: fileName,
+    importedAt: createdAt,
+  };
+  const acceptedTransactions = parsed.acceptedRows.map((row: AccountingStatementRow) => {
+    const legacyId = `${sourceFingerprint}:row-${row.rowNumber}`;
+    return {
+      householdId,
+      sourceSystem: 'family-platform' as const,
+      sourceVersion: 2 as const,
+      entityType: 'transaction' as const,
+      legacyId,
+      idempotencyKey: createAccountingIdempotencyKey(householdId, 'transaction', legacyId),
+      date: row.date,
+      type: row.type,
+      amount: row.amount,
+      bank: row.bank,
+      member: row.member,
+      mainCategory: row.mainCategory,
+      subCategory: row.subCategory,
+      description: row.description,
+      importBatch,
+      createdAt,
+      updatedAt: createdAt,
+    };
+  });
+
+  const fileIssues: AccountingPreviewIssue[] = parsed.fileIssues.map(issue => ({
+    code: statementFileIssueCode(issue.code),
+    severity: 'error',
+    path: '$.statement',
+    message: issue.reason,
+  }));
+  const rejectedIssues = parsed.rejectedRows.map((row: AccountingStatementRejectedRow) => ({
+    code: 'INVALID_RECORD' as const,
+    severity: 'warning' as const,
+    path: `$.statement.rows[${Math.max(row.rowNumber - 2, 0)}]`,
+    message: row.reason,
+    entityType: 'transaction' as const,
+    index: Math.max(row.rowNumber - 2, 0),
+  }));
+  const currencyWarning: AccountingPreviewIssue | undefined = acceptedTransactions.length === 0
+    ? undefined
+    : {
+        code: 'TRANSACTION_CURRENCY_UNRESOLVED',
+        severity: 'warning',
+        path: '$.statement.transactions',
+        message: `Currency is unresolved for ${acceptedTransactions.length} accepted transaction(s).`,
+        entityType: 'transaction',
+      };
+  const warnings = [
+    ...rejectedIssues,
+    ...(currencyWarning === undefined ? [] : [currencyWarning]),
+  ];
+
+  return {
+    householdId,
+    sourceSystem: 'family-platform',
+    sourceVersion: 2,
+    sourceFingerprint,
+    acceptedTransactions,
+    acceptedBalances: [],
+    duplicates: [],
+    rejectedItems: parsed.rejectedRows.map((row, index) => ({
+      entityType: 'transaction',
+      index,
+      issues: [rejectedIssues[index] as AccountingPreviewIssue],
+    })),
+    unmappedFields: acceptedTransactions.map(transaction => ({
+      entityType: 'transaction' as const,
+      legacyId: transaction.legacyId,
+      field: 'currency' as const,
+      reason: 'source-field-absent' as const,
+    })),
+    warnings,
+    issues: [...fileIssues, ...warnings],
+    counts: {
+      acceptedTransactions: acceptedTransactions.length,
+      acceptedBalances: 0,
+      duplicateRecords: 0,
+      rejectedRecords: parsed.rejectedRows.length + parsed.fileIssues.length,
+      unmappedFields: acceptedTransactions.length,
+    },
+  };
+};
+
+const statementPreviewSummaryFor = (
+  previewSessionId: AccountingSessionId,
+  expiresAt: number,
+  parsed: AccountingStatementParseResult,
+  fileName: string,
+): AccountingStatementPreviewSummary => ({
+  previewSessionId,
+  expiresAt,
+  fileName,
+  format: parsed.format ?? 'unknown',
+  ...(parsed.worksheetName === undefined ? {} : { worksheetName: parsed.worksheetName }),
+  totalRowCount: parsed.totalRowCount,
+  acceptedRowCount: parsed.acceptedRows.length,
+  rejectedRowCount: parsed.rejectedRows.length + parsed.fileIssues.length,
+  duplicateCount: 0,
+  errorCount: parsed.fileIssues.length,
+  warningCount: parsed.rejectedRows.length + (parsed.acceptedRows.length > 0 ? 1 : 0),
+  currencyRequired: parsed.acceptedRows.length > 0,
+  rows: parsed.acceptedRows.slice(0, STATEMENT_PREVIEW_ROW_LIMIT).map(row => ({
+    rowNumber: row.rowNumber,
+    date: row.date,
+    type: row.type,
+    amount: row.amount,
+    mainCategory: row.mainCategory,
+    subCategory: row.subCategory,
+    description: statementPreviewText(row.description),
+  })),
+  rejections: [
+    ...parsed.fileIssues.map(issue => ({ code: issue.code, reason: issue.reason })),
+    ...parsed.rejectedRows.slice(0, STATEMENT_PREVIEW_ROW_LIMIT).map(row => ({
+      rowNumber: row.rowNumber,
+      code: row.code,
+      reason: row.reason,
+    })),
+  ],
+});
+
 export function createAccountingMigrationSessionWorkflow(
   dependencies: AccountingMigrationSessionWorkflowDependencies,
 ): AccountingMigrationSessionWorkflow {
@@ -315,6 +537,61 @@ export function createAccountingMigrationSessionWorkflow(
       };
     },
 
+    async startStatementPreview(
+      actor,
+      input,
+      authorizationEpoch = UNSPECIFIED_AUTHORIZATION_EPOCH,
+    ) {
+      const authResult = await authorizeAccountingOperation(
+        authorization,
+        actor,
+        'accounting.backup.preview',
+      );
+      if (authResult.status === 'error') return passThroughError(authResult);
+      if (
+        typeof input?.fileName !== 'string'
+        || !(input.bytes instanceof Uint8Array)
+        || input.bytes.byteLength > MAX_ACCOUNTING_STATEMENT_BYTES
+      ) {
+        return accountingOperationFailed();
+      }
+
+      try {
+        const parsed = parseAccountingStatement(input);
+        const fileName = safeStatementFileName(input.fileName);
+        const sourceFingerprint = `statement:${createSourceFingerprint({
+          format: parsed.format ?? 'unknown',
+          bytes: Buffer.from(input.bytes).toString('base64'),
+        })}`;
+        const preview = statementPreviewFor(
+          parsed,
+          actor.householdId,
+          sourceFingerprint,
+          fileName,
+          clock.now(),
+        );
+        const previewSessionId = requireGeneratedId(sessionIdGenerator.generate());
+        const createdAt = clock.now();
+        const expiresAt = createdAt + sessionTtlMs;
+        sessionRepository.savePreviewSession({
+          previewSessionId,
+          subjectId: actor.subjectId,
+          householdId: actor.householdId,
+          authorizationEpoch,
+          preview,
+          createdAt,
+          expiresAt,
+          status: 'active',
+        });
+        return {
+          status: 'success',
+          value: statementPreviewSummaryFor(previewSessionId, expiresAt, parsed, fileName),
+        };
+      } catch {
+        return accountingOperationFailed();
+      }
+    },
+
     async preparePlan(
       actor,
       previewSessionId,
@@ -369,6 +646,31 @@ export function createAccountingMigrationSessionWorkflow(
           issueCount: plan.issues.length,
         },
       };
+    },
+
+    async prepareStatementPlan(
+      actor,
+      previewSessionId,
+      currency,
+      authorizationEpoch = UNSPECIFIED_AUTHORIZATION_EPOCH,
+    ) {
+      const previewSession = resolvePreviewSession(actor, authorizationEpoch, previewSessionId);
+      if (previewSession === undefined || previewSession.preview === undefined) {
+        return sessionUnavailable();
+      }
+
+      const currencyByTransactionLegacyId = Object.fromEntries(
+        previewSession.preview.acceptedTransactions.map(transaction => [
+          transaction.legacyId,
+          typeof currency === 'string' ? currency : '',
+        ]),
+      );
+      return workflow.preparePlan(
+        actor,
+        previewSessionId,
+        currencyByTransactionLegacyId,
+        authorizationEpoch,
+      );
     },
 
     async commitPlan(actor, planSessionId, authorizationEpoch = UNSPECIFIED_AUTHORIZATION_EPOCH) {
@@ -435,6 +737,10 @@ export function createAccountingMigrationSessionWorkflow(
       });
 
       return { status: 'success', value: sanitized };
+    },
+
+    commitStatementPlan(actor, planSessionId, authorizationEpoch = UNSPECIFIED_AUTHORIZATION_EPOCH) {
+      return workflow.commitPlan(actor, planSessionId, authorizationEpoch);
     },
 
     readLedger(actor) {
