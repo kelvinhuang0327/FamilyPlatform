@@ -140,6 +140,13 @@ const formatSummaryRatio = (ratio: number | null): string =>
 const summaryMonthPath = (month: string): string =>
   `${ACCOUNTING_USER_SURFACE_PATH}?month=${encodeURIComponent(month)}#accounting-monthly-summary`;
 
+const summaryHighlightLines = (summary: AccountingMonthlySummary): readonly string[] => summary.highlightLines.map(line => {
+  if (summary.largestTransaction === null || !line.startsWith('最大單筆交易是「')) return line;
+
+  const typeLabel = summary.largestTransaction.type === 'income' ? '收入' : '支出';
+  return `最大單筆交易是 ${summary.largestTransaction.date} 的${typeLabel}，金額 ${formatSummaryCurrency(summary.largestTransaction.amount, summary.largestTransaction.type)}。`;
+});
+
 const renderMonthlySummary = (summary: AccountingMonthlySummary): string => {
   const previousMonth = shiftAccountingMonth(summary.month, -1);
   const nextMonth = shiftAccountingMonth(summary.month, 1);
@@ -154,7 +161,7 @@ const renderMonthlySummary = (summary: AccountingMonthlySummary): string => {
         <div class="monthly-insight-columns">
           <div>
             <h4>Highlights</h4>
-            <div class="monthly-insight-list">${summary.highlightLines.map(line => `<p data-testid="accounting-summary-highlight">${escapeHtml(line)}</p>`).join('')}</div>
+            <div class="monthly-insight-list">${summaryHighlightLines(summary).map(line => `<p data-testid="accounting-summary-highlight">${escapeHtml(line)}</p>`).join('')}</div>
           </div>
           <div>
             <h4>Reconciliation checks</h4>
