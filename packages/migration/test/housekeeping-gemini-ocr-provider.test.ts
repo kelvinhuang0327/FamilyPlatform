@@ -203,6 +203,13 @@ describe('Gemini Housekeeping OCR server adapter', () => {
     const timeoutError = await errorCodeOf(createProvider(timeoutTransport, { timeoutMs: 1 }));
     assert.equal(timeoutError.code, 'timeout');
     assert.equal(observedSignal?.aborted, true);
+
+    const hangingBodyTransport: GeminiHousekeepingOcrTransport = async () => ({
+      status: 200,
+      text: () => new Promise<string>(() => {}),
+    } as unknown as Response);
+    const hangingBodyError = await errorCodeOf(createProvider(hangingBodyTransport, { timeoutMs: 1 }));
+    assert.equal(hangingBodyError.code, 'timeout');
   });
 
   test('does not log credentials, image data, or raw provider responses', async () => {

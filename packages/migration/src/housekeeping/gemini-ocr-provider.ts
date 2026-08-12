@@ -154,6 +154,22 @@ const isAbortError = (value: unknown): boolean => (
 
 const defaultTransport: GeminiHousekeepingOcrTransport = (input, init) => fetch(input, init);
 
+const waitForAbort = <T>(
+  operation: () => Promise<T>,
+  signal: AbortSignal,
+): Promise<T> => {
+  let abortListener: (() => void) | undefined;
+  const abortPromise = new Promise<never>((_resolve, reject) => {
+    abortListener = () => reject(new GeminiHousekeepingOcrProviderError('timeout'));
+    if (signal.aborted) abortListener();
+    else signal.addEventListener('abort', abortListener, { once: true });
+  });
+  const operationPromise = Promise.resolve().then(operation);
+  return Promise.race([operationPromise, abortPromise]).finally(() => {
+    if (abortListener !== undefined) signal.removeEventListener('abort', abortListener);
+  });
+};
+
 const errorForStatus = (status: number): GeminiHousekeepingOcrProviderError => {
   if (status === 401 || status === 403) {
     return new GeminiHousekeepingOcrProviderError('authentication_failed');
@@ -292,17 +308,21 @@ export class GeminiHousekeepingOcrProvider implements HousekeepingOcrProvider {
     try {
       let response: Response;
       try {
-        response = await this.transport(this.endpoint, {
-          method: 'POST',
-          headers: {
-            accept: 'application/json',
-            'content-type': 'application/json',
-            'x-goog-api-key': this.apiKey,
-          },
-          body: JSON.stringify(requestBody),
-          signal: controller.signal,
-        });
+        response = await waitForAbort(
+          () => this.transport(this.endpoint, {
+            method: 'POST',
+            headers: {
+              accept: 'application/json',
+              'content-type': 'application/json',
+              'x-goog-api-key': this.apiKey,
+            },
+            body: JSON.stringify(requestBody),
+            signal: controller.signal,
+          }),
+          controller.signal,
+        );
       } catch (error) {
+        if (error instanceof GeminiHousekeepingOcrProviderError) throw error;
         if (controller.signal.aborted || isAbortError(error)) {
           throw new GeminiHousekeepingOcrProviderError('timeout');
         }
@@ -315,8 +335,12 @@ export class GeminiHousekeepingOcrProvider implements HousekeepingOcrProvider {
 
       let responseText: string;
       try {
-        responseText = await response.text();
-      } catch {
+        responseText = await waitForAbort(() => response.text(), controller.signal);
+      } catch (error) {
+        if (error instanceof GeminiHousekeepingOcrProviderError) throw error;
+        if (controller.signal.aborted || isAbortError(error)) {
+          throw new GeminiHousekeepingOcrProviderError('timeout');
+        }
         throw new GeminiHousekeepingOcrProviderError('malformed_response');
       }
       if (responseText.trim().length === 0) {
