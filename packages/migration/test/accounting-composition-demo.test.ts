@@ -29,6 +29,12 @@ import {
 
 const packageRoot = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 
+const stripKnownNodeSqliteWarning = (stderr: string): string =>
+  stderr.replace(
+    /\(node:\d+\) ExperimentalWarning: SQLite is an experimental feature and might change at any time\r?\n\(Use `node --trace-warnings \.\.\.` to show where the warning was created\)\r?\n?/g,
+    '',
+  );
+
 const snapshotWorkspaceEntries = async (): Promise<string[]> => {
   const entries = await readdir(packageRoot, { recursive: true });
   return entries.map(String).sort();
@@ -269,7 +275,9 @@ describe('Synthetic authorized Accounting migration demo', () => {
       },
     );
     equal(result.status, 0, result.stderr);
-    equal(result.stderr, '');
+    // Node 24 emits this exact runtime warning when the child imports node:sqlite.
+    // Preserve all other stderr so application failures still fail the assertion.
+    equal(stripKnownNodeSqliteWarning(result.stderr), '');
     const lines = result.stdout.trim().split('\n');
     equal(lines.length, 1);
     const summary = JSON.parse(lines[0]!) as Record<string, unknown>;

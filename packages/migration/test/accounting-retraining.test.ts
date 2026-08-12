@@ -344,7 +344,10 @@ describe('FP2-B026 Accounting Retraining Regression Closure Suite', () => {
   });
 
   test('23. Eight-route JSON/HTML contracts remain unchanged', async () => {
-    const sessionResult = await runReadinessSession({ check: true });
+    const sessionResult = await runReadinessSession({
+      check: true,
+      nodeVersion: 'v24.18.0',
+    });
     equal(sessionResult.exitCode, 0);
     ok(sessionResult.server !== undefined);
     if (sessionResult.server) {
