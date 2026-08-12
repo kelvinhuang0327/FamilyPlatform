@@ -1,11 +1,13 @@
 import * as http from 'node:http';
 import { renderColorMatchPage } from './color-match-page.js';
+import { renderFruitSlicePage } from './fruit-slice-page.js';
 import { renderMathChallengePage } from './math-challenge-page.js';
 import { renderMazePage } from './maze-page.js';
 import { renderMemoryCardPage } from './memory-card-page.js';
 import { renderShapeMatchPage } from './shape-match-page.js';
 import { renderSpellWizardPage } from './spell-wizard-page.js';
 import { renderKidsZoneLandingPage, renderStoryPage } from './story-page.js';
+import { renderSudokuPage } from './sudoku-page.js';
 import { renderTrafficSafetyPage } from './traffic-safety-page.js';
 import { renderZooExplorerPage } from './zoo-explorer-page.js';
 
@@ -51,6 +53,12 @@ export const createKidsZoneStoryServer = (): http.Server => http.createServer((r
       return;
     case '/kids-zone/game/color-match':
       writeHtml(response, 200, renderColorMatchPage());
+      return;
+    case '/kids-zone/game/sudoku':
+      writeHtml(response, 200, renderSudokuPage());
+      return;
+    case '/kids-zone/game/fruit-slice':
+      writeHtml(response, 200, renderFruitSlicePage());
       return;
     case '/kids-zone/game/shape-match':
       writeHtml(response, 200, renderShapeMatchPage());

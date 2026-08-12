@@ -192,6 +192,28 @@ export const renderKidsZoneLandingPage = (): string => pageShell(
           </a>
         </div>
       </section>
+      <section class="card story-card">
+        <div class="story-emoji" aria-hidden="true">🧮</div>
+        <h2>太空數獨</h2>
+        <p class="subtitle">填入 1 到 4，修復四乘四的能量矩陣。</p>
+        <div class="actions">
+          <a class="choice" href="/kids-zone/game/sudoku" data-testid="sudoku-entry">
+            <span class="choice-index">▶</span>
+            <span>開始太空數獨</span>
+          </a>
+        </div>
+      </section>
+      <section class="card story-card">
+        <div class="story-emoji" aria-hidden="true">🍎</div>
+        <h2>水果切切樂</h2>
+        <p class="subtitle">滑動切水果，避開炸彈，挑戰你的最高分。</p>
+        <div class="actions">
+          <a class="choice" href="/kids-zone/game/fruit-slice" data-testid="fruit-slice-entry">
+            <span class="choice-index">▶</span>
+            <span>開始水果切切樂</span>
+          </a>
+        </div>
+      </section>
     </div>
   </main>`,
 );
