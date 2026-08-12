@@ -33,7 +33,9 @@ import {
   type AccountingStatementFormat,
   type AccountingStatementParseResult,
   type AccountingStatementRow,
+  type AccountingStatementBalanceCandidate,
   type AccountingStatementRejectedRow,
+  type AccountingStatementRejectedBalance,
 } from './statement-import.js';
 import {
   createAccountingIdempotencyKey,
@@ -111,8 +113,19 @@ export interface AccountingStatementPreviewRow {
 
 export interface AccountingStatementPreviewRejection {
   readonly rowNumber?: number;
+  readonly lineNumber?: number;
+  readonly entityType?: 'transaction' | 'account-balance';
   readonly code: string;
   readonly reason: string;
+}
+
+export interface AccountingStatementPreviewBalance {
+  readonly lineNumber: number;
+  readonly date: string;
+  readonly accountType: string;
+  readonly accountNumber: string;
+  readonly currency: string;
+  readonly balance: number;
 }
 
 export interface AccountingStatementPreviewSummary {
@@ -124,11 +137,15 @@ export interface AccountingStatementPreviewSummary {
   readonly totalRowCount: number;
   readonly acceptedRowCount: number;
   readonly rejectedRowCount: number;
+  readonly acceptedBalanceCount: number;
+  readonly rejectedBalanceCount: number;
+  readonly balanceStatus: 'recovered' | 'not_present' | 'rejected';
   readonly duplicateCount: number;
   readonly errorCount: number;
   readonly warningCount: number;
   readonly currencyRequired: boolean;
   readonly rows: readonly AccountingStatementPreviewRow[];
+  readonly balances: readonly AccountingStatementPreviewBalance[];
   readonly rejections: readonly AccountingStatementPreviewRejection[];
 }
 
@@ -319,6 +336,11 @@ const safeStatementFileName = (fileName: string): string => {
 const statementPreviewText = (value: string): string =>
   value.replace(/[\u0000-\u001F\u007F]/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 160);
 
+const maskStatementAccountIdentifier = (value: string): string => {
+  const suffix = value.replace(/\*/g, '').slice(-4);
+  return suffix === '' ? '••••' : `••••${suffix}`;
+};
+
 const statementFileIssueCode = (
   code: string,
 ): AccountingPreviewIssue['code'] => {
@@ -364,6 +386,24 @@ const statementPreviewFor = (
       updatedAt: createdAt,
     };
   });
+  const acceptedBalances = parsed.acceptedBalances.map((balance: AccountingStatementBalanceCandidate) => {
+    const legacyId = `${sourceFingerprint}:balance-line-${balance.lineNumber}`;
+    return {
+      householdId,
+      sourceSystem: 'family-platform' as const,
+      sourceVersion: 2 as const,
+      entityType: 'account-balance' as const,
+      legacyId,
+      idempotencyKey: createAccountingIdempotencyKey(householdId, 'account-balance', legacyId),
+      date: balance.date,
+      accountType: balance.accountType,
+      accountNumber: balance.accountNumber,
+      currency: balance.currency,
+      balance: balance.balance,
+      importBatch,
+      createdAt,
+    };
+  });
 
   const fileIssues: AccountingPreviewIssue[] = parsed.fileIssues.map(issue => ({
     code: statementFileIssueCode(issue.code),
@@ -371,13 +411,21 @@ const statementPreviewFor = (
     path: '$.statement',
     message: issue.reason,
   }));
-  const rejectedIssues = parsed.rejectedRows.map((row: AccountingStatementRejectedRow) => ({
+  const rejectedTransactionIssues = parsed.rejectedRows.map((row: AccountingStatementRejectedRow) => ({
     code: 'INVALID_RECORD' as const,
     severity: 'warning' as const,
     path: `$.statement.rows[${Math.max(row.rowNumber - 2, 0)}]`,
     message: row.reason,
     entityType: 'transaction' as const,
     index: Math.max(row.rowNumber - 2, 0),
+  }));
+  const rejectedBalanceIssues = parsed.rejectedBalances.map((balance: AccountingStatementRejectedBalance, index) => ({
+    code: 'INVALID_RECORD' as const,
+    severity: 'warning' as const,
+    path: `$.statement.accountBalances[${index}]`,
+    message: balance.reason,
+    entityType: 'account-balance' as const,
+    index,
   }));
   const currencyWarning: AccountingPreviewIssue | undefined = acceptedTransactions.length === 0
     ? undefined
@@ -389,7 +437,8 @@ const statementPreviewFor = (
         entityType: 'transaction',
       };
   const warnings = [
-    ...rejectedIssues,
+    ...rejectedTransactionIssues,
+    ...rejectedBalanceIssues,
     ...(currencyWarning === undefined ? [] : [currencyWarning]),
   ];
 
@@ -399,13 +448,20 @@ const statementPreviewFor = (
     sourceVersion: 2,
     sourceFingerprint,
     acceptedTransactions,
-    acceptedBalances: [],
+    acceptedBalances,
     duplicates: [],
-    rejectedItems: parsed.rejectedRows.map((row, index) => ({
-      entityType: 'transaction',
-      index,
-      issues: [rejectedIssues[index] as AccountingPreviewIssue],
-    })),
+    rejectedItems: [
+      ...parsed.rejectedRows.map((row, index) => ({
+        entityType: 'transaction' as const,
+        index,
+        issues: [rejectedTransactionIssues[index] as AccountingPreviewIssue],
+      })),
+      ...parsed.rejectedBalances.map((balance, index) => ({
+        entityType: 'account-balance' as const,
+        index,
+        issues: [rejectedBalanceIssues[index] as AccountingPreviewIssue],
+      })),
+    ],
     unmappedFields: acceptedTransactions.map(transaction => ({
       entityType: 'transaction' as const,
       legacyId: transaction.legacyId,
@@ -416,9 +472,9 @@ const statementPreviewFor = (
     issues: [...fileIssues, ...warnings],
     counts: {
       acceptedTransactions: acceptedTransactions.length,
-      acceptedBalances: 0,
+      acceptedBalances: acceptedBalances.length,
       duplicateRecords: 0,
-      rejectedRecords: parsed.rejectedRows.length + parsed.fileIssues.length,
+      rejectedRecords: parsed.rejectedRows.length + parsed.rejectedBalances.length + parsed.fileIssues.length,
       unmappedFields: acceptedTransactions.length,
     },
   };
@@ -438,9 +494,18 @@ const statementPreviewSummaryFor = (
   totalRowCount: parsed.totalRowCount,
   acceptedRowCount: parsed.acceptedRows.length,
   rejectedRowCount: parsed.rejectedRows.length + parsed.fileIssues.length,
+  acceptedBalanceCount: parsed.acceptedBalances.length,
+  rejectedBalanceCount: parsed.rejectedBalances.length,
+  balanceStatus: parsed.acceptedBalances.length > 0
+    ? 'recovered'
+    : parsed.rejectedBalances.length > 0
+      ? 'rejected'
+      : 'not_present',
   duplicateCount: 0,
   errorCount: parsed.fileIssues.length,
-  warningCount: parsed.rejectedRows.length + (parsed.acceptedRows.length > 0 ? 1 : 0),
+  warningCount: parsed.rejectedRows.length
+    + parsed.rejectedBalances.length
+    + (parsed.acceptedRows.length > 0 ? 1 : 0),
   currencyRequired: parsed.acceptedRows.length > 0,
   rows: parsed.acceptedRows.slice(0, STATEMENT_PREVIEW_ROW_LIMIT).map(row => ({
     rowNumber: row.rowNumber,
@@ -451,12 +516,27 @@ const statementPreviewSummaryFor = (
     subCategory: row.subCategory,
     description: statementPreviewText(row.description),
   })),
+  balances: parsed.acceptedBalances.slice(0, STATEMENT_PREVIEW_ROW_LIMIT).map((balance: AccountingStatementBalanceCandidate) => ({
+    lineNumber: balance.lineNumber,
+    date: balance.date,
+    accountType: balance.accountType,
+    accountNumber: maskStatementAccountIdentifier(balance.accountNumber),
+    currency: balance.currency,
+    balance: balance.balance,
+  })),
   rejections: [
     ...parsed.fileIssues.map(issue => ({ code: issue.code, reason: issue.reason })),
     ...parsed.rejectedRows.slice(0, STATEMENT_PREVIEW_ROW_LIMIT).map(row => ({
       rowNumber: row.rowNumber,
+      entityType: 'transaction' as const,
       code: row.code,
       reason: row.reason,
+    })),
+    ...parsed.rejectedBalances.slice(0, STATEMENT_PREVIEW_ROW_LIMIT).map(balance => ({
+      lineNumber: balance.lineNumber,
+      entityType: 'account-balance' as const,
+      code: balance.code,
+      reason: balance.reason,
     })),
   ],
 });

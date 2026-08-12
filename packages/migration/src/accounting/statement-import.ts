@@ -24,6 +24,12 @@ export type AccountingStatementIssueCode =
   | 'invalid_date'
   | 'invalid_amount'
   | 'unsupported_transaction_type'
+  | 'missing_balance_date'
+  | 'invalid_balance_date'
+  | 'invalid_balance_account_identifier'
+  | 'unsupported_balance_currency'
+  | 'invalid_balance_amount'
+  | 'unsupported_balance_record'
   | AccountingPdfIssueCode;
 
 export interface AccountingStatementFileIssue {
@@ -49,12 +55,29 @@ export interface AccountingStatementRejectedRow {
   readonly reason: string;
 }
 
+export interface AccountingStatementBalanceCandidate {
+  readonly lineNumber: number;
+  readonly date: string;
+  readonly accountType: string;
+  readonly accountNumber: string;
+  readonly currency: string;
+  readonly balance: number;
+}
+
+export interface AccountingStatementRejectedBalance {
+  readonly lineNumber: number;
+  readonly code: AccountingStatementIssueCode;
+  readonly reason: string;
+}
+
 export interface AccountingStatementParseResult {
   readonly format: AccountingStatementFormat | undefined;
   readonly worksheetName?: string;
   readonly totalRowCount: number;
   readonly acceptedRows: readonly AccountingStatementRow[];
   readonly rejectedRows: readonly AccountingStatementRejectedRow[];
+  readonly acceptedBalances: readonly AccountingStatementBalanceCandidate[];
+  readonly rejectedBalances: readonly AccountingStatementRejectedBalance[];
   readonly fileIssues: readonly AccountingStatementFileIssue[];
 }
 
@@ -67,6 +90,29 @@ interface ParsedNumber {
 type StatementMode = 'bank' | 'standard';
 
 const BANK_KEYWORDS = ['交易日期', '摘要', '提款', '存款', '餘額'] as const;
+
+const LEGACY_BALANCE_TYPES = ['臺幣活存', '台幣活存', '外幣活存'] as const;
+const LEGACY_BALANCE_CURRENCIES = new Set([
+  'TWD',
+  'USD',
+  'CNY',
+  'AUD',
+  'EUR',
+  'JPY',
+  'GBP',
+  'HKD',
+  'SGD',
+  'CAD',
+  'CHF',
+  'NZD',
+  'ZAR',
+  'MXN',
+  'SEK',
+  'THB',
+]);
+const LEGACY_BALANCE_IDENTIFIER = /^\d+\*+\d+$/;
+const LEGACY_BALANCE_AMOUNT = /^[\d,]+(?:\.\d+)?$/;
+const LEGACY_BALANCE_ROW = /(臺幣活存|台幣活存|外幣活存)\s+(\S+)\s+(\S+)\s+(\S+)/;
 
 const fileIssue = (
   code: AccountingStatementIssueCode,
@@ -87,6 +133,8 @@ const emptyResult = (
   totalRowCount: 0,
   acceptedRows: [],
   rejectedRows: [],
+  acceptedBalances: [],
+  rejectedBalances: [],
   fileIssues: issue === undefined ? [] : [issue],
 });
 
@@ -204,6 +252,19 @@ const normalizeStandardDate = (value: unknown): string | undefined => {
   }
 
   const normalized = textValue(value).replaceAll('-', '/');
+  return isSupportedLegacyDate(normalized) ? normalized : undefined;
+};
+
+const normalizeBalanceDate = (value: unknown): string | undefined => {
+  const match = /^(\d{4})\/(\d{1,2})\/(\d{1,2})$/.exec(textValue(value));
+  if (match === null) return undefined;
+
+  const year = match[1];
+  const month = match[2]?.padStart(2, '0');
+  const day = match[3]?.padStart(2, '0');
+  if (year === undefined || month === undefined || day === undefined) return undefined;
+
+  const normalized = `${year}/${month}/${day}`;
   return isSupportedLegacyDate(normalized) ? normalized : undefined;
 };
 
@@ -458,6 +519,117 @@ const parsePdfTextMatrix = (text: string): readonly (readonly unknown[])[] | und
   return undefined;
 };
 
+const parsePdfBalanceCandidates = (
+  text: string,
+): {
+  readonly acceptedBalances: AccountingStatementBalanceCandidate[];
+  readonly rejectedBalances: AccountingStatementRejectedBalance[];
+} => {
+  const lines = text.split(/\r?\n/);
+  const balanceLines = lines
+    .map((line, index) => ({ line: line.trim(), lineNumber: index + 1 }))
+    .filter(({ line }) => LEGACY_BALANCE_TYPES.some(type => line.includes(type)));
+  if (balanceLines.length === 0) {
+    return { acceptedBalances: [], rejectedBalances: [] };
+  }
+
+  const dateLine = lines.find(line => line.includes('資料日期'));
+  const dateMatch = dateLine === undefined
+    ? undefined
+    : /資料日期[：:]?\s*(\d{4}\/\d{1,2}\/\d{1,2})/.exec(dateLine);
+  const balanceDate = normalizeBalanceDate(dateMatch?.[1]);
+  const dateIssue: AccountingStatementRejectedBalance['code'] | undefined = dateLine === undefined
+    ? 'missing_balance_date'
+    : balanceDate === undefined
+      ? 'invalid_balance_date'
+      : undefined;
+  const dateReason = dateIssue === 'missing_balance_date'
+    ? 'A balance snapshot requires a 資料日期 field.'
+    : 'The balance snapshot date must be a real YYYY/MM/DD date.';
+  const acceptedBalances: AccountingStatementBalanceCandidate[] = [];
+  const rejectedBalances: AccountingStatementRejectedBalance[] = [];
+
+  for (const { line, lineNumber } of balanceLines) {
+    const match = LEGACY_BALANCE_ROW.exec(line);
+    if (dateIssue !== undefined) {
+      rejectedBalances.push({ lineNumber, code: dateIssue, reason: dateReason });
+      continue;
+    }
+    if (match === null) {
+      rejectedBalances.push({
+        lineNumber,
+        code: 'unsupported_balance_record',
+        reason: 'The balance row does not match a supported masked-account balance format.',
+      });
+      continue;
+    }
+
+    const accountType = match[1];
+    const accountNumber = match[2];
+    const currency = match[3];
+    const rawBalance = match[4];
+    if (
+      accountType === undefined
+      || accountNumber === undefined
+      || currency === undefined
+      || rawBalance === undefined
+      || balanceDate === undefined
+    ) {
+      rejectedBalances.push({
+        lineNumber,
+        code: 'unsupported_balance_record',
+        reason: 'The balance row does not contain the supported balance fields.',
+      });
+      continue;
+    }
+    if (!LEGACY_BALANCE_IDENTIFIER.test(accountNumber)) {
+      rejectedBalances.push({
+        lineNumber,
+        code: 'invalid_balance_account_identifier',
+        reason: 'The balance account identifier must remain masked by the source statement.',
+      });
+      continue;
+    }
+    if (!LEGACY_BALANCE_CURRENCIES.has(currency)) {
+      rejectedBalances.push({
+        lineNumber,
+        code: 'unsupported_balance_currency',
+        reason: 'The balance currency is not supported by the recovered statement contract.',
+      });
+      continue;
+    }
+    if (!LEGACY_BALANCE_AMOUNT.test(rawBalance)) {
+      rejectedBalances.push({
+        lineNumber,
+        code: 'invalid_balance_amount',
+        reason: 'The balance must be a finite non-negative number.',
+      });
+      continue;
+    }
+
+    const balance = Number.parseFloat(rawBalance.replaceAll(',', ''));
+    if (!Number.isFinite(balance)) {
+      rejectedBalances.push({
+        lineNumber,
+        code: 'invalid_balance_amount',
+        reason: 'The balance must be a finite non-negative number.',
+      });
+      continue;
+    }
+
+    acceptedBalances.push({
+      lineNumber,
+      date: balanceDate,
+      accountType,
+      accountNumber,
+      currency,
+      balance,
+    });
+  }
+
+  return { acceptedBalances, rejectedBalances };
+};
+
 const parseMatrix = (
   format: AccountingStatementFormat,
   worksheetName: string | undefined,
@@ -470,6 +642,8 @@ const parseMatrix = (
       totalRowCount: 0,
       acceptedRows: [],
       rejectedRows: [],
+      acceptedBalances: [],
+      rejectedBalances: [],
       fileIssues: [fileIssue('empty_file', 'The statement contains no header or transaction rows.')],
     };
   }
@@ -483,6 +657,8 @@ const parseMatrix = (
       totalRowCount: 0,
       acceptedRows: [],
       rejectedRows: [],
+      acceptedBalances: [],
+      rejectedBalances: [],
       fileIssues: [fileIssue(
         format === 'xlsx' ? 'no_valid_transaction_sheet' : 'missing_required_headers',
         format === 'xlsx'
@@ -505,6 +681,8 @@ const parseMatrix = (
       totalRowCount: 0,
       acceptedRows: [],
       rejectedRows: [],
+      acceptedBalances: [],
+      rejectedBalances: [],
       fileIssues: [fileIssue('missing_required_headers', 'The bank statement is missing a required date, summary, withdrawal, or deposit header.')],
     };
   }
@@ -519,6 +697,8 @@ const parseMatrix = (
     totalRowCount: dataRows.length,
     acceptedRows: parsed.acceptedRows,
     rejectedRows: parsed.rejectedRows,
+    acceptedBalances: [],
+    rejectedBalances: [],
     fileIssues: [],
   };
 };
@@ -582,6 +762,8 @@ export function parseAccountingStatement({
 
   let matrix: readonly (readonly unknown[])[];
   let worksheetName: string | undefined;
+  let acceptedBalances: readonly AccountingStatementBalanceCandidate[] = [];
+  let rejectedBalances: readonly AccountingStatementRejectedBalance[] = [];
   if (format === 'csv') {
     try {
       const text = new TextDecoder('utf-8', { fatal: true }).decode(bytes);
@@ -600,6 +782,8 @@ export function parseAccountingStatement({
         totalRowCount: 0,
         acceptedRows: [],
         rejectedRows: [],
+        acceptedBalances: [],
+        rejectedBalances: [],
         fileIssues: [workbookResult.issue],
       };
     }
@@ -610,8 +794,22 @@ export function parseAccountingStatement({
     if (extracted.issue !== undefined) {
       return emptyResult(format, fileIssue(extracted.issue.code, extracted.issue.reason));
     }
+    const balanceResult = parsePdfBalanceCandidates(extracted.text ?? '');
+    acceptedBalances = balanceResult.acceptedBalances;
+    rejectedBalances = balanceResult.rejectedBalances;
     const pdfMatrix = parsePdfTextMatrix(extracted.text ?? '');
     if (pdfMatrix === undefined) {
+      if (acceptedBalances.length > 0 || rejectedBalances.length > 0) {
+        return {
+          format,
+          totalRowCount: 0,
+          acceptedRows: [],
+          rejectedRows: [],
+          acceptedBalances,
+          rejectedBalances,
+          fileIssues: [],
+        };
+      }
       return emptyResult(format, fileIssue('missing_required_headers', 'The PDF does not contain supported statement headers.'));
     }
     matrix = pdfMatrix;
@@ -624,9 +822,16 @@ export function parseAccountingStatement({
       totalRowCount: 0,
       acceptedRows: [],
       rejectedRows: [],
+      acceptedBalances,
+      rejectedBalances,
       fileIssues: [fileIssue('too_many_rows', 'The statement exceeds the bounded row limit.')],
     };
   }
 
-  return parseMatrix(format, worksheetName, matrix);
+  const parsed = parseMatrix(format, worksheetName, matrix);
+  return {
+    ...parsed,
+    acceptedBalances,
+    rejectedBalances,
+  };
 }

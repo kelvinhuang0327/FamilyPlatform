@@ -92,6 +92,20 @@ const syntheticBankPdf = (): Uint8Array => syntheticPdfBytes([
   '114/10/04|Synthetic salary||1000|Synthetic payroll',
 ]);
 
+const syntheticBalancePdf = (): Uint8Array => syntheticPdfBytes([
+  '資料日期:2025/10/31',
+  '臺幣活存 0325000***001 TWD 6,781.00',
+  '外幣活存 0325000***002 USD 127.50',
+  '交易日期|摘要|提款|存款|轉入帳戶/備註',
+  '114/10/03|Synthetic lunch|250||Synthetic meal',
+  '114/10/04|Synthetic salary||1000|Synthetic payroll',
+]);
+
+const syntheticBalanceOnlyPdf = (): Uint8Array => syntheticPdfBytes([
+  '資料日期:2025/10/31',
+  '臺幣活存 0325000***001 TWD 6,781.00',
+]);
+
 const trackedSyntheticPdf = new Uint8Array(
   readFileSync(new URL('./fixtures/synthetic-accounting-statement.pdf', import.meta.url)),
 );
@@ -170,6 +184,120 @@ test('parses the tracked synthetic browser PDF fixture', () => {
     ['2025/10/03', 'expense', 250],
     ['2025/10/04', 'income', 1000],
   ]);
+});
+
+test('recovers PDF balance snapshots with strict date, currency, identifier, and finite-value semantics', () => {
+  const result = parseAccountingStatement({
+    fileName: 'synthetic-balances.pdf',
+    bytes: syntheticBalancePdf(),
+  });
+
+  assert.equal(result.format, 'pdf');
+  assert.equal(result.fileIssues.length, 0);
+  assert.equal(result.acceptedRows.length, 2);
+  assert.equal(result.acceptedBalances.length, 2);
+  assert.equal(result.rejectedBalances.length, 0);
+  assert.deepEqual(result.acceptedBalances, [
+    {
+      lineNumber: 2,
+      date: '2025/10/31',
+      accountType: '臺幣活存',
+      accountNumber: '0325000***001',
+      currency: 'TWD',
+      balance: 6781,
+    },
+    {
+      lineNumber: 3,
+      date: '2025/10/31',
+      accountType: '外幣活存',
+      accountNumber: '0325000***002',
+      currency: 'USD',
+      balance: 127.5,
+    },
+  ]);
+});
+
+test('supports a balance-only PDF result without inventing transactions or dates', () => {
+  const result = parseAccountingStatement({
+    fileName: 'synthetic-balance-only.pdf',
+    bytes: syntheticBalanceOnlyPdf(),
+  });
+
+  assert.equal(result.fileIssues.length, 0);
+  assert.equal(result.acceptedRows.length, 0);
+  assert.equal(result.acceptedBalances.length, 1);
+  assert.equal(result.acceptedBalances[0]?.date, '2025/10/31');
+});
+
+test('rejects malformed PDF balance candidates deterministically while preserving valid candidates', () => {
+  const unsupportedCurrency = parseAccountingStatement({
+    fileName: 'unsupported-balance-currency.pdf',
+    bytes: syntheticPdfBytes([
+      '資料日期:2025/10/31',
+      '臺幣活存 0325000***003 XYZ 1.00',
+    ]),
+  });
+  const nonFiniteBalance = parseAccountingStatement({
+    fileName: 'non-finite-balance.pdf',
+    bytes: syntheticPdfBytes([
+      '資料日期:2025/10/31',
+      '臺幣活存 0325000***004 TWD NaN',
+      '臺幣活存 0325000***005 TWD 2.00',
+    ]),
+  });
+  const invalidDate = parseAccountingStatement({
+    fileName: 'invalid-balance-date.pdf',
+    bytes: syntheticPdfBytes([
+      '資料日期:2025/02/30',
+      '臺幣活存 0325000***006 TWD 3.00',
+    ]),
+  });
+  const missingDate = parseAccountingStatement({
+    fileName: 'missing-balance-date.pdf',
+    bytes: syntheticPdfBytes([
+      '臺幣活存 0325000***007 TWD 4.00',
+    ]),
+  });
+  const unmaskedIdentifier = parseAccountingStatement({
+    fileName: 'unmasked-balance-identifier.pdf',
+    bytes: syntheticPdfBytes([
+      '資料日期:2025/10/31',
+      '臺幣活存 0325000008 TWD 5.00',
+    ]),
+  });
+
+  assert.equal(unsupportedCurrency.acceptedBalances.length, 0);
+  assert.equal(unsupportedCurrency.rejectedBalances[0]?.code, 'unsupported_balance_currency');
+  assert.equal(nonFiniteBalance.acceptedBalances.length, 1);
+  assert.equal(nonFiniteBalance.rejectedBalances[0]?.code, 'invalid_balance_amount');
+  assert.equal(invalidDate.rejectedBalances[0]?.code, 'invalid_balance_date');
+  assert.equal(missingDate.rejectedBalances[0]?.code, 'missing_balance_date');
+  assert.equal(unmaskedIdentifier.rejectedBalances[0]?.code, 'invalid_balance_account_identifier');
+});
+
+test('does not emit account identifiers or balance values in parser diagnostics', () => {
+  const logs: string[] = [];
+  const originalLog = console.log;
+  const originalWarn = console.warn;
+  const originalError = console.error;
+  const capture = (...values: unknown[]): void => {
+    logs.push(values.map(value => String(value)).join(' '));
+  };
+  console.log = capture;
+  console.warn = capture;
+  console.error = capture;
+  try {
+    parseAccountingStatement({
+      fileName: 'synthetic-balances.pdf',
+      bytes: syntheticBalancePdf(),
+    });
+  } finally {
+    console.log = originalLog;
+    console.warn = originalWarn;
+    console.error = originalError;
+  }
+
+  assert.doesNotMatch(logs.join('\n'), /0325000|6781|127\.5/);
 });
 
 test('classifies malformed PDF rows deterministically without accepting invented amounts', () => {
@@ -567,6 +695,182 @@ test('PDF statement preview is zero-write, commit reuses the canonical path, and
   } finally {
     await server.stop();
   }
+});
+
+test('PDF balance snapshots share statement preview, atomic commit, replay, and rollback lineage', async () => {
+  const repository = new ObservedAccountingMigrationRepository();
+  const context = createSessionWorkflowContext({ repository });
+  const actor = syntheticActor('pdf-balance-household', 'pdf-balance-subject');
+  const server = createOutcomeLabServer({
+    port: 0,
+    accountingUserSurface: createAccountingUserSurface({
+      workflow: context.workflow,
+      resolveTrustedContext: trustedResolverFor(actor),
+    }),
+  });
+  await server.start();
+
+  const payload = {
+    fileName: 'synthetic-balances.pdf',
+    contentBase64: Buffer.from(syntheticBalancePdf()).toString('base64'),
+  };
+
+  try {
+    const previewResponse = await postJson(server.baseUrl as string, '/accounting/statement/preview', payload);
+    const previewBody = await previewResponse.json() as {
+      ok: boolean;
+      data: {
+        previewSessionId: string;
+        acceptedRowCount: number;
+        acceptedBalanceCount: number;
+        rejectedBalanceCount: number;
+        balanceStatus: string;
+        balances: Array<{ accountNumber: string; balance: number; currency: string }>;
+      };
+    };
+    assert.equal(previewResponse.status, 200);
+    assert.equal(previewBody.ok, true);
+    assert.equal(previewBody.data.acceptedRowCount, 2);
+    assert.equal(previewBody.data.acceptedBalanceCount, 2);
+    assert.equal(previewBody.data.rejectedBalanceCount, 0);
+    assert.equal(previewBody.data.balanceStatus, 'recovered');
+    assert.deepEqual(previewBody.data.balances.map(balance => ({
+      accountNumber: balance.accountNumber,
+      balance: balance.balance,
+      currency: balance.currency,
+    })), [
+      { accountNumber: '••••0001', balance: 6781, currency: 'TWD' },
+      { accountNumber: '••••0002', balance: 127.5, currency: 'USD' },
+    ]);
+    assert.equal(repository.transactionCalls, 0);
+
+    const beforeCommit = await (await fetch(`${server.baseUrl}/accounting`)).text();
+    assert.match(beforeCommit, /data-testid="accounting-transactions-empty"/);
+    assert.match(beforeCommit, /data-testid="accounting-balances-empty"/);
+    assert.equal(repository.transactionCalls, 0);
+
+    const committed = await postJson(`${server.baseUrl}`, '/accounting/statement/commit', {
+      previewSessionId: previewBody.data.previewSessionId,
+      currency: 'TWD',
+    });
+    const committedBody = await committed.json() as {
+      ok: boolean;
+      data: {
+        status: string;
+        migrationRunId: string;
+        committedTransactionCount: number;
+        committedBalanceCount: number;
+      };
+    };
+    assert.equal(committed.status, 200);
+    assert.equal(committedBody.ok, true);
+    assert.equal(committedBody.data.status, 'committed');
+    assert.equal(committedBody.data.committedTransactionCount, 2);
+    assert.equal(committedBody.data.committedBalanceCount, 2);
+    assert.equal(repository.transactionCalls, 1);
+    assert.deepEqual(repository.listActiveBalances(actor.householdId).map(balance => [
+      balance.snapshotOn,
+      balance.sourceCurrency,
+      balance.sourceSignedBalance,
+    ]), [
+      ['2025/10/31', 'TWD', 6781],
+      ['2025/10/31', 'USD', 127.5],
+    ]);
+
+    const afterCommit = await (await fetch(`${server.baseUrl}/accounting?statementImported=1`)).text();
+    assert.match(afterCommit, /data-testid="accounting-statement-import-success"/);
+    assert.match(afterCommit, /data-testid="accounting-transaction-count">2/);
+    assert.match(afterCommit, /data-testid="accounting-balance-count">2/);
+    assert.doesNotMatch(afterCommit, /0325000/);
+
+    const replayPreview = await postJson(`${server.baseUrl}`, '/accounting/statement/preview', payload);
+    const replayPreviewBody = await replayPreview.json() as { data: { previewSessionId: string } };
+    const replayCommit = await postJson(`${server.baseUrl}`, '/accounting/statement/commit', {
+      previewSessionId: replayPreviewBody.data.previewSessionId,
+      currency: 'TWD',
+    });
+    const replayBody = await replayCommit.json() as {
+      data: { status: string; committedTransactionCount: number; committedBalanceCount: number };
+    };
+    assert.equal(replayCommit.status, 200);
+    assert.equal(replayBody.data.status, 'existing');
+    assert.equal(replayBody.data.committedTransactionCount, 0);
+    assert.equal(replayBody.data.committedBalanceCount, 0);
+    assert.equal(repository.listActiveTransactions(actor.householdId).length, 2);
+    assert.equal(repository.listActiveBalances(actor.householdId).length, 2);
+
+    const rolledBack = await context.workflow.rollbackMigration(actor, committedBody.data.migrationRunId);
+    assert.equal(rolledBack.status, 'success');
+    if (
+      rolledBack.status === 'success'
+      && (rolledBack.value.status === 'rolled_back' || rolledBack.value.status === 'existing')
+    ) {
+      assert.equal(rolledBack.value.removedTransactionCount, 2);
+      assert.equal(rolledBack.value.removedBalanceCount, 2);
+    }
+    assert.equal(repository.listActiveTransactions(actor.householdId).length, 0);
+    assert.equal(repository.listActiveBalances(actor.householdId).length, 0);
+  } finally {
+    await server.stop();
+  }
+});
+
+test('balance-only statement commits without a transaction currency and invalid balances do not block valid transactions', async () => {
+  const repository = new ObservedAccountingMigrationRepository();
+  const context = createSessionWorkflowContext({ repository });
+  const actor = syntheticActor('balance-only-household', 'balance-only-subject');
+
+  const balancePreview = await context.workflow.startStatementPreview(actor, {
+    fileName: 'synthetic-balance-only.pdf',
+    bytes: syntheticBalanceOnlyPdf(),
+  });
+  assert.equal(balancePreview.status, 'success');
+  if (balancePreview.status !== 'success') return;
+  assert.equal(balancePreview.value.acceptedRowCount, 0);
+  assert.equal(balancePreview.value.acceptedBalanceCount, 1);
+
+  const balancePlan = await context.workflow.prepareStatementPlan(
+    actor,
+    balancePreview.value.previewSessionId,
+    '',
+  );
+  assert.equal(balancePlan.status, 'success');
+  if (balancePlan.status !== 'success' || !balancePlan.value.ready) return;
+  assert.equal(balancePlan.value.plannedTransactionCount, 0);
+  assert.equal(balancePlan.value.plannedBalanceCount, 1);
+  const balanceCommit = await context.workflow.commitStatementPlan(actor, balancePlan.value.planSessionId);
+  assert.equal(balanceCommit.status, 'success');
+  if (balanceCommit.status !== 'success') return;
+  assert.equal(balanceCommit.value.committedTransactionCount, 0);
+  assert.equal(balanceCommit.value.committedBalanceCount, 1);
+
+  const mixedPreview = await context.workflow.startStatementPreview(actor, {
+    fileName: 'synthetic-invalid-balance.pdf',
+    bytes: syntheticPdfBytes([
+      '資料日期:2025/10/31',
+      '臺幣活存 0325000***009 TWD NaN',
+      '交易日期|摘要|提款|存款|轉入帳戶/備註',
+      '114/10/03|Synthetic expense|25||Synthetic row',
+    ]),
+  });
+  assert.equal(mixedPreview.status, 'success');
+  if (mixedPreview.status !== 'success') return;
+  assert.equal(mixedPreview.value.acceptedRowCount, 1);
+  assert.equal(mixedPreview.value.acceptedBalanceCount, 0);
+  assert.equal(mixedPreview.value.rejectedRowCount, 0);
+  assert.equal(mixedPreview.value.rejectedBalanceCount, 1);
+
+  const mixedPlan = await context.workflow.prepareStatementPlan(
+    actor,
+    mixedPreview.value.previewSessionId,
+    'TWD',
+  );
+  assert.equal(mixedPlan.status, 'success');
+  if (mixedPlan.status !== 'success' || !mixedPlan.value.ready) return;
+  const mixedCommit = await context.workflow.commitStatementPlan(actor, mixedPlan.value.planSessionId);
+  assert.equal(mixedCommit.status, 'success');
+  assert.equal(repository.listActiveTransactions(actor.householdId).length, 1);
+  assert.equal(repository.listActiveBalances(actor.householdId).length, 1);
 });
 
 test('statement rows survive SQLite reopen and remain canonical CRUD/export consumers', async testContext => {

@@ -367,10 +367,10 @@ const renderImportPanel = (): string => `
 const renderStatementImportPanel = (): string => `
       <section class="panel import-panel" aria-labelledby="statement-import-title" data-testid="accounting-statement-import">
         <h2 id="statement-import-title">Import CSV/XLSX/PDF Statement</h2>
-        <p class="record-meta">Choose a CSV, XLSX, or text-based PDF statement. Preview is non-mutating; only an explicit commit writes accepted rows to this trusted household ledger.</p>
+        <p class="record-meta">Choose a CSV, XLSX, or text-based PDF statement. Preview is non-mutating; only an explicit commit writes accepted transactions and recovered balance snapshots to this trusted household ledger.</p>
         <label class="field-label" for="accounting-statement-file">Statement file</label>
         <input id="accounting-statement-file" data-testid="accounting-statement-file" type="file" accept=".csv,.xlsx,.pdf">
-        <label class="field-label" for="accounting-statement-currency">Currency (required)</label>
+        <label class="field-label" for="accounting-statement-currency">Currency for transactions (required when transaction rows are present)</label>
         <input id="accounting-statement-currency" data-testid="accounting-statement-currency" placeholder="e.g. TWD" autocomplete="off">
         <div class="import-actions">
           <button type="button" data-testid="accounting-statement-preview-button" disabled>Preview Statement</button>
@@ -436,6 +436,9 @@ const renderStatementImportPanel = (): string => `
             addText(summary, 'File: ' + data.fileName + ' (' + data.format.toUpperCase() + ')');
             if (data.worksheetName) addText(summary, 'Worksheet: ' + data.worksheetName);
             addText(summary, 'Rows: ' + data.totalRowCount + ' | Accepted: ' + data.acceptedRowCount + ' | Rejected: ' + data.rejectedRowCount);
+            addText(summary, 'Balance snapshots: ' + data.acceptedBalanceCount + ' accepted | ' + data.rejectedBalanceCount + ' rejected');
+            if (data.balanceStatus === 'not_present') addText(summary, 'No balance snapshot was recovered from this statement format.');
+            if (data.balanceStatus === 'rejected') addText(summary, 'Balance candidates were found but rejected; no invalid balance was committed.');
             addText(summary, 'Warnings: ' + data.warningCount + ' | Errors: ' + data.errorCount);
             if (data.rows.length > 0) {
               const table = document.createElement('table');
@@ -454,12 +457,35 @@ const renderStatementImportPanel = (): string => `
               table.appendChild(body);
               summary.appendChild(table);
             }
+            if (data.balances.length > 0) {
+              const balanceTitle = document.createElement('strong');
+              balanceTitle.textContent = 'Balance snapshots';
+              summary.appendChild(balanceTitle);
+              const table = document.createElement('table');
+              table.className = 'preview-table';
+              table.innerHTML = '<thead><tr><th>Line</th><th>Snapshot date</th><th>Account type</th><th>Account</th><th>Balance</th><th>Currency</th></tr></thead>';
+              const body = document.createElement('tbody');
+              for (const balance of data.balances) {
+                const tr = document.createElement('tr');
+                for (const value of [balance.lineNumber, balance.date, balance.accountType, balance.accountNumber, balance.balance, balance.currency]) {
+                  const td = document.createElement('td');
+                  td.textContent = String(value);
+                  tr.appendChild(td);
+                }
+                body.appendChild(tr);
+              }
+              table.appendChild(body);
+              summary.appendChild(table);
+            }
             if (data.rejections.length > 0) {
               const rejectionTitle = document.createElement('strong');
               rejectionTitle.textContent = 'Rejected rows';
               summary.appendChild(rejectionTitle);
               for (const rejection of data.rejections) {
-                addText(summary, (rejection.rowNumber ? 'Row ' + rejection.rowNumber + ': ' : '') + rejection.reason);
+                const location = rejection.entityType === 'account-balance'
+                  ? (rejection.lineNumber ? 'Balance line ' + rejection.lineNumber + ': ' : '')
+                  : (rejection.rowNumber ? 'Row ' + rejection.rowNumber + ': ' : '');
+                addText(summary, location + rejection.reason);
               }
             }
           };
@@ -476,7 +502,11 @@ const renderStatementImportPanel = (): string => `
           });
 
           currencyInput.addEventListener('input', () => {
-            if (previewData) commitButton.disabled = previewData.acceptedRowCount === 0 || previewData.errorCount > 0 || currencyInput.value.trim() === '';
+            if (previewData) {
+              const hasAcceptedRecords = previewData.acceptedRowCount + previewData.acceptedBalanceCount > 0;
+              const currencyMissing = previewData.currencyRequired && currencyInput.value.trim() === '';
+              commitButton.disabled = !hasAcceptedRecords || previewData.errorCount > 0 || currencyMissing;
+            }
           });
 
           previewButton.addEventListener('click', async () => {
@@ -499,14 +529,18 @@ const renderStatementImportPanel = (): string => `
               renderPreview(previewData);
               if (previewData.errorCount > 0) {
                 setStatus('The statement has structural errors. Correct it and preview again.', 'error');
-              } else if (previewData.acceptedRowCount === 0) {
-                setStatus('No valid transaction rows are available to commit.', 'error');
+              } else if (previewData.acceptedRowCount + previewData.acceptedBalanceCount === 0) {
+                setStatus('No valid transaction rows or balance snapshots are available to commit.', 'error');
               } else if (currencyInput.value.trim() === '') {
-                setStatus('Preview succeeded. Enter the source currency before committing.', 'success');
+                setStatus(previewData.currencyRequired
+                  ? 'Preview succeeded. Enter the transaction currency before committing.'
+                  : 'Preview succeeded. Inspect the balance snapshots, then choose Commit Statement explicitly.', 'success');
               } else {
-                setStatus('Preview succeeded. Inspect the rows, then choose Commit Statement explicitly.', 'success');
+                setStatus('Preview succeeded. Inspect the transactions and balance snapshots, then choose Commit Statement explicitly.', 'success');
               }
-              commitButton.disabled = previewData.acceptedRowCount === 0 || previewData.errorCount > 0 || currencyInput.value.trim() === '';
+              commitButton.disabled = previewData.acceptedRowCount + previewData.acceptedBalanceCount === 0
+                || previewData.errorCount > 0
+                || (previewData.currencyRequired && currencyInput.value.trim() === '');
             } catch {
               setStatus('The statement preview could not be created.', 'error');
               previewButton.disabled = false;
@@ -515,7 +549,11 @@ const renderStatementImportPanel = (): string => `
           });
 
           commitButton.addEventListener('click', async () => {
-            if (previewSessionId === null || previewData === null || currencyInput.value.trim() === '') return;
+            if (
+              previewSessionId === null
+              || previewData === null
+              || (previewData.currencyRequired && currencyInput.value.trim() === '')
+            ) return;
             commitButton.disabled = true;
             setStatus('Committing accepted rows through the canonical Accounting path…', 'pending');
             try {
@@ -852,7 +890,7 @@ const parseStatementCommitRequest = (value: unknown): {
   readonly currency: string;
 } | undefined => {
   if (!isPlainObject(value) || !hasExactKeys(value, ['previewSessionId', 'currency'])) return undefined;
-  if (!isNonEmptyString(value.previewSessionId) || !isNonEmptyString(value.currency)) return undefined;
+  if (!isNonEmptyString(value.previewSessionId) || typeof value.currency !== 'string') return undefined;
   return { previewSessionId: value.previewSessionId, currency: value.currency };
 };
 
