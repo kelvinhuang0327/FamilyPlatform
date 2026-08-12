@@ -26,6 +26,17 @@ import {
   calculateHousekeepingBonus,
   type HousekeepingBonusCalculation,
 } from './calculation.js';
+import {
+  calculateHousekeepingMonthlyReport,
+  normalizeHousekeepingReportMonth,
+  parseHousekeepingReportMonth,
+  type HousekeepingMonthlyReport,
+} from './report.js';
+import {
+  createHousekeepingReportXlsxBuffer,
+  HOUSEKEEPING_REPORT_EXPORT_CONTENT_TYPE,
+  HOUSEKEEPING_REPORT_EXPORT_FILENAME_PREFIX,
+} from './xlsx-export.js';
 import type {
   HousekeepingBackupEnvelopeV2,
   HousekeepingCleaningType,
@@ -41,9 +52,12 @@ import type { UpdateHousekeepingSettingsChanges } from './service.js';
 
 export const HOUSEKEEPING_USER_SURFACE_PATH = '/housekeeping';
 export const HOUSEKEEPING_DAILY_STATS_PATH = '/housekeeping/stats';
+export const HOUSEKEEPING_REPORTS_PATH = '/housekeeping/reports';
 export const HOUSEKEEPING_USER_SURFACE_API_PATH = '/housekeeping/api/records';
 export const HOUSEKEEPING_USER_SURFACE_SETTINGS_API_PATH = '/housekeeping/api/settings';
 export const HOUSEKEEPING_USER_SURFACE_STATS_API_PATH = '/housekeeping/api/stats';
+export const HOUSEKEEPING_USER_SURFACE_REPORTS_API_PATH = '/housekeeping/api/reports';
+export const HOUSEKEEPING_REPORT_EXPORT_PATH = `${HOUSEKEEPING_REPORTS_PATH}/export.xlsx`;
 
 const DEFAULT_DATABASE_FILE_PATH = path.join(
   process.cwd(),
@@ -330,6 +344,22 @@ const sendHtml = (res: http.ServerResponse, bodyText: string): void => {
     'Content-Length': Buffer.byteLength(bodyText, 'utf8'),
   });
   res.end(bodyText);
+};
+
+const sendXlsx = (
+  res: http.ServerResponse,
+  body: Buffer,
+  month: string,
+): void => {
+  if (res.headersSent || !res.writable) return;
+  const filename = `${HOUSEKEEPING_REPORT_EXPORT_FILENAME_PREFIX}${month}.xlsx`;
+  res.writeHead(200, {
+    'Content-Type': HOUSEKEEPING_REPORT_EXPORT_CONTENT_TYPE,
+    'Content-Disposition': `attachment; filename="${filename}"`,
+    'Cache-Control': 'no-store',
+    'Content-Length': body.byteLength,
+  });
+  res.end(body);
 };
 
 const sendNotFound = (res: http.ServerResponse): void => {
@@ -631,7 +661,7 @@ const renderHousekeepingHtml = (): string => `<!doctype html>
         <h1>Housekeeping</h1>
         <p class="lede">Manage canonical Housekeeping records. Changes are saved through the Family Platform domain service and reloaded from the persisted read model.</p>
       </div>
-      <a class="home-link" href="/">← Family Platform Home</a>
+      <div class="record-actions"><a class="home-link" href="${HOUSEKEEPING_REPORTS_PATH}">Open Monthly Reports</a><a class="home-link" href="/">← Family Platform Home</a></div>
     </header>
 
     <div id="feedback" class="panel feedback" role="status" aria-live="polite" hidden></div>
@@ -1165,7 +1195,7 @@ const renderHousekeepingDailyStatsHtml = (): string => `<!doctype html>
   <main>
     <header class="app-header">
       <div>
-        <nav class="nav-links" aria-label="Housekeeping navigation"><a class="back-link" href="/housekeeping">← Housekeeping</a><a class="home-link" href="/">Family Platform Home</a></nav>
+        <nav class="nav-links" aria-label="Housekeeping navigation"><a class="back-link" href="/housekeeping">← Housekeeping</a><a class="back-link" href="${HOUSEKEEPING_REPORTS_PATH}">Open Monthly Reports</a><a class="home-link" href="/">Family Platform Home</a></nav>
         <h1>Daily Stats</h1>
         <p class="lede">Read-only daily operations for the trusted household. Historical settled earnings come from persisted record snapshots; the current-settings estimate is shown separately.</p>
       </div>
@@ -1277,6 +1307,176 @@ const renderHousekeepingDailyStatsHtml = (): string => `<!doctype html>
 </body>
 </html>`;
 
+const renderHousekeepingReportsHtml = (): string => `<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Monthly Reports | Housekeeping | Family Platform</title>
+  <style>
+    :root { color-scheme: light; font-family: Inter, ui-sans-serif, system-ui, sans-serif; color: #17202a; background: #f4f7f8; }
+    * { box-sizing: border-box; }
+    body { margin: 0; }
+    main { width: min(1120px, calc(100% - 32px)); margin: 0 auto; padding: 32px 0 56px; }
+    h1, h2, h3, p { margin-top: 0; }
+    h1 { margin-bottom: 8px; font-size: clamp(1.75rem, 4vw, 2.5rem); }
+    h2 { margin-bottom: 10px; font-size: 1.2rem; }
+    h3 { margin-bottom: 6px; font-size: 1rem; }
+    .lede, .record-meta, .note, .state { color: #52606d; }
+    .lede { max-width: 760px; line-height: 1.55; }
+    .app-header, .section-header, .report-toolbar { display: flex; align-items: flex-start; justify-content: space-between; gap: 16px; }
+    .header-actions, .nav-links { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; }
+    .home-link, .back-link, .action-link { color: #18556a; font-weight: 750; text-decoration: none; white-space: nowrap; }
+    .home-link:hover, .home-link:focus-visible, .back-link:hover, .back-link:focus-visible, .action-link:hover, .action-link:focus-visible { text-decoration: underline; }
+    .export-link { padding: 10px 14px; border-radius: 8px; color: #fff; background: #18556a; font-weight: 750; text-decoration: none; white-space: nowrap; }
+    .export-link:hover, .export-link:focus-visible { background: #0e4052; text-decoration: underline; }
+    .panel { background: #fff; border: 1px solid #d7e0e5; border-radius: 16px; box-shadow: 0 8px 24px rgb(28 48 64 / 6%); padding: 22px; margin-top: 18px; }
+    .report-toolbar { align-items: end; flex-wrap: wrap; margin-top: 18px; padding: 12px; border-radius: 12px; background: #f0f5f6; }
+    .date-control { min-width: 220px; flex: 1 1 220px; }
+    label { display: grid; gap: 7px; color: #364152; font-size: .9rem; font-weight: 650; }
+    input, button { font: inherit; }
+    input { width: 100%; min-height: 42px; border: 1px solid #b8c7d1; border-radius: 9px; padding: 8px 10px; background: #fff; color: #17202a; }
+    input:focus, button:focus-visible { outline: 3px solid #9ed8e5; outline-offset: 2px; }
+    button { min-height: 42px; border: 0; border-radius: 9px; padding: 8px 14px; background: #126782; color: #fff; cursor: pointer; font-weight: 700; }
+    button:disabled { cursor: wait; opacity: .62; }
+    .state { padding: 18px 0 4px; }
+    .state.error { color: #8a2730; }
+    .report-period { margin: 18px 0 0; color: #52606d; font-weight: 700; }
+    .stats-grid { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 12px; margin-top: 18px; }
+    .metric { min-width: 0; padding: 16px; border: 1px solid #d7e0e5; border-radius: 12px; background: #fbfdfe; }
+    .metric-label { color: #52606d; font-size: .82rem; font-weight: 700; }
+    .metric-value { display: block; margin-top: 4px; overflow-wrap: anywhere; font-size: 1.55rem; font-weight: 800; }
+    .staff-list { display: grid; gap: 10px; }
+    .staff-row { display: flex; align-items: center; justify-content: space-between; gap: 14px; padding: 12px; border: 1px solid #d7e0e5; border-radius: 10px; background: #fbfdfd; }
+    .staff-total { color: #18556a; font-weight: 800; white-space: nowrap; }
+    .table-wrap { max-width: 100%; overflow-x: auto; }
+    table { width: 100%; min-width: 650px; border-collapse: collapse; }
+    th, td { padding: 10px 8px; border-bottom: 1px solid #e3eaee; text-align: left; vertical-align: top; }
+    th { color: #52606d; font-size: .78rem; text-transform: uppercase; letter-spacing: .04em; }
+    .number { text-align: right; white-space: nowrap; }
+    .status { display: inline-flex; border-radius: 999px; padding: 5px 10px; background: #e9f1f4; color: #18556a; font-size: .82rem; font-weight: 750; white-space: nowrap; }
+    .empty-state { border: 1px dashed #b8c7d1; border-radius: 12px; padding: 20px; color: #52606d; background: #f8fbfc; }
+    .visually-hidden { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; }
+    @media (max-width: 850px) { .stats-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
+    @media (max-width: 560px) { main { width: min(100% - 20px, 1120px); padding-top: 20px; } .panel { padding: 16px; border-radius: 12px; } .app-header, .section-header, .report-toolbar { display: grid; } .header-actions, .nav-links { justify-content: flex-start; } .stats-grid { grid-template-columns: 1fr; } .staff-row { align-items: flex-start; flex-direction: column; gap: 4px; } }
+  </style>
+</head>
+<body>
+  <main data-testid="housekeeping-reports-page">
+    <header class="app-header">
+      <div>
+        <nav class="nav-links" aria-label="Housekeeping navigation"><a class="back-link" href="/housekeeping">← Housekeeping</a><a class="back-link" href="${HOUSEKEEPING_DAILY_STATS_PATH}">Open Daily Stats</a></nav>
+        <h1>Housekeeping Monthly Reports</h1>
+        <p class="lede">Review the legacy Housekeeping monthly report from canonical records. Historical bonus totals use the persisted record values and report rows are read-only.</p>
+      </div>
+      <div class="header-actions"><a class="home-link" href="/">Family Platform Home</a></div>
+    </header>
+
+    <section class="panel" aria-labelledby="report-title" data-testid="housekeeping-report">
+      <div class="section-header"><div><h2 id="report-title">Monthly report</h2><p class="note">Select a month to view the same record, room, staff and bonus breakdown exposed by the legacy Reports workflow.</p></div><a id="export-link" class="export-link" href="${HOUSEKEEPING_REPORT_EXPORT_PATH}" download data-testid="housekeeping-report-export">Export XLSX</a></div>
+      <form id="report-form" class="report-toolbar">
+        <label class="date-control">Month <input id="report-month" data-testid="housekeeping-report-month" type="month" required></label>
+        <button id="report-submit" type="submit" data-testid="housekeeping-report-open">View report</button>
+      </form>
+      <div id="report-state" class="state" aria-live="polite">Loading monthly report…</div>
+      <div id="report-content" hidden>
+        <p id="report-period" class="report-period" data-testid="housekeeping-report-period"></p>
+        <div id="summary-grid" class="stats-grid" data-testid="housekeeping-report-metrics"></div>
+
+        <section class="panel" aria-labelledby="staff-title">
+          <h2 id="staff-title">Staff summary</h2>
+          <div id="staff-list" class="staff-list" data-testid="housekeeping-report-staff"></div>
+        </section>
+
+        <section class="panel" aria-labelledby="details-title">
+          <h2 id="details-title">Report details</h2>
+          <div id="empty-state" class="empty-state" data-testid="housekeeping-report-empty" hidden>No Housekeeping records for this month.</div>
+          <div id="details-table-wrap" class="table-wrap"><table data-testid="housekeeping-report-details"><caption class="visually-hidden">Housekeeping monthly report details</caption><thead><tr><th scope="col">Date / Housekeeper</th><th scope="col" class="number">Rooms</th><th scope="col" class="number">Bonus</th><th scope="col">Room work</th><th scope="col">Status</th></tr></thead><tbody id="details-body"></tbody></table></div>
+        </section>
+      </div>
+    </section>
+  </main>
+  <script>
+    (() => {
+      const form = document.getElementById('report-form');
+      const monthInput = document.getElementById('report-month');
+      const submitButton = document.getElementById('report-submit');
+      const exportLink = document.getElementById('export-link');
+      const state = document.getElementById('report-state');
+      const content = document.getElementById('report-content');
+      const period = document.getElementById('report-period');
+      const summaryGrid = document.getElementById('summary-grid');
+      const staffList = document.getElementById('staff-list');
+      const emptyState = document.getElementById('empty-state');
+      const detailsBody = document.getElementById('details-body');
+
+      const escapeHtml = (value) => String(value ?? '').replace(/[&<>'"]/g, (character) => ({
+        '&': '&amp;', '<': '&lt;', '>': '&gt;', "'": '&#39;', '"': '&quot;'
+      })[character]);
+      const money = (value) => 'NT$ ' + Number(value ?? 0).toLocaleString();
+      const validMonth = (value) => /^(?!0000)\\d{4}-(0[1-9]|1[0-2])$/.test(value);
+      const metric = (label, value) => '<div class="metric"><span class="metric-label">' + escapeHtml(label) + '</span><strong class="metric-value">' + escapeHtml(value) + '</strong></div>';
+      const requestReport = async (month) => {
+        const response = await fetch('${HOUSEKEEPING_USER_SURFACE_REPORTS_API_PATH}?month=' + encodeURIComponent(month), { method: 'GET' });
+        const payload = await response.json().catch(() => ({}));
+        if (!response.ok || payload.ok === false) throw new Error(payload.error?.message || 'Housekeeping monthly report could not be loaded.');
+        return payload;
+      };
+      const renderReport = (payload) => {
+        const report = payload.report;
+        period.textContent = 'Selected month: ' + report.month;
+        summaryGrid.innerHTML = [
+          metric('Total bonus', money(report.totalBonus)),
+          metric('Total rooms', report.totalRooms),
+          metric('Housekeepers', report.staffCount),
+          metric('Report records', report.recordCount)
+        ].join('');
+        staffList.innerHTML = report.staffSummaries.length === 0
+          ? '<p class="empty-state">No staff records for this month.</p>'
+          : report.staffSummaries.map((summary) => '<div class="staff-row"><div><h3>' + escapeHtml(summary.housekeeperName) + '</h3><div class="record-meta">' + escapeHtml(summary.roomCount) + ' room(s)</div></div><div class="staff-total">' + money(summary.totalBonus) + '</div></div>').join('');
+        emptyState.hidden = report.records.length !== 0;
+        detailsBody.innerHTML = report.records.map((record) => {
+          const roomText = record.rooms.length === 0
+            ? 'No room details'
+            : record.rooms.map((room) => escapeHtml(room.roomNumber) + ' · ' + escapeHtml(room.entryTime) + '–' + escapeHtml(room.exitTime)).join(', ');
+          const status = record.status === 'audited' ? 'Audited' : 'Pending review';
+          return '<tr><td>' + escapeHtml(record.date) + '<br><span class="record-meta">' + escapeHtml(record.housekeeperName) + '</span></td><td class="number">' + escapeHtml(record.roomCount) + '</td><td class="number">' + escapeHtml(money(record.totalBonus)) + '</td><td>' + roomText + '</td><td><span class="status">' + escapeHtml(status) + '</span></td></tr>';
+        }).join('');
+        exportLink.href = '${HOUSEKEEPING_REPORT_EXPORT_PATH}?month=' + encodeURIComponent(report.month);
+        content.hidden = false;
+      };
+      const loadReport = async () => {
+        const month = monthInput.value;
+        if (!validMonth(month)) {
+          content.hidden = true;
+          state.className = 'state error';
+          state.textContent = 'Choose a valid calendar month.';
+          return;
+        }
+        submitButton.disabled = true;
+        state.className = 'state';
+        state.textContent = 'Loading monthly report…';
+        try {
+          renderReport(await requestReport(month));
+          state.textContent = 'Monthly report loaded from canonical read-only data.';
+        } catch (error) {
+          content.hidden = true;
+          state.className = 'state error';
+          state.textContent = error instanceof Error ? error.message : 'Housekeeping monthly report could not be loaded.';
+        } finally {
+          submitButton.disabled = false;
+        }
+      };
+      const requestedMonth = new URLSearchParams(window.location.search).get('month');
+      monthInput.value = validMonth(requestedMonth || '') ? requestedMonth : new Date().toISOString().slice(0, 7);
+      form.addEventListener('submit', (event) => { event.preventDefault(); void loadReport(); });
+      monthInput.addEventListener('change', () => { void loadReport(); });
+      void loadReport();
+    })();
+  </script>
+</body>
+</html>`;
+
 export function createHousekeepingUserSurface(
   options: HousekeepingUserSurfaceOptions,
 ): HousekeepingUserSurface {
@@ -1295,6 +1495,27 @@ export function createHousekeepingUserSurface(
   const service = createHousekeepingCommandService({ repository, clock });
   const pageHtml = renderHousekeepingHtml();
   const dailyStatsHtml = renderHousekeepingDailyStatsHtml();
+  const reportsHtml = renderHousekeepingReportsHtml();
+  const reportMonthFromUrl = (value: string | null): string => {
+    const requested = value?.trim() ?? '';
+    if (requested.length === 0) return normalizeHousekeepingReportMonth(undefined, new Date(clock.now()));
+    const parsed = parseHousekeepingReportMonth(requested);
+    if (parsed === undefined) {
+      throw new HousekeepingRequestError(
+        400,
+        'validation_error',
+        'month must be a valid calendar month in YYYY-MM format.',
+      );
+    }
+    return parsed;
+  };
+  const readMonthlyReport = (
+    householdId: string,
+    month: string,
+  ): HousekeepingMonthlyReport => calculateHousekeepingMonthlyReport(
+    readHousekeepingData(repository, householdId).records,
+    month,
+  );
 
   const handleApiRequest = async (
     req: http.IncomingMessage,
@@ -1345,6 +1566,29 @@ export function createHousekeepingUserSurface(
         ok: true,
         stats: publicStats(readModel.records, settings, dateValue || undefined),
       });
+      return;
+    }
+
+    if (url.pathname === HOUSEKEEPING_USER_SURFACE_REPORTS_API_PATH) {
+      if (req.method !== 'GET') {
+        sendMethodNotAllowed(res, 'GET');
+        return;
+      }
+      const month = reportMonthFromUrl(url.searchParams.get('month'));
+      sendJson(res, 200, {
+        ok: true,
+        report: readMonthlyReport(householdId, month),
+      });
+      return;
+    }
+
+    if (url.pathname === HOUSEKEEPING_REPORT_EXPORT_PATH) {
+      if (req.method !== 'GET') {
+        sendMethodNotAllowed(res, 'GET');
+        return;
+      }
+      const month = reportMonthFromUrl(url.searchParams.get('month'));
+      sendXlsx(res, createHousekeepingReportXlsxBuffer(readMonthlyReport(householdId, month)), month);
       return;
     }
 
@@ -1426,9 +1670,19 @@ export function createHousekeepingUserSurface(
         sendHtml(res, dailyStatsHtml);
         return;
       }
+      if (url.pathname === HOUSEKEEPING_REPORTS_PATH) {
+        if (req.method !== 'GET') {
+          sendMethodNotAllowed(res, 'GET');
+          return;
+        }
+        sendHtml(res, reportsHtml);
+        return;
+      }
       if (url.pathname === HOUSEKEEPING_USER_SURFACE_SETTINGS_API_PATH
         || url.pathname === HOUSEKEEPING_USER_SURFACE_API_PATH
         || url.pathname === HOUSEKEEPING_USER_SURFACE_STATS_API_PATH
+        || url.pathname === HOUSEKEEPING_USER_SURFACE_REPORTS_API_PATH
+        || url.pathname === HOUSEKEEPING_REPORT_EXPORT_PATH
         || url.pathname.startsWith(HOUSEKEEPING_USER_SURFACE_API_PATH + '/')) {
         try {
           await handleApiRequest(req, res, url);
