@@ -463,7 +463,7 @@ export function renderUnifiedControlCenterHtml(data: UnifiedControlCenterResult)
           <h2>${escapeHtml(showcase.title)}</h2>
           <p class="section-kicker">${escapeHtml(showcase.scopeLabel)}</p>
         </div>
-        <span class="scope-total-badge">100% OF APPROVED SCOPE</span>
+        <span class="scope-total-badge">100% OF CURRENT APPROVED / SAFE SHOWCASE SCOPE</span>
       </div>
       <p class="subtitle">Current migrated product areas are complete within the approved safe showcase scope below. This is not total legacy-system completion.</p>
       <div class="grid-3" style="margin-top: 1.25rem;">

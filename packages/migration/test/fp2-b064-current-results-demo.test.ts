@@ -38,13 +38,23 @@ describe('FP2-B064 current results demo surface', () => {
       assert.deepEqual(
         status.showcase.productAreas.map(area => [area.name, area.completedCount, area.approvedCount, area.percentage]),
         [
-          ['Accounting', 5, 5, 100],
+          ['Accounting', 7, 7, 100],
           ['Gallery', 6, 6, 100],
           ['Housekeeping', 6, 6, 100],
           ['Mission', 3, 3, 100],
           ['Kids', 11, 11, 100],
         ],
       );
+      assert.deepEqual(status.showcase.productAreas[0]?.approvedItems, [
+        'Transaction CRUD',
+        'Backup v2 import',
+        'CSV/XLSX statement import',
+        'PDF statement import',
+        'Account balance snapshot preview/commit',
+        'XLSX export',
+        'Monthly dashboard',
+      ]);
+      assert.match(status.showcase.productAreas[0]?.highlight ?? '', /PDF.*balance|balance.*PDF/i);
       assert.match(status.showcase.deferredScopeNote, /SERVER_SIDE_AI_REDESIGN_REQUIRED/);
       assert.equal(status.showcase.dataBoundary.label, 'Synthetic Evaluation');
       assert.equal(status.showcase.dataBoundary.accuracyNote, 'Not Production Accuracy');
@@ -53,8 +63,15 @@ describe('FP2-B064 current results demo surface', () => {
       for (const marker of [
         'FAMILY-PLATFORM2 MIGRATION SHOWCASE',
         'APPROVED / SAFE SHOWCASE SCOPE',
-        '100% OF APPROVED SCOPE',
-        'Operational finance workflow',
+        '100% OF CURRENT APPROVED / SAFE SHOWCASE SCOPE',
+        'Transaction CRUD',
+        'Backup v2 import',
+        'CSV/XLSX statement import',
+        'PDF statement import',
+        'Account balance snapshot preview/commit',
+        'XLSX export',
+        'Monthly dashboard',
+        'PDF statements + balance snapshots',
         'Photo organization + memory rediscovery',
         'Records + statistics + reports + XLSX',
         'Checklist/config + printable output',
@@ -66,7 +83,7 @@ describe('FP2-B064 current results demo surface', () => {
       ]) {
         assert.ok(html.includes(marker), `Missing /demo marker: ${marker}`);
       }
-      assert.ok(!html.toLowerCase().includes('100% of legacy system migrated'));
+      assert.doesNotMatch(html, /100%[^<\n]{0,80}legacy[^<\n]{0,80}migrat/i);
     } finally {
       await launcher.stop();
       await rm(tempDir, { recursive: true, force: true });
