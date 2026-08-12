@@ -2,11 +2,15 @@ import { TextDecoder } from 'node:util';
 import * as XLSX from 'xlsx';
 import type { TransactionType } from '@family-platform/domain';
 import { isSupportedLegacyDate } from '../family-platform-v2/accounting.js';
+import {
+  extractAccountingPdfText,
+  type AccountingPdfIssueCode,
+} from './pdf-statement.js';
 
 export const MAX_ACCOUNTING_STATEMENT_BYTES = 768 * 1024;
 export const MAX_ACCOUNTING_STATEMENT_ROWS = 10_000;
 
-export type AccountingStatementFormat = 'csv' | 'xlsx';
+export type AccountingStatementFormat = 'csv' | 'xlsx' | 'pdf';
 
 export type AccountingStatementIssueCode =
   | 'unsupported_extension'
@@ -19,7 +23,8 @@ export type AccountingStatementIssueCode =
   | 'no_valid_transaction_sheet'
   | 'invalid_date'
   | 'invalid_amount'
-  | 'unsupported_transaction_type';
+  | 'unsupported_transaction_type'
+  | AccountingPdfIssueCode;
 
 export interface AccountingStatementFileIssue {
   readonly code: AccountingStatementIssueCode;
@@ -99,6 +104,7 @@ const isSupportedExtension = (
   const extension = fileName.slice(fileName.lastIndexOf('.') + 1).toLowerCase();
   if (extension === 'csv') return 'csv';
   if (extension === 'xlsx') return 'xlsx';
+  if (extension === 'pdf') return 'pdf';
   return undefined;
 };
 
@@ -367,6 +373,91 @@ const parseStandardRows = (
   return { acceptedRows, rejectedRows };
 };
 
+const isPdfBankHeader = (line: string): boolean =>
+  ['交易日期', '摘要', '提款', '存款'].every(keyword => line.includes(keyword));
+
+const splitPdfDelimitedRow = (line: string, delimiter: '|' | '\t'): string[] =>
+  line.split(delimiter).map(value => textValue(value));
+
+const pdfNumericToken = /^([+-]?)([\d,]+(?:\.\d+)?)$/;
+
+const parsePdfLegacyRow = (line: string): string[] | undefined => {
+  const dateMatch = /^(\d{3,4}\/\d{1,2}\/\d{1,2})\s+(.+)$/.exec(line.trim());
+  if (dateMatch === null) return undefined;
+
+  const tokens = dateMatch[2]!.split(/\s+/).filter(Boolean);
+  const amountIndex = tokens.findIndex(token => pdfNumericToken.test(token));
+  if (amountIndex <= 0) return undefined;
+
+  const amountToken = tokens[amountIndex]!;
+  const amountMatch = pdfNumericToken.exec(amountToken);
+  if (amountMatch === null) return undefined;
+  const amount = Number.parseFloat(amountMatch[2]!.replaceAll(',', ''));
+  if (!Number.isFinite(amount) || amount <= 0) return undefined;
+
+  const summary = tokens.slice(0, amountIndex).join(' ').trim();
+  if (summary === '') return undefined;
+
+  const income = /薪資|薪水|獎金|紅利|存入|利息|匯款存入|轉帳存入/.test(summary);
+  const expense = /提款|支出|扣款|稅|費|信用卡|轉帳|匯款/.test(summary);
+  const sign = amountMatch[1];
+  const isIncome = sign === '+' || (sign === '' && income && !expense);
+  const isExpense = sign === '-' || (sign === '' && expense && !income);
+  if (!isIncome && !isExpense) return undefined;
+
+  return [
+    dateMatch[1]!,
+    summary,
+    isExpense ? String(amount) : '',
+    isIncome ? String(amount) : '',
+    tokens.slice(amountIndex + 1).join(' '),
+  ];
+};
+
+const parsePdfTextMatrix = (text: string): readonly (readonly unknown[])[] | undefined => {
+  const lines = text.split(/\r?\n/).map(line => line.trim()).filter(Boolean);
+  if (lines.length === 0) return undefined;
+
+  const bankHeaderIndex = lines.findIndex(isPdfBankHeader);
+  if (bankHeaderIndex >= 0) {
+    const headerLine = lines[bankHeaderIndex]!;
+    const statementLines = lines.slice(bankHeaderIndex);
+    if (headerLine.includes(',')) {
+      try {
+        const matrix = parseCsv(statementLines.join('\n'));
+        if (matrix[0] !== undefined && modeForHeader(matrix[0]) !== undefined) return matrix;
+      } catch {
+        return undefined;
+      }
+    }
+
+    const delimiter = headerLine.includes('|') ? '|' : headerLine.includes('\t') ? '\t' : undefined;
+    if (delimiter !== undefined) {
+      return statementLines.map(line => splitPdfDelimitedRow(line, delimiter));
+    }
+
+    const rows = statementLines.slice(1)
+      .map(parsePdfLegacyRow)
+      .filter((row): row is string[] => row !== undefined);
+    return [
+      ['交易日期', '摘要', '提款', '存款', '轉入帳戶/備註'],
+      ...rows,
+    ];
+  }
+
+  const firstCommaLine = lines.findIndex(line => line.includes(','));
+  if (firstCommaLine >= 0) {
+    try {
+      const matrix = parseCsv(lines.slice(firstCommaLine).join('\n'));
+      if (matrix[0] !== undefined && modeForHeader(matrix[0]) !== undefined) return matrix;
+    } catch {
+      return undefined;
+    }
+  }
+
+  return undefined;
+};
+
 const parseMatrix = (
   format: AccountingStatementFormat,
   worksheetName: string | undefined,
@@ -472,12 +563,12 @@ export function parseAccountingStatement({
   readonly bytes: Uint8Array;
 }): AccountingStatementParseResult {
   if (typeof fileName !== 'string' || fileName.trim() === '') {
-    return emptyResult(undefined, fileIssue('unsupported_extension', 'A .csv or .xlsx file name is required.'));
+    return emptyResult(undefined, fileIssue('unsupported_extension', 'A .csv, .xlsx, or .pdf file name is required.'));
   }
 
   const format = isSupportedExtension(fileName);
   if (format === undefined) {
-    return emptyResult(undefined, fileIssue('unsupported_extension', 'Only .csv and .xlsx statements are supported.'));
+    return emptyResult(undefined, fileIssue('unsupported_extension', 'Only .csv, .xlsx, and .pdf statements are supported.'));
   }
   if (!(bytes instanceof Uint8Array)) {
     return emptyResult(format, fileIssue('empty_file', 'The uploaded statement bytes are unavailable.'));
@@ -498,7 +589,7 @@ export function parseAccountingStatement({
     } catch {
       return emptyResult(format, fileIssue('malformed_csv', 'The CSV statement could not be parsed safely.'));
     }
-  } else {
+  } else if (format === 'xlsx') {
     const workbookResult = parseXlsx(bytes);
     if (workbookResult.issue !== undefined) {
       return {
@@ -514,6 +605,16 @@ export function parseAccountingStatement({
     }
     matrix = workbookResult.matrix ?? [];
     worksheetName = workbookResult.worksheetName;
+  } else {
+    const extracted = extractAccountingPdfText(bytes);
+    if (extracted.issue !== undefined) {
+      return emptyResult(format, fileIssue(extracted.issue.code, extracted.issue.reason));
+    }
+    const pdfMatrix = parsePdfTextMatrix(extracted.text ?? '');
+    if (pdfMatrix === undefined) {
+      return emptyResult(format, fileIssue('missing_required_headers', 'The PDF does not contain supported statement headers.'));
+    }
+    matrix = pdfMatrix;
   }
 
   if (matrix.length > MAX_ACCOUNTING_STATEMENT_ROWS + 1) {

@@ -1,5 +1,7 @@
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
 import { test } from 'node:test';
+import { deflateSync } from 'node:zlib';
 import * as XLSX from 'xlsx';
 import {
   createAccountingTrustedSessionResolver,
@@ -34,6 +36,66 @@ const xlsxBytes = (sheets: readonly { name: string; rows: readonly unknown[][] }
   return XLSX.write(workbook, { bookType: 'xlsx', type: 'buffer' }) as Buffer;
 };
 
+const utf16Hex = (value: string): string => {
+  let result = 'FEFF';
+  for (let index = 0; index < value.length; index += 1) {
+    result += value.charCodeAt(index).toString(16).padStart(4, '0').toUpperCase();
+  }
+  return result;
+};
+
+const syntheticPdfBytes = (
+  lines: readonly string[],
+  {
+    encrypted = false,
+    compressed = false,
+  }: { readonly encrypted?: boolean; readonly compressed?: boolean } = {},
+): Uint8Array => {
+  const content = [
+    'BT',
+    '/F1 10 Tf',
+    '72 720 Td',
+    ...lines.flatMap(line => [`<${utf16Hex(line)}> Tj`, '0 -16 Td']),
+    'ET',
+    '',
+  ].join('\n');
+  const contentBytes = compressed
+    ? deflateSync(Buffer.from(content, 'latin1'))
+    : Buffer.from(content, 'latin1');
+  const objects = [
+    '<< /Type /Catalog /Pages 2 0 R >>',
+    '<< /Type /Pages /Kids [3 0 R] /Count 1 >>',
+    '<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 4 0 R >> >> /Contents 5 0 R >>',
+    '<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>',
+    `<< /Length ${contentBytes.byteLength}${compressed ? ' /Filter /FlateDecode' : ''} >>\nstream\n${contentBytes.toString('latin1')}endstream`,
+  ];
+  const header = '%PDF-1.4\n';
+  const offsets = [0];
+  let body = '';
+  for (let index = 0; index < objects.length; index += 1) {
+    offsets.push(header.length + body.length);
+    body += `${index + 1} 0 obj\n${objects[index]}\nendobj\n`;
+  }
+  const xrefOffset = header.length + body.length;
+  const xref = [
+    `xref\n0 ${objects.length + 1}`,
+    '0000000000 65535 f ',
+    ...offsets.slice(1).map(offset => `${String(offset).padStart(10, '0')} 00000 n `),
+  ].join('\n');
+  const trailer = `trailer\n<< /Size ${objects.length + 1} /Root 1 0 R ${encrypted ? '/Encrypt 6 0 R ' : ''}>>\nstartxref\n${xrefOffset}\n%%EOF\n`;
+  return Buffer.from(`${header}${body}${xref}\n${trailer}`, 'latin1');
+};
+
+const syntheticBankPdf = (): Uint8Array => syntheticPdfBytes([
+  '交易日期|摘要|提款|存款|轉入帳戶/備註',
+  '114/10/03|Demo lunch|250||Synthetic meal',
+  '114/10/04|Synthetic salary||1000|Synthetic payroll',
+]);
+
+const trackedSyntheticPdf = new Uint8Array(
+  readFileSync(new URL('./fixtures/synthetic-accounting-statement.pdf', import.meta.url)),
+);
+
 const postJson = (baseUrl: string, path: string, payload: unknown) => fetch(`${baseUrl}${path}`, {
   method: 'POST',
   headers: { 'content-type': 'application/json' },
@@ -51,6 +113,102 @@ const trustedResolverFor = (actor: ReturnType<typeof syntheticActor>) =>
       revoked: false as const,
     }),
   });
+
+test('parses a deterministic synthetic PDF through canonical bank statement semantics', () => {
+  const statement = syntheticBankPdf();
+  const first = parseAccountingStatement({ fileName: 'synthetic-bank.pdf', bytes: statement });
+  const second = parseAccountingStatement({ fileName: 'synthetic-bank.pdf', bytes: statement });
+  const compressed = parseAccountingStatement({
+    fileName: 'synthetic-bank-compressed.pdf',
+    bytes: syntheticPdfBytes([
+      '交易日期|摘要|提款|存款|轉入帳戶/備註',
+      '114/10/03|Demo lunch|250||Synthetic meal',
+      '114/10/04|Synthetic salary||1000|Synthetic payroll',
+    ], { compressed: true }),
+  });
+
+  assert.equal(first.format, 'pdf');
+  assert.equal(first.totalRowCount, 2);
+  assert.equal(first.fileIssues.length, 0);
+  assert.equal(first.rejectedRows.length, 0);
+  assert.deepEqual(normalizedRows(first.acceptedRows), [
+    {
+      date: '2025/10/03',
+      type: 'expense',
+      amount: 250,
+      bank: '玉山銀行',
+      member: '家用',
+      mainCategory: '其他',
+      subCategory: '',
+      description: 'Demo lunch - Synthetic meal',
+    },
+    {
+      date: '2025/10/04',
+      type: 'income',
+      amount: 1000,
+      bank: '玉山銀行',
+      member: '家用',
+      mainCategory: '其他',
+      subCategory: '',
+      description: 'Synthetic salary - Synthetic payroll',
+    },
+  ]);
+  assert.deepEqual(first, second);
+  assert.deepEqual(normalizedRows(compressed.acceptedRows), normalizedRows(first.acceptedRows));
+});
+
+test('parses the tracked synthetic browser PDF fixture', () => {
+  const result = parseAccountingStatement({
+    fileName: 'synthetic-accounting-statement.pdf',
+    bytes: trackedSyntheticPdf,
+  });
+
+  assert.equal(result.format, 'pdf');
+  assert.equal(result.fileIssues.length, 0);
+  assert.equal(result.acceptedRows.length, 2);
+  assert.deepEqual(result.acceptedRows.map(row => [row.date, row.type, row.amount]), [
+    ['2025/10/03', 'expense', 250],
+    ['2025/10/04', 'income', 1000],
+  ]);
+});
+
+test('classifies malformed PDF rows deterministically without accepting invented amounts', () => {
+  const result = parseAccountingStatement({
+    fileName: 'synthetic-malformed-row.pdf',
+    bytes: syntheticPdfBytes([
+      '交易日期|摘要|提款|存款|轉入帳戶/備註',
+      '114/10/03|Demo lunch|250||Synthetic meal',
+      '114/10/99|Broken date|not-a-number||Synthetic malformed row',
+      '114/10/05|Ambiguous direction|||No direction fact',
+    ]),
+  });
+
+  assert.equal(result.fileIssues.length, 0);
+  assert.equal(result.totalRowCount, 3);
+  assert.equal(result.acceptedRows.length, 1);
+  assert.equal(result.rejectedRows.length, 2);
+  assert.deepEqual(result.rejectedRows.map(row => row.code), ['invalid_date', 'invalid_amount']);
+});
+
+test('rejects invalid, unsupported, and password-protected PDFs before any canonical rows exist', () => {
+  const invalid = parseAccountingStatement({ fileName: 'invalid.pdf', bytes: bytes('not a PDF') });
+  const unsupported = parseAccountingStatement({
+    fileName: 'unsupported.pdf',
+    bytes: syntheticPdfBytes(['Demo Bank cover page without statement headers']),
+  });
+  const encrypted = parseAccountingStatement({
+    fileName: 'encrypted.pdf',
+    bytes: syntheticPdfBytes(['交易日期|摘要|提款|存款'], { encrypted: true }),
+  });
+
+  assert.equal(invalid.fileIssues[0]?.code, 'malformed_pdf');
+  assert.equal(unsupported.fileIssues[0]?.code, 'missing_required_headers');
+  assert.equal(encrypted.fileIssues[0]?.code, 'password_protected_pdf');
+  for (const result of [invalid, unsupported, encrypted]) {
+    assert.equal(result.acceptedRows.length, 0);
+    assert.equal(result.rejectedRows.length, 0);
+  }
+});
 
 test('parses legacy bank CSV semantics with quoted fields, BOM, CRLF, blanks, and partial rejection', () => {
   const result = parseAccountingStatement({
@@ -172,7 +330,7 @@ test('rejects unsafe statement shapes without accepted rows or destination contr
   });
 
   assert.equal(malformedCsv.fileIssues[0]?.code, 'malformed_csv');
-  assert.equal(unsupported.fileIssues[0]?.code, 'unsupported_extension');
+  assert.equal(unsupported.fileIssues[0]?.code, 'malformed_pdf');
   assert.equal(missingHeaders.fileIssues[0]?.code, 'missing_required_headers');
   assert.equal(invalidType.rejectedRows[0]?.code, 'unsupported_transaction_type');
   assert.equal(corruptXlsx.fileIssues[0]?.code, 'malformed_xlsx');
@@ -230,7 +388,7 @@ test('statement surface previews without ledger writes, enforces household scope
 
   try {
     const page = await (await fetch(`${serverA.baseUrl}/accounting`)).text();
-    assert.match(page, /Import CSV\/XLSX Statement/);
+    assert.match(page, /Import CSV\/XLSX\/PDF Statement/);
     assert.match(page, /data-testid="accounting-statement-file"/);
 
     const previewResponse = await postJson(
@@ -310,6 +468,104 @@ test('statement surface previews without ledger writes, enforces household scope
   } finally {
     await serverA.stop();
     await serverB.stop();
+  }
+});
+
+test('PDF statement preview is zero-write, commit reuses the canonical path, and replay is existing', async () => {
+  const repository = new ObservedAccountingMigrationRepository();
+  const context = createSessionWorkflowContext({ repository });
+  const actor = syntheticActor('pdf-statement-household', 'pdf-statement-subject');
+  const server = createOutcomeLabServer({
+    port: 0,
+    accountingUserSurface: createAccountingUserSurface({
+      workflow: context.workflow,
+      resolveTrustedContext: trustedResolverFor(actor),
+    }),
+  });
+  await server.start();
+
+  const pdf = syntheticBankPdf();
+  const payload = {
+    fileName: 'synthetic-bank.pdf',
+    contentBase64: Buffer.from(pdf).toString('base64'),
+  };
+
+  try {
+    const page = await (await fetch(`${server.baseUrl}/accounting`)).text();
+    assert.match(page, /Import CSV\/XLSX\/PDF Statement/);
+    assert.match(page, /accept="\.csv,\.xlsx,\.pdf"/);
+
+    const previewResponse = await postJson(`${server.baseUrl}`, '/accounting/statement/preview', payload);
+    const previewBody = await previewResponse.json() as {
+      ok: boolean;
+      data: {
+        previewSessionId: string;
+        format: string;
+        acceptedRowCount: number;
+        rejectedRowCount: number;
+        errorCount: number;
+      };
+    };
+    assert.equal(previewResponse.status, 200);
+    assert.equal(previewBody.ok, true);
+    assert.equal(previewBody.data.format, 'pdf');
+    assert.equal(previewBody.data.acceptedRowCount, 2);
+    assert.equal(previewBody.data.rejectedRowCount, 0);
+    assert.equal(previewBody.data.errorCount, 0);
+    assert.equal(repository.transactionCalls, 0);
+    const beforeCommit = await (await fetch(`${server.baseUrl}/accounting`)).text();
+    assert.match(beforeCommit, /data-testid="accounting-transactions-empty"/);
+
+    const committed = await postJson(`${server.baseUrl}`, '/accounting/statement/commit', {
+      previewSessionId: previewBody.data.previewSessionId,
+      currency: 'TWD',
+    });
+    const committedBody = await committed.json() as {
+      ok: boolean;
+      data: { status: string; committedTransactionCount: number; committedBalanceCount: number };
+    };
+    assert.equal(committed.status, 200);
+    assert.equal(committedBody.ok, true);
+    assert.equal(committedBody.data.status, 'committed');
+    assert.equal(committedBody.data.committedTransactionCount, 2);
+    assert.equal(committedBody.data.committedBalanceCount, 0);
+    assert.equal(repository.transactionCalls, 1);
+    const afterCommit = await (await fetch(`${server.baseUrl}/accounting`)).text();
+    assert.match(afterCommit, /data-testid="accounting-transaction-count">2/);
+
+    const replayPreview = await postJson(`${server.baseUrl}`, '/accounting/statement/preview', payload);
+    const replayPreviewBody = await replayPreview.json() as { data: { previewSessionId: string } };
+    const replayCommit = await postJson(`${server.baseUrl}`, '/accounting/statement/commit', {
+      previewSessionId: replayPreviewBody.data.previewSessionId,
+      currency: 'TWD',
+    });
+    const replayBody = await replayCommit.json() as {
+      data: { status: string; committedTransactionCount: number };
+    };
+    assert.equal(replayCommit.status, 200);
+    assert.equal(replayBody.data.status, 'existing');
+    assert.equal(replayBody.data.committedTransactionCount, 0);
+
+    const invalidPreview = await postJson(`${server.baseUrl}`, '/accounting/statement/preview', {
+      fileName: 'invalid.pdf',
+      contentBase64: Buffer.from('not a PDF').toString('base64'),
+    });
+    const invalidBody = await invalidPreview.json() as {
+      ok: boolean;
+      data: { previewSessionId: string; acceptedRowCount: number; errorCount: number };
+    };
+    assert.equal(invalidPreview.status, 200);
+    assert.equal(invalidBody.ok, true);
+    assert.equal(invalidBody.data.acceptedRowCount, 0);
+    assert.equal(invalidBody.data.errorCount, 1);
+    const invalidCommit = await postJson(`${server.baseUrl}`, '/accounting/statement/commit', {
+      previewSessionId: invalidBody.data.previewSessionId,
+      currency: 'TWD',
+    });
+    assert.equal(invalidCommit.status, 409);
+    assert.equal(repository.listActiveTransactions(actor.householdId).length, 2);
+  } finally {
+    await server.stop();
   }
 });
 

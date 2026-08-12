@@ -366,17 +366,17 @@ const renderImportPanel = (): string => `
 
 const renderStatementImportPanel = (): string => `
       <section class="panel import-panel" aria-labelledby="statement-import-title" data-testid="accounting-statement-import">
-        <h2 id="statement-import-title">Import CSV/XLSX Statement</h2>
-        <p class="record-meta">Choose a CSV or XLSX statement. Preview is non-mutating; only an explicit commit writes accepted rows to this trusted household ledger.</p>
+        <h2 id="statement-import-title">Import CSV/XLSX/PDF Statement</h2>
+        <p class="record-meta">Choose a CSV, XLSX, or text-based PDF statement. Preview is non-mutating; only an explicit commit writes accepted rows to this trusted household ledger.</p>
         <label class="field-label" for="accounting-statement-file">Statement file</label>
-        <input id="accounting-statement-file" data-testid="accounting-statement-file" type="file" accept=".csv,.xlsx">
+        <input id="accounting-statement-file" data-testid="accounting-statement-file" type="file" accept=".csv,.xlsx,.pdf">
         <label class="field-label" for="accounting-statement-currency">Currency (required)</label>
         <input id="accounting-statement-currency" data-testid="accounting-statement-currency" placeholder="e.g. TWD" autocomplete="off">
         <div class="import-actions">
           <button type="button" data-testid="accounting-statement-preview-button" disabled>Preview Statement</button>
           <button type="button" data-testid="accounting-statement-commit-button" disabled>Commit Statement</button>
         </div>
-        <p class="state" data-testid="accounting-statement-status" aria-live="polite">Choose a .csv or .xlsx file, then preview it.</p>
+        <p class="state" data-testid="accounting-statement-status" aria-live="polite">Choose a .csv, .xlsx, or .pdf file, then preview it.</p>
         <div class="import-summary" data-testid="accounting-statement-preview-summary" hidden></div>
       </section>
       <script>
@@ -469,7 +469,7 @@ const renderStatementImportPanel = (): string => `
             resetPreview();
             previewButton.disabled = selectedFile === null;
             if (selectedFile === null) {
-              setStatus('Choose a .csv or .xlsx file, then preview it.', 'pending');
+              setStatus('Choose a .csv, .xlsx, or .pdf file, then preview it.', 'pending');
             } else {
               setStatus('Ready to preview ' + selectedFile.name + '.', 'pending');
             }
@@ -685,13 +685,13 @@ export function renderAccountingPage(
       th { color: #52606d; font-size: .78rem; text-transform: uppercase; letter-spacing: .04em; }
       code { color: #18556a; font-size: .83em; overflow-wrap: anywhere; }
       .state { padding: 14px 0 2px; } .empty { padding: 16px; border-radius: 10px; background: #f0f5f6; } .notice { color: #18556a; font-weight: 750; }
-      .import-panel { display: grid; gap: 10px; } .field-label { color: #52606d; font-size: .85rem; font-weight: 700; }
+      .import-panel { display: grid; gap: 10px; min-width: 0; } .field-label { color: #52606d; font-size: .85rem; font-weight: 700; }
       textarea, input { width: 100%; padding: 10px 12px; border: 1px solid #c5d3da; border-radius: 8px; color: #17202a; background: #fbfdfe; font: inherit; }
       textarea { resize: vertical; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: .85rem; }
-      .preview-table { display: block; max-width: 100%; overflow-x: auto; margin-top: 12px; border-collapse: collapse; white-space: nowrap; }
+      .preview-table { display: block; width: 100%; min-width: 0; max-width: 100%; overflow-x: auto; margin-top: 12px; border-collapse: collapse; white-space: nowrap; }
       .preview-table th, .preview-table td { padding: 6px 8px; border-bottom: 1px solid #e3eaee; text-align: left; }
       .import-actions { display: flex; flex-wrap: wrap; gap: 10px; margin-top: 4px; } button { padding: 10px 14px; border: 0; border-radius: 8px; color: #fff; background: #18556a; font: inherit; font-weight: 750; cursor: pointer; } button:disabled { cursor: not-allowed; opacity: .5; } .import-summary { margin: 0; padding: 10px 12px; border-radius: 8px; background: #eef6f8; color: #18556a; font-weight: 700; }
-      .visually-hidden { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; }
+      .visually-hidden { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; } .import-summary { min-width: 0; overflow-x: auto; }
       @media (max-width: 900px) { .monthly-metrics { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
       @media (max-width: 640px) { main { width: min(100% - 20px, 1120px); padding-top: 20px; } .app-header, .monthly-summary-header { display: grid; } .header-actions { justify-content: flex-start; } .summary, .monthly-metrics, .monthly-insight-columns { grid-template-columns: 1fr; } .monthly-period-nav { align-items: stretch; } .monthly-period-form { align-items: stretch; } .monthly-period-form input { flex: 1 1 140px; min-width: 0; } .panel { padding: 16px; border-radius: 12px; } }
     </style>
