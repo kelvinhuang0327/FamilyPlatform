@@ -37,9 +37,16 @@ import {
   HOUSEKEEPING_REPORT_EXPORT_CONTENT_TYPE,
   HOUSEKEEPING_REPORT_EXPORT_FILENAME_PREFIX,
 } from './xlsx-export.js';
+import {
+  HOUSEKEEPING_OCR_API_PATH,
+  normalizeHousekeepingOcrCandidate,
+  parseHousekeepingOcrRequest,
+  type HousekeepingOcrProvider,
+} from './ocr.js';
 import type {
   HousekeepingBackupEnvelopeV2,
   HousekeepingCleaningType,
+  HousekeepingDailySummaryV2,
   HousekeepingRecordStatus,
   HousekeepingRoomDetailV2,
   HousekeepingSettingsV2,
@@ -199,6 +206,8 @@ export interface HousekeepingUserSurfaceOptions {
   readonly resolveTrustedContext: AccountingTrustedContextResolver;
   readonly seedHouseholdId?: string | undefined;
   readonly clock?: Clock | undefined;
+  /** Explicitly supplied by the local/demo composition; never inferred from environment state. */
+  readonly ocrProvider?: HousekeepingOcrProvider | undefined;
 }
 
 export interface HousekeepingUserSurface {
@@ -503,6 +512,9 @@ const createInputFromBody = (
   housekeeperName: asString(body.housekeeperName),
   date: asString(body.date),
   rooms: roomsFromBody(body),
+  ...(body.dailySummary === undefined ? {} : {
+    dailySummary: body.dailySummary as HousekeepingDailySummaryV2,
+  }),
 });
 
 const changesFromBody = (body: Record<string, unknown>): UpdateHousekeepingRecordChanges => {
@@ -620,12 +632,22 @@ const renderHousekeepingHtml = (): string => `<!doctype html>
     .form-grid { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 16px; align-items: end; }
     .settings-grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 16px; align-items: end; }
     .settings-table { width: 100%; border-collapse: collapse; margin-top: 16px; }
+    #default-rates-list, #room-types-list { max-width: 100%; overflow-x: auto; }
     .settings-table th, .settings-table td { padding: 9px 8px; border-bottom: 1px solid #e3eaee; text-align: left; vertical-align: middle; }
     .settings-table th { color: #52606d; font-size: .78rem; text-transform: uppercase; letter-spacing: .04em; }
     .settings-table input, .settings-table select { min-height: 36px; padding: 6px 8px; }
     .settings-table .compact-number { min-width: 82px; }
     .settings-actions { display: flex; flex-wrap: wrap; gap: 8px; justify-content: flex-end; margin-top: 18px; }
     .settings-note { color: #52606d; font-size: .88rem; margin-bottom: 12px; }
+    .ocr-actions { display: flex; flex-wrap: wrap; gap: 10px; align-items: end; margin-top: 14px; }
+    .ocr-actions label { flex: 1 1 280px; }
+    .ocr-help { color: #52606d; font-size: .9rem; line-height: 1.55; }
+    .ocr-preview { margin-top: 18px; padding-top: 18px; border-top: 1px solid #e3eaee; }
+    .ocr-room-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; margin-top: 14px; }
+    .ocr-room { border: 1px solid #d7e0e5; border-radius: 12px; padding: 14px; background: #fbfdfd; }
+    .ocr-room h4 { margin: 0 0 12px; }
+    .ocr-room-fields { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 10px; }
+    .ocr-room-fields label { font-size: .78rem; }
     label { display: grid; gap: 7px; color: #364152; font-size: .9rem; font-weight: 650; }
     input, select, button { font: inherit; }
     input, select { width: 100%; min-height: 42px; border: 1px solid #b8c7d1; border-radius: 9px; padding: 8px 10px; background: #fff; color: #17202a; }
@@ -651,7 +673,7 @@ const renderHousekeepingHtml = (): string => `<!doctype html>
     .state.error { color: #8a2730; }
     .visually-hidden { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; }
     @media (max-width: 850px) { .form-grid, .settings-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); } .record-form { grid-template-columns: repeat(2, minmax(0, 1fr)); } .record-form button { grid-column: span 2; } }
-    @media (max-width: 560px) { main { width: min(100% - 20px, 1120px); padding-top: 20px; } .panel { padding: 16px; border-radius: 12px; } .form-grid, .settings-grid, .record-form { grid-template-columns: 1fr; } .record-form button { grid-column: auto; } .record-header, .app-header { display: grid; } }
+    @media (max-width: 560px) { main { width: min(100% - 20px, 1120px); padding-top: 20px; } .panel { padding: 16px; border-radius: 12px; } .form-grid, .settings-grid, .record-form, .ocr-room-grid, .ocr-room-fields { grid-template-columns: 1fr; } .record-form button { grid-column: auto; } .record-header, .app-header { display: grid; } }
   </style>
 </head>
 <body>
@@ -712,6 +734,32 @@ const renderHousekeepingHtml = (): string => `<!doctype html>
       </form>
     </section>
 
+    <section class="panel" aria-labelledby="ocr-title" data-testid="housekeeping-ocr">
+      <div class="record-header"><div><h2 id="ocr-title">OCR preview</h2><p class="ocr-help">Choose a supported synthetic image or a local JPEG/PNG. OCR runs through the local server boundary and returns a preview; nothing is saved until you explicitly confirm.</p></div></div>
+      <form id="ocr-form">
+        <div class="ocr-actions">
+          <label>Housekeeping image<input id="ocr-file" type="file" accept="image/jpeg,image/png"></label>
+          <button id="ocr-synthetic-button" class="secondary" type="button">Use synthetic image</button>
+          <button id="ocr-submit-button" type="submit">Preview OCR</button>
+        </div>
+      </form>
+      <div id="ocr-state" class="state" role="status" aria-live="polite">No OCR image selected.</div>
+      <div id="ocr-preview" class="ocr-preview" data-testid="housekeeping-ocr-preview" hidden>
+        <h3>Review extracted fields</h3>
+        <form id="ocr-preview-form">
+          <div class="form-grid">
+            <label>Housekeeper<input id="ocr-housekeeper-name" required></label>
+            <label>Date<input id="ocr-date" type="date" required></label>
+          </div>
+          <h4>Daily summary</h4>
+          <div id="ocr-summary-fields" class="form-grid"></div>
+          <h4>Rooms</h4>
+          <div id="ocr-room-list" class="ocr-room-grid"></div>
+          <div class="ocr-actions"><button id="ocr-cancel-button" class="secondary" type="button">Cancel preview</button><button id="ocr-confirm-button" type="submit">Confirm and save record</button></div>
+        </form>
+      </div>
+    </section>
+
     <section class="panel" aria-labelledby="stats-title">
       <div class="record-header"><div><h2 id="stats-title">Daily result</h2><p class="record-meta">Historical totals use persisted record snapshots; the estimate reuses current canonical settings.</p></div><div class="record-actions"><a class="home-link" href="/housekeeping/stats">Open Daily Stats report</a><button id="stats-reload-button" class="secondary" type="button">Refresh result</button></div></div>
       <div class="form-grid"><label>Date <input id="stats-date" type="date"></label></div>
@@ -749,10 +797,25 @@ const renderHousekeepingHtml = (): string => `<!doctype html>
       const statsResult = document.getElementById('stats-result');
       const addRoomBonusConfigButton = document.getElementById('add-room-bonus-config-button');
       const addRoomMappingButton = document.getElementById('add-room-mapping-button');
+      const ocrForm = document.getElementById('ocr-form');
+      const ocrFile = document.getElementById('ocr-file');
+      const ocrSyntheticButton = document.getElementById('ocr-synthetic-button');
+      const ocrSubmitButton = document.getElementById('ocr-submit-button');
+      const ocrState = document.getElementById('ocr-state');
+      const ocrPreview = document.getElementById('ocr-preview');
+      const ocrPreviewForm = document.getElementById('ocr-preview-form');
+      const ocrHousekeeperName = document.getElementById('ocr-housekeeper-name');
+      const ocrDate = document.getElementById('ocr-date');
+      const ocrSummaryFields = document.getElementById('ocr-summary-fields');
+      const ocrRoomList = document.getElementById('ocr-room-list');
+      const ocrCancelButton = document.getElementById('ocr-cancel-button');
+      const ocrConfirmButton = document.getElementById('ocr-confirm-button');
       let records = [];
       let loading = true;
       let loadError = '';
       let settings = null;
+      let selectedOcrFile = null;
+      let currentOcrPreview = null;
 
       const escapeHtml = (value) => String(value ?? '').replace(/[&<>'"]/g, (character) => ({
         '&': '&amp;', '<': '&lt;', '>': '&gt;', "'": '&#39;', '"': '&quot;'
@@ -771,6 +834,112 @@ const renderHousekeepingHtml = (): string => `<!doctype html>
           throw new Error(payload.error?.message || 'Housekeeping request failed.');
         }
         return payload;
+      };
+
+      const SYNTHETIC_PNG_BASE64 = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=';
+
+      const readFileAsBase64 = (file) => new Promise((resolve, reject) => {
+        const reader = new FileReader();
+        reader.onload = () => {
+          const result = String(reader.result || '');
+          const separator = result.indexOf(',');
+          if (separator < 0) {
+            reject(new Error('The selected image could not be read.'));
+            return;
+          }
+          resolve(result.slice(separator + 1));
+        };
+        reader.onerror = () => reject(new Error('The selected image could not be read.'));
+        reader.readAsDataURL(file);
+      });
+
+      const clearOcrPreview = (message = 'No OCR image selected.') => {
+        selectedOcrFile = null;
+        currentOcrPreview = null;
+        ocrFile.value = '';
+        ocrPreview.hidden = true;
+        ocrSummaryFields.innerHTML = '';
+        ocrRoomList.innerHTML = '';
+        ocrState.textContent = message;
+        ocrState.className = 'state';
+      };
+
+      const ocrRoomFields = [
+        ['roomNumber', 'Room number', 'text'],
+        ['cleaningType', 'Cleaning type', 'select'],
+        ['disinfectionTime', 'Disinfection', 'text'],
+        ['entryTime', 'Entry', 'text'],
+        ['exitTime', 'Exit', 'text'],
+        ['pillowcase', 'Pillowcase', 'number'],
+        ['bedSheet', 'Bed sheet', 'number'],
+        ['duvetCover', 'Duvet cover', 'number'],
+        ['largeTowel', 'Large towel', 'number'],
+        ['mediumTowel', 'Medium towel', 'number'],
+        ['footCloth', 'Foot cloth', 'number'],
+        ['blanket', 'Blanket', 'number'],
+      ];
+
+      const cleaningTypeOptions = [
+        ['checkout', 'Checkout'],
+        ['vacant', 'Vacant'],
+        ['stay', 'Stay'],
+        ['stay_deep', 'Stay deep'],
+        ['stay_bedding', 'Stay bedding'],
+        ['public', 'Public'],
+        ['simple_stay', 'Simple stay'],
+        ['maintenance', 'Maintenance'],
+      ];
+
+      const renderOcrPreview = () => {
+        if (!currentOcrPreview) {
+          ocrPreview.hidden = true;
+          return;
+        }
+        ocrHousekeeperName.value = currentOcrPreview.housekeeperName;
+        ocrDate.value = currentOcrPreview.date;
+        const summary = currentOcrPreview.dailySummary || { checkout: 0, stay: 0, simple_stay: 0, maintenance: 0 };
+        ocrSummaryFields.innerHTML = [
+          ['checkout', 'Checkout'],
+          ['stay', 'Stay'],
+          ['simple_stay', 'Simple stay'],
+          ['maintenance', 'Maintenance'],
+        ].map(([field, label]) => '<label>' + label + '<input data-ocr-summary-field="' + field + '" type="number" min="0" step="1" value="' + escapeHtml(summary[field] || 0) + '"></label>').join('') +
+          '<label>Notes<textarea data-ocr-summary-notes>' + escapeHtml(summary.notes || '') + '</textarea></label>';
+        ocrRoomList.innerHTML = currentOcrPreview.rooms.map((room, index) => {
+          const fields = ocrRoomFields.map(([field, label, kind]) => {
+            if (kind === 'select') {
+              const options = cleaningTypeOptions.map(([value, optionLabel]) => '<option value="' + value + '"' + (room[field] === value ? ' selected' : '') + '>' + optionLabel + '</option>').join('');
+              return '<label>' + label + '<select data-ocr-room-field="' + field + '" data-ocr-room-index="' + index + '">' + options + '</select></label>';
+            }
+            return '<label>' + label + '<input data-ocr-room-field="' + field + '" data-ocr-room-index="' + index + '" type="' + kind + '" value="' + escapeHtml(room[field] ?? '') + '"></label>';
+          }).join('');
+          return '<article class="ocr-room" data-ocr-room-index="' + index + '"><h4>Room ' + (index + 1) + '</h4><div class="ocr-room-fields">' + fields + '</div></article>';
+        }).join('') || '<p class="state">No rooms were extracted. Add the record manually if needed.</p>';
+        ocrPreview.hidden = false;
+      };
+
+      const collectOcrPreview = () => {
+        const dailySummary = {
+          checkout: Number(ocrSummaryFields.querySelector('[data-ocr-summary-field="checkout"]').value || 0),
+          stay: Number(ocrSummaryFields.querySelector('[data-ocr-summary-field="stay"]').value || 0),
+          simple_stay: Number(ocrSummaryFields.querySelector('[data-ocr-summary-field="simple_stay"]').value || 0),
+          maintenance: Number(ocrSummaryFields.querySelector('[data-ocr-summary-field="maintenance"]').value || 0),
+          notes: ocrSummaryFields.querySelector('[data-ocr-summary-notes]').value,
+        };
+        const rooms = currentOcrPreview.rooms.map((room, index) => {
+          const next = { ...room };
+          for (const [field, , kind] of ocrRoomFields) {
+            const input = ocrRoomList.querySelector('[data-ocr-room-field="' + field + '"][data-ocr-room-index="' + index + '"]');
+            next[field] = kind === 'number' ? Number(input.value || 0) : input.value;
+          }
+          return next;
+        });
+        return {
+          housekeeperName: ocrHousekeeperName.value.trim(),
+          date: ocrDate.value,
+          dailySummary,
+          rooms,
+        };
       };
 
       const setSettingsState = (message, isError = false) => {
@@ -964,6 +1133,93 @@ const renderHousekeepingHtml = (): string => `<!doctype html>
       roomMappingList.addEventListener('click', (event) => {
         const target = event.target.closest('.remove-mapping');
         if (target) target.closest('[data-mapping-row]').remove();
+      });
+
+      const syntheticFile = () => {
+        const binary = atob(SYNTHETIC_PNG_BASE64);
+        const bytes = Uint8Array.from(binary, character => character.charCodeAt(0));
+        return new File([bytes], 'synthetic-housekeeping.png', { type: 'image/png' });
+      };
+
+      ocrFile.addEventListener('change', () => {
+        selectedOcrFile = ocrFile.files?.[0] || null;
+        currentOcrPreview = null;
+        ocrPreview.hidden = true;
+        ocrState.textContent = selectedOcrFile === null
+          ? 'No OCR image selected.'
+          : selectedOcrFile.name + ' selected. Ready for a server-side preview.';
+        ocrState.className = 'state';
+      });
+
+      ocrSyntheticButton.addEventListener('click', () => {
+        selectedOcrFile = syntheticFile();
+        currentOcrPreview = null;
+        ocrPreview.hidden = true;
+        ocrState.textContent = 'Synthetic image selected. Ready for a server-side preview.';
+        ocrState.className = 'state';
+      });
+
+      ocrForm.addEventListener('submit', async (event) => {
+        event.preventDefault();
+        if (selectedOcrFile === null) {
+          ocrState.textContent = 'Choose an image or use the synthetic image first.';
+          ocrState.className = 'state error';
+          return;
+        }
+        ocrSubmitButton.disabled = true;
+        ocrState.textContent = 'Submitting the transient image to the Housekeeping server…';
+        ocrState.className = 'state';
+        try {
+          const data = await readFileAsBase64(selectedOcrFile);
+          const payload = await requestJson('${HOUSEKEEPING_OCR_API_PATH}', {
+            method: 'POST',
+            body: JSON.stringify({ contentType: selectedOcrFile.type, data }),
+          });
+          currentOcrPreview = payload.value;
+          selectedOcrFile = null;
+          ocrFile.value = '';
+          renderOcrPreview();
+          ocrState.textContent = 'OCR preview ready. Nothing has been saved. Review and confirm or cancel.';
+          ocrState.className = 'state';
+          setFeedback('OCR preview ready. No Housekeeping record was written.');
+        } catch (error) {
+          ocrState.textContent = error instanceof Error ? error.message : 'OCR preview could not be created.';
+          ocrState.className = 'state error';
+          setFeedback(ocrState.textContent, true);
+        } finally {
+          ocrSubmitButton.disabled = false;
+        }
+      });
+
+      ocrCancelButton.addEventListener('click', () => {
+        clearOcrPreview('OCR preview cancelled. No record was saved.');
+        setFeedback('OCR preview cancelled. No Housekeeping record was written.');
+      });
+
+      ocrPreviewForm.addEventListener('submit', async (event) => {
+        event.preventDefault();
+        if (!currentOcrPreview) return;
+        ocrConfirmButton.disabled = true;
+        ocrCancelButton.disabled = true;
+        ocrState.textContent = 'Saving the explicitly confirmed Housekeeping record…';
+        ocrState.className = 'state';
+        try {
+          await requestJson('/housekeeping/api/records', {
+            method: 'POST',
+            body: JSON.stringify(collectOcrPreview()),
+          });
+          clearOcrPreview('OCR record confirmed and saved through the canonical Housekeeping write path.');
+          setFeedback('OCR record confirmed and saved.');
+          await loadRecords(false);
+          await loadStats();
+        } catch (error) {
+          ocrState.textContent = error instanceof Error ? error.message : 'The confirmed OCR record could not be saved.';
+          ocrState.className = 'state error';
+          setFeedback(ocrState.textContent, true);
+        } finally {
+          ocrConfirmButton.disabled = false;
+          ocrCancelButton.disabled = false;
+        }
       });
 
       const roomSummary = (record) => {
@@ -1493,6 +1749,9 @@ export function createHousekeepingUserSurface(
   const clock: Clock = options.clock ?? { now: () => Date.now() };
   if (seedHouseholdId !== undefined) seedHousekeepingRepository(repository, seedHouseholdId, clock);
   const service = createHousekeepingCommandService({ repository, clock });
+  if (options.ocrProvider !== undefined && typeof options.ocrProvider.extract !== 'function') {
+    throw new TypeError('Housekeeping OCR provider must expose an extract function.');
+  }
   const pageHtml = renderHousekeepingHtml();
   const dailyStatsHtml = renderHousekeepingDailyStatsHtml();
   const reportsHtml = renderHousekeepingReportsHtml();
@@ -1530,6 +1789,50 @@ export function createHousekeepingUserSurface(
         'internal_error',
         'Housekeeping trusted household context is unavailable.',
       );
+    }
+
+    if (url.pathname === HOUSEKEEPING_OCR_API_PATH) {
+      if (req.method !== 'POST') {
+        sendMethodNotAllowed(res, 'POST');
+        return;
+      }
+      if (options.ocrProvider === undefined) {
+        throw new HousekeepingRequestError(
+          503,
+          'service_unavailable',
+          'Housekeeping OCR is not enabled for this runtime.',
+        );
+      }
+      const body = await readRequestBody(req);
+      const parsedRequest = parseHousekeepingOcrRequest(body);
+      if (!parsedRequest.ok) {
+        sendJson(res, parsedRequest.statusCode, {
+          ok: false,
+          error: { code: parsedRequest.code, message: parsedRequest.message },
+        });
+        return;
+      }
+
+      let providerOutput: unknown;
+      try {
+        providerOutput = await options.ocrProvider.extract(parsedRequest.input);
+      } catch {
+        sendJson(res, 502, {
+          ok: false,
+          error: { code: 'provider_failed', message: 'Housekeeping OCR provider failed.' },
+        });
+        return;
+      }
+      const normalized = normalizeHousekeepingOcrCandidate(providerOutput);
+      if (!normalized.ok) {
+        sendJson(res, 502, {
+          ok: false,
+          error: { code: 'provider_invalid', message: 'Housekeeping OCR provider returned an invalid result.' },
+        });
+        return;
+      }
+      sendJson(res, 200, { ok: true, value: normalized.value });
+      return;
     }
 
     if (url.pathname === HOUSEKEEPING_USER_SURFACE_SETTINGS_API_PATH) {
@@ -1679,6 +1982,7 @@ export function createHousekeepingUserSurface(
         return;
       }
       if (url.pathname === HOUSEKEEPING_USER_SURFACE_SETTINGS_API_PATH
+        || url.pathname === HOUSEKEEPING_OCR_API_PATH
         || url.pathname === HOUSEKEEPING_USER_SURFACE_API_PATH
         || url.pathname === HOUSEKEEPING_USER_SURFACE_STATS_API_PATH
         || url.pathname === HOUSEKEEPING_USER_SURFACE_REPORTS_API_PATH
