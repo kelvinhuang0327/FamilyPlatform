@@ -1,0 +1,119 @@
+import { mkdtemp, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { describe, it } from 'node:test';
+import assert from 'node:assert/strict';
+import { startAccountingOutcomeLabDemoLauncher } from '../src/accounting-outcome-lab/demo-launcher.js';
+import type { UnifiedControlCenterResult } from '../src/unified-control-center/aggregate-result.js';
+
+async function startIsolatedDemoLauncher(): Promise<{
+  readonly launcher: Awaited<ReturnType<typeof startAccountingOutcomeLabDemoLauncher>>;
+  readonly tempDir: string;
+}> {
+  const tempDir = await mkdtemp(join(tmpdir(), 'fp2-b064-demo-test-'));
+  try {
+    const launcher = await startAccountingOutcomeLabDemoLauncher({
+      silent: true,
+      housekeepingDatabaseFilePath: join(tempDir, 'housekeeping.sqlite'),
+      galleryDatabaseFilePath: join(tempDir, 'gallery.sqlite'),
+      galleryObjectRootPath: join(tempDir, 'gallery-objects'),
+    });
+    return { launcher, tempDir };
+  } catch (error) {
+    await rm(tempDir, { recursive: true, force: true });
+    throw error;
+  }
+}
+
+describe('FP2-B064 current results demo surface', () => {
+  it('renders approved product scope and a synthetic data boundary', async () => {
+    const { launcher, tempDir } = await startIsolatedDemoLauncher();
+    try {
+      const statusResponse = await fetch(`${launcher.baseUrl}/demo/status.json`);
+      const status = (await statusResponse.json()) as UnifiedControlCenterResult;
+      const html = await (await fetch(`${launcher.baseUrl}/demo`)).text();
+
+      assert.equal(status.showcase.title, 'FAMILY-PLATFORM2 MIGRATION SHOWCASE');
+      assert.equal(status.showcase.scopeLabel, 'APPROVED / SAFE SHOWCASE SCOPE');
+      assert.deepEqual(
+        status.showcase.productAreas.map(area => [area.name, area.completedCount, area.approvedCount, area.percentage]),
+        [
+          ['Accounting', 5, 5, 100],
+          ['Gallery', 6, 6, 100],
+          ['Housekeeping', 6, 6, 100],
+          ['Mission', 3, 3, 100],
+          ['Kids', 11, 11, 100],
+        ],
+      );
+      assert.match(status.showcase.deferredScopeNote, /SERVER_SIDE_AI_REDESIGN_REQUIRED/);
+      assert.equal(status.showcase.dataBoundary.label, 'Synthetic Evaluation');
+      assert.equal(status.showcase.dataBoundary.accuracyNote, 'Not Production Accuracy');
+      assert.equal(status.showcase.dataBoundary.householdPerformanceNote, 'Not Real Household Performance');
+
+      for (const marker of [
+        'FAMILY-PLATFORM2 MIGRATION SHOWCASE',
+        'APPROVED / SAFE SHOWCASE SCOPE',
+        '100% OF APPROVED SCOPE',
+        'Operational finance workflow',
+        'Photo organization + memory rediscovery',
+        'Records + statistics + reports + XLSX',
+        'Checklist/config + printable output',
+        '11 safe session-only migrated games',
+        'SERVER_SIDE_AI_REDESIGN_REQUIRED',
+        'Synthetic Evaluation',
+        'Not Production Accuracy',
+        'Not Real Household Performance',
+      ]) {
+        assert.ok(html.includes(marker), `Missing /demo marker: ${marker}`);
+      }
+      assert.ok(!html.toLowerCase().includes('100% of legacy system migrated'));
+    } finally {
+      await launcher.stop();
+      await rm(tempDir, { recursive: true, force: true });
+    }
+  });
+
+  it('renders fresh migration, prediction, and retraining values from the aggregate', async () => {
+    const { launcher, tempDir } = await startIsolatedDemoLauncher();
+    try {
+      const status = (await (await fetch(`${launcher.baseUrl}/demo/status.json`)).json()) as UnifiedControlCenterResult;
+      const html = await (await fetch(`${launcher.baseUrl}/demo`)).text();
+      const { accounting } = status;
+
+      assert.equal(accounting.acceptedCount, 3);
+      assert.equal(accounting.rejectedCount, 0);
+      assert.equal(accounting.duplicateCount, 0);
+      assert.equal(accounting.ledgerCount, 3);
+      assert.deepEqual(accounting.forecastTrainingWindow, { startMonth: 1, endMonth: 18 });
+      assert.deepEqual(accounting.forecastHoldoutWindow, { startMonth: 19, endMonth: 24 });
+      assert.equal(accounting.selectedAlpha, 0.7);
+      assert.equal(accounting.retrainingHoldoutWindow.startMonth, 19);
+      assert.equal(accounting.retrainingHoldoutWindow.endMonth, 24);
+      assert.equal(accounting.retrainingClassifications.mae, 'equal');
+      assert.equal(accounting.retrainingClassifications.smape, 'improved');
+
+      for (const displayedValue of [
+        String(accounting.acceptedCount),
+        String(accounting.rejectedCount),
+        String(accounting.duplicateCount),
+        String(accounting.ledgerCount),
+        accounting.trainingRollingMae.toFixed(4),
+        accounting.forecastMae.toFixed(4),
+        accounting.forecastSmape.toFixed(4),
+        accounting.originalModelMetrics.mae.toFixed(4),
+        accounting.retrainedModelMetrics.mae.toFixed(4),
+        accounting.originalModelMetrics.smape.toFixed(4),
+        accounting.retrainedModelMetrics.smape.toFixed(4),
+      ]) {
+        assert.ok(html.includes(displayedValue), `Missing displayed result value: ${displayedValue}`);
+      }
+      assert.ok(html.includes('M01–M18'));
+      assert.ok(html.includes('M19–M24'));
+      assert.ok(html.includes('MAE EQUAL'));
+      assert.ok(html.includes('sMAPE IMPROVED'));
+    } finally {
+      await launcher.stop();
+      await rm(tempDir, { recursive: true, force: true });
+    }
+  });
+});

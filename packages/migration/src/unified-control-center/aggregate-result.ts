@@ -20,6 +20,13 @@ export interface RuntimeInfo {
   readonly isLoopbackOnly: boolean;
 }
 
+export interface MonthRange {
+  readonly startMonth: number;
+  readonly endMonth: number;
+}
+
+export type MetricClassification = 'improved' | 'equal' | 'regressed';
+
 export interface AccountingAggregate {
   readonly acceptedCount: number;
   readonly rejectedCount: number;
@@ -30,9 +37,18 @@ export interface AccountingAggregate {
   readonly rollbackAuditResult: boolean;
   readonly datasetHashPrefix: string;
   readonly modelId: string;
+  readonly modelVersion: string;
   readonly selectedAlpha: number;
+  readonly trainingRollingMae: number;
+  readonly forecastTrainingWindow: MonthRange;
+  readonly forecastHoldoutWindow: MonthRange;
   readonly forecastMae: number;
   readonly forecastSmape: number;
+  readonly originalTrainingWindow: MonthRange;
+  readonly retrainedTrainingWindow: MonthRange;
+  readonly retrainingHoldoutWindow: MonthRange;
+  readonly originalSelectedAlpha: number;
+  readonly retrainedSelectedAlpha: number;
   readonly originalModelMetrics: {
     readonly mae: number;
     readonly smape: number;
@@ -43,10 +59,41 @@ export interface AccountingAggregate {
   };
   readonly metricDeltas: {
     readonly maeDelta: number;
+    readonly maePercentageDelta: number;
     readonly smapeDelta: number;
+    readonly smapePercentageDelta: number;
   };
   readonly retrainingClassification: 'improved' | 'equal' | 'regressed';
+  readonly retrainingClassifications: {
+    readonly mae: MetricClassification;
+    readonly smape: MetricClassification;
+  };
   readonly completionPercentage: number;
+}
+
+export interface DemoProductArea {
+  readonly id: 'accounting' | 'gallery' | 'housekeeping' | 'mission' | 'kids';
+  readonly name: string;
+  readonly scopeLabel: string;
+  readonly completedCount: number;
+  readonly approvedCount: number;
+  readonly percentage: number;
+  readonly approvedItems: readonly string[];
+  readonly highlight: string;
+}
+
+export interface DemoDataBoundary {
+  readonly label: string;
+  readonly accuracyNote: string;
+  readonly householdPerformanceNote: string;
+}
+
+export interface DemoShowcase {
+  readonly title: string;
+  readonly scopeLabel: string;
+  readonly productAreas: readonly DemoProductArea[];
+  readonly deferredScopeNote: string;
+  readonly dataBoundary: DemoDataBoundary;
 }
 
 export interface GalleryPreviewAggregate {
@@ -127,6 +174,7 @@ export interface UnifiedControlCenterResult {
   readonly project: ProjectInfo;
   readonly runtime: RuntimeInfo;
   readonly readiness: MigrationReadinessSummary;
+  readonly showcase: DemoShowcase;
   readonly accounting: AccountingAggregate;
   readonly galleryPreview: GalleryPreviewAggregate;
   readonly galleryImport: GalleryImportAggregate;
@@ -171,9 +219,18 @@ export function computeUnifiedControlCenterResult(input: {
     rollbackAuditResult: outcomeLabData.actualResult.rollbackAuditVisible,
     datasetHashPrefix: outcomeLabData.datasetHash.slice(0, 12),
     modelId: outcomeLabData.forecastModel.modelId,
+    modelVersion: outcomeLabData.forecastModel.modelVersion,
     selectedAlpha: outcomeLabData.forecastModel.selectedAlpha,
+    trainingRollingMae: outcomeLabData.forecastModel.trainingRollingMae,
+    forecastTrainingWindow: outcomeLabData.forecastModel.trainingRange,
+    forecastHoldoutWindow: outcomeLabData.forecastEvaluation.evaluationRange,
     forecastMae: outcomeLabData.forecastEvaluation.mae,
     forecastSmape: outcomeLabData.forecastEvaluation.smape,
+    originalTrainingWindow: outcomeLabData.retrainingComparison.originalModel.trainingRange,
+    retrainedTrainingWindow: outcomeLabData.retrainingComparison.retrainedModel.trainingRange,
+    retrainingHoldoutWindow: outcomeLabData.retrainingComparison.finalHoldoutRange,
+    originalSelectedAlpha: outcomeLabData.retrainingComparison.originalModel.selectedAlpha,
+    retrainedSelectedAlpha: outcomeLabData.retrainingComparison.retrainedModel.selectedAlpha,
     originalModelMetrics: {
       mae: outcomeLabData.retrainingComparison.originalEvaluation.mae,
       smape: outcomeLabData.retrainingComparison.originalEvaluation.smape,
@@ -184,10 +241,104 @@ export function computeUnifiedControlCenterResult(input: {
     },
     metricDeltas: {
       maeDelta: outcomeLabData.retrainingComparison.mae.absoluteDelta,
+      maePercentageDelta: outcomeLabData.retrainingComparison.mae.percentageDelta,
       smapeDelta: outcomeLabData.retrainingComparison.smape.absoluteDelta,
+      smapePercentageDelta: outcomeLabData.retrainingComparison.smape.percentageDelta,
     },
     retrainingClassification: outcomeLabData.retrainingComparison.mae.classification,
+    retrainingClassifications: {
+      mae: outcomeLabData.retrainingComparison.mae.classification,
+      smape: outcomeLabData.retrainingComparison.smape.classification,
+    },
     completionPercentage: outcomeLabData.completion.percentage,
+  };
+
+  const showcase: DemoShowcase = {
+    title: 'FAMILY-PLATFORM2 MIGRATION SHOWCASE',
+    scopeLabel: 'APPROVED / SAFE SHOWCASE SCOPE',
+    productAreas: [
+      {
+        id: 'accounting',
+        name: 'Accounting',
+        scopeLabel: 'Accounting Operational',
+        completedCount: 5,
+        approvedCount: 5,
+        percentage: 100,
+        approvedItems: [
+          'Transaction CRUD',
+          'Backup/import capability',
+          'Statement CSV/XLSX import',
+          'XLSX export',
+          'Monthly dashboard',
+        ],
+        highlight: 'Operational finance workflow',
+      },
+      {
+        id: 'gallery',
+        name: 'Gallery',
+        scopeLabel: 'Gallery Safe Scope',
+        completedCount: 6,
+        approvedCount: 6,
+        percentage: 100,
+        approvedItems: [
+          'Import',
+          'Grid/viewer',
+          'Albums',
+          'ZIP export',
+          'On This Day',
+          'Annual Review',
+        ],
+        highlight: 'Photo organization + memory rediscovery',
+      },
+      {
+        id: 'housekeeping',
+        name: 'Housekeeping',
+        scopeLabel: 'Housekeeping Safe Scope',
+        completedCount: 6,
+        approvedCount: 6,
+        percentage: 100,
+        approvedItems: [
+          'CRUD',
+          'Settings',
+          'Bonus',
+          'Daily Stats',
+          'Reports',
+          'XLSX export',
+        ],
+        highlight: 'Records + statistics + reports + XLSX',
+      },
+      {
+        id: 'mission',
+        name: 'Mission',
+        scopeLabel: 'Mission Safe Scope',
+        completedCount: 3,
+        approvedCount: 3,
+        percentage: 100,
+        approvedItems: [
+          'Checklist',
+          'Session/config workflow',
+          'Printable PDF',
+        ],
+        highlight: 'Checklist/config + printable output',
+      },
+      {
+        id: 'kids',
+        name: 'Kids',
+        scopeLabel: 'Kids Safe Scope',
+        completedCount: 11,
+        approvedCount: 11,
+        percentage: 100,
+        approvedItems: ['11 canonical approved session-only games'],
+        highlight: '11 safe session-only migrated games',
+      },
+    ],
+    deferredScopeNote:
+      'Privacy-, child-data-, and AI-redesign features are excluded from this approved migration scope. Housekeeping OCR remains SERVER_SIDE_AI_REDESIGN_REQUIRED.',
+    dataBoundary: {
+      label: 'Synthetic Evaluation',
+      accuracyNote: 'Not Production Accuracy',
+      householdPerformanceNote: 'Not Real Household Performance',
+    },
   };
 
   // 2. Gallery Preview Aggregate
@@ -422,6 +573,7 @@ export function computeUnifiedControlCenterResult(input: {
       isLoopbackOnly,
     },
     readiness,
+    showcase,
     accounting,
     galleryPreview,
     galleryImport,

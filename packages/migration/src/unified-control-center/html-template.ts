@@ -9,8 +9,23 @@ function escapeHtml(str: string): string {
     .replace(/'/g, '&#39;');
 }
 
+function formatMonthRange(range: { readonly startMonth: number; readonly endMonth: number }): string {
+  const formatMonth = (month: number) => `M${String(month).padStart(2, '0')}`;
+  return `${formatMonth(range.startMonth)}–${formatMonth(range.endMonth)}`;
+}
+
+function classificationColor(classification: string): string {
+  if (classification === 'improved') return 'var(--accent-green)';
+  if (classification === 'regressed') return 'var(--accent-red)';
+  return 'var(--accent-amber)';
+}
+
+function classificationLabel(classification: string): string {
+  return classification.toUpperCase();
+}
+
 export function renderUnifiedControlCenterHtml(data: UnifiedControlCenterResult): string {
-  const { project, runtime, readiness, accounting, galleryPreview, galleryImport, capabilities, completion, links } = data;
+  const { project, runtime, readiness, showcase, accounting, galleryPreview, galleryImport, capabilities, completion, links } = data;
 
   const implementedPct = completion.implementedScopeCompletion.percentage.toFixed(1);
   const roadmapPct = completion.declaredRoadmapCompletion.percentage.toFixed(1);
@@ -79,6 +94,13 @@ export function renderUnifiedControlCenterHtml(data: UnifiedControlCenterResult)
       letter-spacing: 0.05em;
       margin-bottom: 0.5rem;
     }
+    .showcase-kicker {
+      color: var(--accent-blue);
+      font-size: 0.85rem;
+      font-weight: 700;
+      letter-spacing: 0.12em;
+      margin-bottom: 0.35rem;
+    }
     h1 {
       color: var(--text-heading);
       font-size: 2rem;
@@ -87,6 +109,93 @@ export function renderUnifiedControlCenterHtml(data: UnifiedControlCenterResult)
     .subtitle {
       color: var(--text-secondary);
       font-size: 1rem;
+    }
+    .showcase-header {
+      display: flex;
+      align-items: flex-start;
+      justify-content: space-between;
+      flex-wrap: wrap;
+      gap: 1rem;
+    }
+    .scope-total-badge {
+      display: inline-block;
+      background: rgba(63, 185, 80, 0.15);
+      color: var(--accent-green);
+      border: 1px solid var(--accent-green);
+      border-radius: 6px;
+      padding: 0.45rem 0.7rem;
+      font-size: 0.8rem;
+      font-weight: 700;
+      letter-spacing: 0.04em;
+      text-transform: uppercase;
+    }
+    .scope-card {
+      display: flex;
+      flex-direction: column;
+      min-width: 0;
+    }
+    .scope-card h3 {
+      margin-bottom: 0.15rem;
+    }
+    .scope-counts {
+      display: flex;
+      align-items: baseline;
+      justify-content: space-between;
+      gap: 0.75rem;
+      margin: 0.4rem 0;
+    }
+    .scope-count {
+      color: var(--text-heading);
+      font-size: 1.45rem;
+      font-weight: 700;
+    }
+    .scope-percent {
+      color: var(--accent-green);
+      font-size: 1.1rem;
+      font-weight: 700;
+    }
+    .scope-status {
+      color: var(--accent-green);
+      font-size: 0.72rem;
+      font-weight: 700;
+      letter-spacing: 0.04em;
+      margin-bottom: 0.75rem;
+    }
+    .scope-list {
+      color: var(--text-secondary);
+      font-size: 0.82rem;
+      line-height: 1.45;
+      list-style: none;
+      margin: 0 0 0.85rem;
+    }
+    .scope-list li::before {
+      color: var(--accent-green);
+      content: '✓';
+      margin-right: 0.4rem;
+    }
+    .scope-highlight {
+      border-top: 1px solid var(--border-color);
+      color: var(--text-primary);
+      font-size: 0.88rem;
+      margin-top: auto;
+      padding-top: 0.75rem;
+    }
+    .scope-note {
+      background: rgba(210, 153, 34, 0.1);
+      border-left: 3px solid var(--accent-amber);
+      border-radius: 4px;
+      color: var(--text-primary);
+      font-size: 0.88rem;
+      margin-top: 1.25rem;
+      padding: 0.8rem;
+    }
+    .section-kicker {
+      color: var(--accent-blue);
+      font-size: 0.78rem;
+      font-weight: 700;
+      letter-spacing: 0.08em;
+      margin: -0.75rem 0 1rem;
+      text-transform: uppercase;
     }
     section {
       background-color: var(--bg-secondary);
@@ -291,6 +400,49 @@ export function renderUnifiedControlCenterHtml(data: UnifiedControlCenterResult)
       font-size: 0.875rem;
       color: var(--text-primary);
     }
+    .data-boundary {
+      border-color: rgba(210, 153, 34, 0.55);
+      background-color: rgba(210, 153, 34, 0.1);
+    }
+    .boundary-label {
+      color: var(--accent-amber);
+      font-size: 1.05rem;
+      font-weight: 800;
+      letter-spacing: 0.08em;
+      margin-bottom: 0.5rem;
+      text-transform: uppercase;
+    }
+    .boundary-warning {
+      color: var(--text-heading);
+      font-size: 1rem;
+      font-weight: 700;
+      margin-bottom: 0.35rem;
+      text-transform: uppercase;
+    }
+    .table-scroll {
+      max-width: 100%;
+      overflow-x: auto;
+    }
+    td, th, code {
+      overflow-wrap: anywhere;
+    }
+    .result-table {
+      min-width: 600px;
+    }
+    .classification-badge {
+      border: 1px solid currentColor;
+      border-radius: 4px;
+      display: inline-block;
+      font-size: 0.75rem;
+      font-weight: 700;
+      padding: 0.2rem 0.4rem;
+    }
+    @media (max-width: 600px) {
+      body { padding: 1rem; }
+      section { padding: 1rem; }
+      h1 { font-size: 1.65rem; }
+      .metric-value { font-size: 1.55rem; }
+    }
   </style>
 </head>
 <body>
@@ -298,11 +450,42 @@ export function renderUnifiedControlCenterHtml(data: UnifiedControlCenterResult)
     <div>
       <span class="badge-synthetic">Synthetic Evaluation</span>
     </div>
+    <p class="showcase-kicker">${escapeHtml(showcase.title)}</p>
     <h1>${escapeHtml(project.projectName)} Unified Control Center</h1>
-    <p class="subtitle">Aggregate status, validation metrics, and readiness decision surface across Accounting and Gallery domains.</p>
+    <p class="subtitle">Approved-scope product completion and current migration, prediction, and retraining results.</p>
   </header>
 
   <main>
+    <!-- FP2-B064: Approved product scope showcase -->
+    <section id="approved-scope" aria-label="Approved Safe Showcase Scope">
+      <div class="showcase-header">
+        <div>
+          <h2>${escapeHtml(showcase.title)}</h2>
+          <p class="section-kicker">${escapeHtml(showcase.scopeLabel)}</p>
+        </div>
+        <span class="scope-total-badge">100% OF APPROVED SCOPE</span>
+      </div>
+      <p class="subtitle">Current migrated product areas are complete within the approved safe showcase scope below. This is not total legacy-system completion.</p>
+      <div class="grid-3" style="margin-top: 1.25rem;">
+        ${showcase.productAreas.map(area => `
+          <article class="card scope-card" aria-label="${escapeHtml(area.name)} approved scope">
+            <h3>${escapeHtml(area.name)}</h3>
+            <p class="metric-label">${escapeHtml(area.scopeLabel)}</p>
+            <div class="scope-counts">
+              <span class="scope-count">${area.completedCount} / ${area.approvedCount}</span>
+              <span class="scope-percent">${area.percentage.toFixed(0)}%</span>
+            </div>
+            <p class="scope-status">${escapeHtml(showcase.scopeLabel)}</p>
+            <ul class="scope-list">
+              ${area.approvedItems.map(item => `<li>${escapeHtml(item)}</li>`).join('')}
+            </ul>
+            <p class="scope-highlight"><strong>Highlight:</strong> ${escapeHtml(area.highlight)}</p>
+          </article>
+        `).join('')}
+      </div>
+      <p class="scope-note"><strong>Deferred scope:</strong> ${escapeHtml(showcase.deferredScopeNote)}</p>
+    </section>
+
     <!-- 0. Unified Migration Readiness Decision Panel -->
     <section id="readiness-panel" aria-label="Migration Readiness Decision Panel">
       <div class="decision-header">
@@ -355,9 +538,9 @@ export function renderUnifiedControlCenterHtml(data: UnifiedControlCenterResult)
           <p class="subtitle">${completion.implementedScopeCompletion.completedChecks} / ${completion.implementedScopeCompletion.totalChecks} automated checks passed across active capabilities.</p>
         </div>
         <div class="card">
-          <span class="metric-label">Declared-Roadmap Completion</span>
+          <span class="metric-label">Declared-Roadmap View</span>
           <div class="metric-value" style="color: var(--accent-amber);">${roadmapPct}%</div>
-          <p class="subtitle">${completion.declaredRoadmapCompletion.completeCapabilitiesCount} of ${completion.declaredRoadmapCompletion.totalCapabilitiesCount} total roadmap capabilities complete.</p>
+          <p class="subtitle">${completion.declaredRoadmapCompletion.completeCapabilitiesCount} of ${completion.declaredRoadmapCompletion.totalCapabilitiesCount} total roadmap capabilities complete. Not the approved showcase scope.</p>
         </div>
       </div>
     </section>
@@ -365,11 +548,12 @@ export function renderUnifiedControlCenterHtml(data: UnifiedControlCenterResult)
     <!-- 2. Accounting Outcomes -->
     <section id="accounting-outcomes">
       <h2>2. Accounting Outcomes</h2>
+      <p class="section-kicker">Migration Result · fresh current run</p>
       <div class="grid-3">
         <div class="card">
-          <span class="metric-label">Accepted Transactions</span>
+          <span class="metric-label">Accepted Records</span>
           <div class="metric-value">${accounting.acceptedCount}</div>
-          <p class="subtitle">Rejected: ${accounting.rejectedCount} | Duplicate: ${accounting.duplicateCount}</p>
+          <p class="subtitle">Rejected: ${accounting.rejectedCount} | Duplicates: ${accounting.duplicateCount}</p>
         </div>
         <div class="card">
           <span class="metric-label">Committed Ledger Rows</span>
@@ -387,21 +571,39 @@ export function renderUnifiedControlCenterHtml(data: UnifiedControlCenterResult)
     <!-- 3. Accounting Forecast -->
     <section id="accounting-forecast">
       <h2>3. Accounting Forecast</h2>
+      <p class="section-kicker">Prediction Result · fresh current run</p>
       <div class="grid-3">
         <div class="card">
           <span class="metric-label">Selected Alpha</span>
           <div class="metric-value">${accounting.selectedAlpha.toFixed(2)}</div>
-          <p class="subtitle">Model: ${escapeHtml(accounting.modelId)}</p>
+          <p class="subtitle">Model: ${escapeHtml(accounting.modelId)} v${escapeHtml(accounting.modelVersion)}</p>
         </div>
         <div class="card">
-          <span class="metric-label">Forecast MAE</span>
-          <div class="metric-value">$${accounting.forecastMae.toFixed(2)}</div>
+          <span class="metric-label">Training Window</span>
+          <div class="metric-value">${formatMonthRange(accounting.forecastTrainingWindow)}</div>
+          <p class="subtitle">${accounting.forecastTrainingWindow.endMonth - accounting.forecastTrainingWindow.startMonth + 1} months · rolling MAE ${accounting.trainingRollingMae.toFixed(4)}</p>
+        </div>
+        <div class="card">
+          <span class="metric-label">Holdout Window</span>
+          <div class="metric-value">${formatMonthRange(accounting.forecastHoldoutWindow)}</div>
+          <p class="subtitle">${accounting.forecastHoldoutWindow.endMonth - accounting.forecastHoldoutWindow.startMonth + 1} months</p>
+        </div>
+      </div>
+      <div class="grid-3" style="margin-top: 1.25rem;">
+        <div class="card">
+          <span class="metric-label">Holdout MAE</span>
+          <div class="metric-value">$${accounting.forecastMae.toFixed(4)}</div>
           <p class="subtitle">Mean Absolute Error</p>
         </div>
         <div class="card">
-          <span class="metric-label">Forecast sMAPE</span>
-          <div class="metric-value">${accounting.forecastSmape.toFixed(2)}%</div>
+          <span class="metric-label">Holdout sMAPE</span>
+          <div class="metric-value">${accounting.forecastSmape.toFixed(4)}%</div>
           <p class="subtitle">Symmetric Mean Abs Pct Error</p>
+        </div>
+        <div class="card">
+          <span class="metric-label">Training Rolling MAE</span>
+          <div class="metric-value">${accounting.trainingRollingMae.toFixed(4)}</div>
+          <p class="subtitle">Training metric on ${formatMonthRange(accounting.forecastTrainingWindow)}</p>
         </div>
       </div>
     </section>
@@ -409,22 +611,52 @@ export function renderUnifiedControlCenterHtml(data: UnifiedControlCenterResult)
     <!-- 4. Accounting Retraining -->
     <section id="accounting-retraining">
       <h2>4. Accounting Retraining Comparison</h2>
+      <p class="section-kicker">Retraining Result · original vs retrained on common holdout</p>
       <div class="grid-3">
         <div class="card">
-          <span class="metric-label">Original Model (12 Mo)</span>
-          <div class="metric-value">$${accounting.originalModelMetrics.mae.toFixed(2)}</div>
-          <p class="subtitle">sMAPE: ${accounting.originalModelMetrics.smape.toFixed(2)}%</p>
+          <span class="metric-label">Original Training Window</span>
+          <div class="metric-value">${formatMonthRange(accounting.originalTrainingWindow)}</div>
+          <p class="subtitle">Original model · alpha ${accounting.originalSelectedAlpha.toFixed(2)}</p>
         </div>
         <div class="card">
-          <span class="metric-label">Retrained Model (18 Mo)</span>
-          <div class="metric-value">$${accounting.retrainedModelMetrics.mae.toFixed(2)}</div>
-          <p class="subtitle">sMAPE: ${accounting.retrainedModelMetrics.smape.toFixed(2)}%</p>
+          <span class="metric-label">Retrained Training Window</span>
+          <div class="metric-value">${formatMonthRange(accounting.retrainedTrainingWindow)}</div>
+          <p class="subtitle">Retrained model · alpha ${accounting.retrainedSelectedAlpha.toFixed(2)} · holdout ${formatMonthRange(accounting.retrainingHoldoutWindow)}</p>
         </div>
         <div class="card">
-          <span class="metric-label">Retraining Classification</span>
-          <div class="metric-value" style="color: var(--accent-green); font-size: 1.4rem; text-transform: uppercase;">${escapeHtml(accounting.retrainingClassification)}</div>
-          <p class="subtitle">MAE Delta: $${accounting.metricDeltas.maeDelta.toFixed(2)}</p>
+          <span class="metric-label">Interpretation</span>
+          <div class="metric-value" style="color: ${classificationColor(accounting.retrainingClassifications.mae)}; font-size: 1.25rem; text-transform: uppercase;">MAE ${classificationLabel(accounting.retrainingClassifications.mae)}</div>
+          <p class="subtitle">sMAPE ${classificationLabel(accounting.retrainingClassifications.smape)}</p>
         </div>
+      </div>
+      <div class="table-scroll">
+        <table class="result-table" aria-label="Original versus retrained holdout results">
+          <thead>
+            <tr>
+              <th>Metric</th>
+              <th>Original</th>
+              <th>Retrained</th>
+              <th>Delta</th>
+              <th>Interpretation</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td><strong>MAE</strong></td>
+              <td>$${accounting.originalModelMetrics.mae.toFixed(4)}</td>
+              <td>$${accounting.retrainedModelMetrics.mae.toFixed(4)}</td>
+              <td>${accounting.metricDeltas.maeDelta.toFixed(4)} (${accounting.metricDeltas.maePercentageDelta.toFixed(4)}%)</td>
+              <td><span class="classification-badge" style="color: ${classificationColor(accounting.retrainingClassifications.mae)};">${classificationLabel(accounting.retrainingClassifications.mae)}</span></td>
+            </tr>
+            <tr>
+              <td><strong>sMAPE</strong></td>
+              <td>${accounting.originalModelMetrics.smape.toFixed(4)}%</td>
+              <td>${accounting.retrainedModelMetrics.smape.toFixed(4)}%</td>
+              <td>${accounting.metricDeltas.smapeDelta.toFixed(4)} pts (${accounting.metricDeltas.smapePercentageDelta.toFixed(4)}%)</td>
+              <td><span class="classification-badge" style="color: ${classificationColor(accounting.retrainingClassifications.smape)};">${classificationLabel(accounting.retrainingClassifications.smape)}</span></td>
+            </tr>
+          </tbody>
+        </table>
       </div>
     </section>
 
@@ -508,32 +740,34 @@ export function renderUnifiedControlCenterHtml(data: UnifiedControlCenterResult)
     <!-- 9. Capability Completion Matrix -->
     <section id="capability-matrix">
       <h2>9. Capability Completion Matrix</h2>
-      <table>
-        <thead>
-          <tr>
-            <th>Capability ID</th>
-            <th>Title</th>
-            <th>Status</th>
-            <th>Checks (Passed / Total)</th>
-            <th>Derived %</th>
-            <th>Details</th>
-            <th>Route</th>
-          </tr>
-        </thead>
-        <tbody>
-          ${capabilities.map(c => `
+      <div class="table-scroll">
+        <table>
+          <thead>
             <tr>
-              <td><code>${escapeHtml(c.id)}</code></td>
-              <td><strong>${escapeHtml(c.title)}</strong></td>
-              <td><span class="status-badge status-${escapeHtml(c.status)}">${escapeHtml(c.status)}</span></td>
-              <td>${c.completedChecks} / ${c.totalChecks}</td>
-              <td>${c.derivedPercentage.toFixed(0)}%</td>
-              <td>${escapeHtml(c.reason)}</td>
-              <td>${c.route ? `<a href="${escapeHtml(c.route)}" class="nav-link" style="padding: 0.2rem 0.5rem; font-size: 0.8rem;">View</a>` : '-'}</td>
+              <th>Capability ID</th>
+              <th>Title</th>
+              <th>Status</th>
+              <th>Checks (Passed / Total)</th>
+              <th>Derived %</th>
+              <th>Details</th>
+              <th>Route</th>
             </tr>
-          `).join('')}
-        </tbody>
-      </table>
+          </thead>
+          <tbody>
+            ${capabilities.map(c => `
+              <tr>
+                <td><code>${escapeHtml(c.id)}</code></td>
+                <td><strong>${escapeHtml(c.title)}</strong></td>
+                <td><span class="status-badge status-${escapeHtml(c.status)}">${escapeHtml(c.status)}</span></td>
+                <td>${c.completedChecks} / ${c.totalChecks}</td>
+                <td>${c.derivedPercentage.toFixed(0)}%</td>
+                <td>${escapeHtml(c.reason)}</td>
+                <td>${c.route ? `<a href="${escapeHtml(c.route)}" class="nav-link" style="padding: 0.2rem 0.5rem; font-size: 0.8rem;">View</a>` : '-'}</td>
+              </tr>
+            `).join('')}
+          </tbody>
+        </table>
+      </div>
     </section>
 
     <!-- 10. Not Yet Implemented -->
@@ -571,7 +805,10 @@ export function renderUnifiedControlCenterHtml(data: UnifiedControlCenterResult)
     <!-- 12. Synthetic Data and Privacy Notice -->
     <section id="privacy-notice">
       <h2>12. Synthetic Data & Privacy Notice</h2>
-      <div class="privacy-notice">
+      <div class="privacy-notice data-boundary">
+        <p class="boundary-label">${escapeHtml(showcase.dataBoundary.label)}</p>
+        <p class="boundary-warning">${escapeHtml(showcase.dataBoundary.accuracyNote)}</p>
+        <p class="boundary-warning">${escapeHtml(showcase.dataBoundary.householdPerformanceNote)}</p>
         <p><strong>Notice:</strong> This Unified Control Center operates strictly on synthetic local data generated via deterministic seeds. No real financial credentials, personal photos, face descriptors, GPS coordinates, or private user identifiers are accessed, stored, or processed.</p>
         <p style="margin-top: 0.5rem; color: var(--text-secondary);">Node Runtime Version: ${escapeHtml(runtime.requiredNodeMajor)} | Listener: ${escapeHtml(runtime.listenerHost)} | Loopback Only: ${runtime.isLoopbackOnly ? 'YES' : 'NO'}</p>
       </div>
