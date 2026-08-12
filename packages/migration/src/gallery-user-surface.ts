@@ -23,23 +23,38 @@ import {
   SqliteGalleryContentStorage,
 } from './gallery-migration/storage.js';
 import { createGalleryZipArchive } from './gallery-zip-export.js';
+import {
+  deriveGalleryMemories,
+  formatGalleryMemoryDate,
+  type GalleryMemory,
+  type GalleryMemoriesProjection,
+  type GalleryMemoryMedia,
+} from './gallery-memories.js';
 
 export const GALLERY_USER_SURFACE_PATH = '/gallery';
 export const GALLERY_PREVIEW_PATH = `${GALLERY_USER_SURFACE_PATH}/preview`;
 export const GALLERY_COMMIT_PATH = `${GALLERY_USER_SURFACE_PATH}/commit`;
 export const GALLERY_ALBUMS_PATH = `${GALLERY_USER_SURFACE_PATH}/albums`;
 export const GALLERY_EXPORT_PATH = `${GALLERY_USER_SURFACE_PATH}/export`;
+export const GALLERY_MEMORIES_PATH = `${GALLERY_USER_SURFACE_PATH}/memories`;
 
 const GALLERY_MEDIA_PATH_PREFIX = `${GALLERY_USER_SURFACE_PATH}/media/`;
 const GALLERY_ALBUM_PATH_PREFIX = `${GALLERY_ALBUMS_PATH}/`;
+const GALLERY_MEMORY_PATH_PREFIX = `${GALLERY_MEMORIES_PATH}/`;
 const MAX_IMPORT_BODY_BYTES = 2 * 1024 * 1024;
 const MAX_MEDIA_ID_LENGTH = 256;
 const MAX_EXPORT_MEDIA_COUNT = 100;
+const MAX_MEMORY_KEY_LENGTH = 128;
 
 interface GalleryPreviewSession {
   readonly backup: unknown;
   readonly preview: GalleryMigrationPreviewResult;
 }
+
+type GalleryMemoryPageState =
+  | { readonly status: 'available'; readonly projection: GalleryMemoriesProjection; readonly memory?: GalleryMemory }
+  | { readonly status: 'empty'; readonly projection: GalleryMemoriesProjection; readonly requestedYear?: number }
+  | { readonly status: 'error'; readonly message: string };
 
 type GalleryPageState =
   | {
@@ -248,6 +263,22 @@ const safeAlbumIdFromPath = (rawId: string): string | undefined => {
   }
 };
 
+const safeMemoryKeyFromPath = (rawKey: string): string | undefined => {
+  try {
+    const memoryKey = decodeURIComponent(rawKey);
+    if (
+      memoryKey.length === 0
+      || memoryKey.length > MAX_MEMORY_KEY_LENGTH
+      || !/^(?:on-this-day|year)-\d{1,6}$/.test(memoryKey)
+    ) {
+      return undefined;
+    }
+    return memoryKey;
+  } catch {
+    return undefined;
+  }
+};
+
 const listCanonicalMedia = (databaseFilePath: string): GalleryCommittedMediaRecord[] => {
   if (!fs.existsSync(databaseFilePath)) return [];
   const repository = new SqliteGalleryImportRepository(databaseFilePath);
@@ -363,6 +394,128 @@ ${media.map(item => {
         </article>`;
 }).join('\n')}
       </div>`;
+};
+
+const MEMORY_MONTH_LABELS = [
+  'January',
+  'February',
+  'March',
+  'April',
+  'May',
+  'June',
+  'July',
+  'August',
+  'September',
+  'October',
+  'November',
+  'December',
+] as const;
+
+const renderMemoryMediaCards = (media: readonly GalleryMemoryMedia[]): string => {
+  if (media.length === 0) {
+    return '<p class="empty-state" data-testid="gallery-memory-media-empty">This memory has no media.</p>';
+  }
+
+  return `<div class="memory-media-grid" data-testid="gallery-memory-media-grid">
+${media.map(item => `        <article class="memory-media-card" data-testid="gallery-memory-media-card" data-media-id="${escapeHtml(item.mediaId)}">
+          <a class="memory-media-link" href="${escapeHtml(mediaPagePath(item.mediaId))}">
+            <img src="${escapeHtml(mediaContentPath(item.mediaId))}" alt="${escapeHtml(item.displayName)}" loading="lazy">
+            <span class="memory-media-copy"><strong>${escapeHtml(item.displayName)}</strong><span>${escapeHtml(formatGalleryMemoryDate(item.sourceCreatedAt))}</span></span>
+          </a>
+        </article>`).join('\n')}
+      </div>`;
+};
+
+const renderMemoryIndex = (projection: GalleryMemoriesProjection): string => {
+  const hasDatedMedia = projection.yearReviews.length > 0;
+  return `${!hasDatedMedia ? '<p class="empty-state" data-testid="gallery-memories-empty">No dated canonical Gallery media is available for Memories yet.</p>' : ''}
+      <section class="panel" aria-labelledby="gallery-memories-on-this-day-title" data-testid="gallery-memories-on-this-day">
+        <div class="section-heading"><div><p class="eyebrow">DATE-DERIVED MEMORY</p><h2 id="gallery-memories-on-this-day-title">On This Day · 今天多年前</h2><p class="record-meta">${escapeHtml(projection.effectiveDate)} · matching legacy date-taken memories</p></div><span class="count-badge" data-testid="gallery-memories-on-this-day-count">${projection.onThisDay.length} ${projection.onThisDay.length === 1 ? 'memory' : 'memories'}</span></div>
+        ${projection.onThisDay.length === 0
+    ? '<p class="empty-state" data-testid="gallery-memories-on-this-day-empty">今天沒有多年前的回憶</p>'
+    : `<div class="memory-grid" data-testid="gallery-memory-grid">${projection.onThisDay.map(memory => `<a class="memory-card" href="${escapeHtml(`${GALLERY_MEMORIES_PATH}/${encodeURIComponent(memory.key)}`)}" data-testid="gallery-memory-card" data-memory-type="on-this-day" data-memory-key="${escapeHtml(memory.key)}"><span class="memory-card-icon" aria-hidden="true">📅</span><span class="memory-card-copy"><strong>${escapeHtml(memory.title)}</strong><span>${escapeHtml(memory.description)}</span><span>${memory.media.length} media item${memory.media.length === 1 ? '' : 's'}</span></span></a>`).join('\n')}</div>`}
+      </section>
+      <section class="panel" aria-labelledby="gallery-memories-annual-title" data-testid="gallery-memories-annual">
+        <div class="section-heading"><div><p class="eyebrow">ANNUAL SUMMARY</p><h2 id="gallery-memories-annual-title">年度回顧 · Annual Reviews</h2><p class="record-meta">Derived from the canonical media date field; no Memory records are stored.</p></div><span class="count-badge" data-testid="gallery-memories-year-count">${projection.yearReviews.length} year${projection.yearReviews.length === 1 ? '' : 's'}</span></div>
+        ${projection.yearReviews.length === 0
+    ? '<p class="empty-state" data-testid="gallery-memories-year-empty">還沒有足夠的相片建立年度回顧</p>'
+    : `<div class="memory-grid" data-testid="gallery-year-memory-grid">${projection.yearReviews.map(memory => `<a class="memory-card" href="${escapeHtml(`${GALLERY_MEMORIES_PATH}/${encodeURIComponent(memory.key)}`)}" data-testid="gallery-year-memory-card" data-memory-type="year-review" data-memory-key="${escapeHtml(memory.key)}"><span class="memory-card-icon annual" aria-hidden="true">🎉</span><span class="memory-card-copy"><strong>${escapeHtml(memory.title)}</strong><span>${escapeHtml(memory.description)}</span><span>${memory.summary.totalMedia} media item${memory.summary.totalMedia === 1 ? '' : 's'} · ${escapeHtml(formatGalleryMemoryDate(memory.summary.firstDate))} – ${escapeHtml(formatGalleryMemoryDate(memory.summary.lastDate))}</span></span></a>`).join('\n')}</div>`}
+      </section>`;
+};
+
+const renderMemoryDetail = (
+  memory: GalleryMemory | undefined,
+  requestedYear: number | undefined,
+): string => {
+  if (!memory) {
+    const label = requestedYear === undefined ? 'this date' : String(requestedYear);
+    return `<p class="empty-state" data-testid="${requestedYear === undefined ? 'gallery-memory-empty' : 'gallery-memory-empty-year'}">No dated canonical media was found for ${escapeHtml(label)}.</p><p class="memory-detail-links"><a href="${GALLERY_MEMORIES_PATH}">← Back to Memories</a><a href="${GALLERY_USER_SURFACE_PATH}">← Back to Gallery</a></p>`;
+  }
+
+  const annualSummary = memory.type === 'year-review'
+    ? `<div class="summary-grid" data-testid="gallery-memory-annual-summary"><div class="summary-card"><strong>Total media</strong><span>${memory.summary.totalMedia}</span></div><div class="summary-card"><strong>Date range</strong><span>${escapeHtml(formatGalleryMemoryDate(memory.summary.firstDate))} – ${escapeHtml(formatGalleryMemoryDate(memory.summary.lastDate))}</span></div><div class="summary-card"><strong>Active months</strong><span>${memory.summary.monthDistribution.length}</span></div></div><p class="record-meta" data-testid="gallery-memory-month-distribution">${memory.summary.monthDistribution.map(item => `${escapeHtml(MEMORY_MONTH_LABELS[item.month - 1] ?? 'Month')}: ${item.count}`).join(' · ')}</p>`
+    : `<p class="record-meta" data-testid="gallery-memory-date-label">${escapeHtml(memory.description)}</p>`;
+
+  return `<section class="panel memory-detail" data-testid="gallery-memory-detail" data-memory-type="${escapeHtml(memory.type)}" data-memory-key="${escapeHtml(memory.key)}">
+        <div class="section-heading"><div><p class="eyebrow">${memory.type === 'year-review' ? 'ANNUAL SUMMARY' : 'DATE-DERIVED MEMORY'}</p><h2 data-testid="gallery-memory-title">${escapeHtml(memory.title)}</h2><p class="lede">${escapeHtml(memory.description)}</p></div><span class="count-badge" data-testid="gallery-memory-count">${memory.media.length} media item${memory.media.length === 1 ? '' : 's'}</span></div>
+        ${annualSummary}
+        ${renderMemoryMediaCards(memory.media)}
+      </section>
+      <p class="memory-detail-links"><a href="${GALLERY_MEMORIES_PATH}">← Back to Memories</a><a href="${GALLERY_USER_SURFACE_PATH}">← Back to Gallery</a></p>`;
+};
+
+const renderGalleryMemoriesPage = (state: GalleryMemoryPageState): string => {
+  const title = state.status === 'available' && state.memory
+    ? state.memory.title
+    : 'Memories';
+  const body = state.status === 'error'
+    ? `<p class="error-state" data-testid="gallery-memories-error">${escapeHtml(state.message)}</p>`
+    : state.status === 'empty'
+      ? renderMemoryDetail(undefined, state.requestedYear)
+      : state.memory
+        ? renderMemoryDetail(state.memory, undefined)
+        : renderMemoryIndex(state.projection);
+
+  return `<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>${escapeHtml(title)} | Gallery</title>
+    <style>
+      :root { color-scheme: light; font-family: Inter, ui-sans-serif, system-ui, sans-serif; color: #17202a; background: #f4f7f8; }
+      * { box-sizing: border-box; }
+      body { margin: 0; min-width: 320px; background: linear-gradient(145deg, #f4f7f8 0%, #eaf4f4 100%); }
+      main { width: min(1160px, calc(100% - 32px)); margin: 0 auto; padding: 32px 0 56px; }
+      h1, h2, p { margin-top: 0; } h1 { margin-bottom: 8px; font-size: clamp(1.9rem, 4vw, 3rem); } h2 { margin-bottom: 6px; font-size: 1.25rem; }
+      .app-header, .section-heading { display: flex; align-items: flex-start; justify-content: space-between; gap: 16px; }
+      .header-links, .memory-detail-links { display: flex; flex-wrap: wrap; gap: 14px; }
+      a { color: #18556a; font-weight: 750; text-decoration: none; } a:hover, a:focus-visible { text-decoration: underline; }
+      .lede, .record-meta { color: #52606d; } .lede { max-width: 740px; line-height: 1.55; }
+      .eyebrow { margin-bottom: 6px; color: #327e82; font-size: .76rem; font-weight: 850; letter-spacing: .12em; }
+      .panel { margin-top: 18px; padding: 22px; border: 1px solid #d7e0e5; border-radius: 16px; background: rgba(255, 255, 255, .94); box-shadow: 0 8px 24px rgb(28 48 64 / 6%); }
+      .count-badge { display: inline-block; padding: 7px 10px; border-radius: 999px; background: #edf6f4; color: #22666a; font-size: .82rem; font-weight: 750; white-space: nowrap; }
+      .memory-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(230px, 1fr)); gap: 12px; margin-top: 18px; }
+      .memory-card { display: flex; align-items: flex-start; gap: 12px; min-width: 0; padding: 16px; border: 1px solid #d7e0e5; border-radius: 14px; color: inherit; background: #fff; box-shadow: 0 5px 16px rgb(28 48 64 / 5%); text-decoration: none; }
+      .memory-card:hover, .memory-card:focus-visible { border-color: #4d9b9b; box-shadow: 0 8px 20px rgb(28 48 64 / 11%); text-decoration: none; transform: translateY(-1px); }
+      .memory-card-icon { display: grid; flex: 0 0 38px; place-items: center; width: 38px; height: 38px; border-radius: 11px; background: #e8f2ff; font-size: 1.25rem; } .memory-card-icon.annual { background: #fff2df; }
+      .memory-card-copy { display: grid; min-width: 0; gap: 4px; } .memory-card-copy strong { overflow-wrap: anywhere; } .memory-card-copy span { color: #52606d; font-size: .84rem; overflow-wrap: anywhere; }
+      .memory-media-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(190px, 1fr)); gap: 14px; margin-top: 18px; }
+      .memory-media-card { min-width: 0; overflow: hidden; border: 1px solid #d7e0e5; border-radius: 14px; background: #fff; box-shadow: 0 5px 16px rgb(28 48 64 / 5%); }
+      .memory-media-link { display: block; color: inherit; } .memory-media-link img { display: block; width: 100%; aspect-ratio: 4 / 3; object-fit: cover; background: #eaf1f2; } .memory-media-copy { display: grid; gap: 4px; padding: 10px 12px 12px; } .memory-media-copy span { color: #52606d; font-size: .82rem; }
+      .summary-grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 12px; margin-top: 16px; } .summary-card { min-width: 0; padding: 12px; border-radius: 10px; background: #f0f5f6; } .summary-card strong, .summary-card span { display: block; } .summary-card strong { margin-bottom: 5px; color: #52606d; font-size: .78rem; text-transform: uppercase; letter-spacing: .04em; } .summary-card span { overflow-wrap: anywhere; }
+      .empty-state, .error-state { margin: 0; padding: 16px; border-radius: 10px; } .empty-state { background: #f0f5f6; color: #52606d; } .error-state { background: #fff4f4; color: #8a2730; } .memory-detail-links { margin: 18px 0 0; }
+      @media (max-width: 760px) { .summary-grid { grid-template-columns: 1fr; } }
+      @media (max-width: 640px) { main { width: min(100% - 20px, 1160px); padding-top: 20px; } .app-header, .section-heading, .header-links { display: grid; } .header-links { gap: 8px; } .panel { padding: 16px; border-radius: 12px; } }
+    </style>
+  </head>
+  <body>
+    <main data-testid="gallery-memories-page">
+      <header class="app-header"><div><p class="eyebrow">CANONICAL GALLERY</p><h1>Memories</h1><p class="lede">Revisit date-derived memories from canonical family media.</p></div><nav class="header-links" aria-label="Gallery Memories navigation"><a href="${GALLERY_USER_SURFACE_PATH}">← Back to Gallery</a><a href="/">Family Platform Home</a></nav></header>
+${body}
+    </main>
+  </body>
+</html>`;
 };
 
 const renderExportPanel = (): string => `
@@ -605,7 +758,7 @@ const renderGalleryPage = (state: GalleryPageState, imported: boolean): string =
       main { width: min(1160px, calc(100% - 32px)); margin: 0 auto; padding: 32px 0 56px; }
       h1, h2, p { margin-top: 0; } h1 { margin-bottom: 8px; font-size: clamp(1.9rem, 4vw, 3rem); } h2 { margin-bottom: 6px; font-size: 1.25rem; }
       .app-header, .section-heading { display: flex; align-items: flex-start; justify-content: space-between; gap: 16px; }
-      .home-link { color: #18556a; font-weight: 750; text-decoration: none; white-space: nowrap; } .home-link:hover, .home-link:focus-visible { text-decoration: underline; }
+      .header-links { display: flex; flex-wrap: wrap; gap: 14px; } .home-link { color: #18556a; font-weight: 750; text-decoration: none; white-space: nowrap; } .home-link:hover, .home-link:focus-visible { text-decoration: underline; }
       .lede, .record-meta, .state { color: #52606d; } .lede { max-width: 740px; line-height: 1.55; }
       .eyebrow { margin-bottom: 6px; color: #327e82; font-size: .76rem; font-weight: 850; letter-spacing: .12em; }
       .panel { margin-top: 18px; padding: 22px; border: 1px solid #d7e0e5; border-radius: 16px; background: rgba(255, 255, 255, .94); box-shadow: 0 8px 24px rgb(28 48 64 / 6%); }
@@ -624,12 +777,12 @@ const renderGalleryPage = (state: GalleryPageState, imported: boolean): string =
       .import-actions { display: flex; flex-wrap: wrap; gap: 10px; margin-top: 4px; } button { padding: 10px 14px; border: 0; border-radius: 8px; color: #fff; background: #18556a; font: inherit; font-weight: 750; cursor: pointer; } button:disabled { cursor: not-allowed; opacity: .5; }
       .import-summary { margin: 0; padding: 10px 12px; border-radius: 8px; background: #eef6f8; color: #18556a; font-weight: 700; }
       .reference-chip { margin: 0 4px 4px 0; padding: 4px 8px; overflow-wrap: anywhere; } .visually-hidden { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; }
-      @media (max-width: 760px) { .album-form-grid { grid-template-columns: 1fr; } } @media (max-width: 640px) { main { width: min(100% - 20px, 1160px); padding-top: 20px; } .app-header, .section-heading { display: grid; } .panel { padding: 16px; border-radius: 12px; } }
+      @media (max-width: 760px) { .album-form-grid { grid-template-columns: 1fr; } } @media (max-width: 640px) { main { width: min(100% - 20px, 1160px); padding-top: 20px; } .app-header, .section-heading, .header-links { display: grid; } .header-links { gap: 8px; } .panel { padding: 16px; border-radius: 12px; } }
     </style>
   </head>
   <body>
     <main data-testid="gallery-page">
-      <header class="app-header"><div><p class="eyebrow">FAMILY PLATFORM</p><h1>Gallery</h1><p class="lede">Browse canonical family media and import one supported Gallery Backup v2 source.</p></div><a class="home-link" href="/">← Family Platform Home</a></header>
+      <header class="app-header"><div><p class="eyebrow">FAMILY PLATFORM</p><h1>Gallery</h1><p class="lede">Browse canonical family media and import one supported Gallery Backup v2 source.</p></div><nav class="header-links" aria-label="Gallery navigation"><a href="${GALLERY_MEMORIES_PATH}" data-testid="gallery-memories-link">✨ Memories</a><a class="home-link" href="/">← Family Platform Home</a></nav></header>
 ${body}
     </main>
   </body>
@@ -755,6 +908,7 @@ export interface GalleryUserSurfaceOptions {
   readonly databaseFilePath: string;
   readonly objectRootPath: string;
   readonly scopeId?: string | undefined;
+  readonly clock?: (() => Date) | undefined;
 }
 
 export interface GalleryUserSurface {
@@ -776,6 +930,7 @@ export function createGalleryUserSurface(options: GalleryUserSurfaceOptions): Ga
   const databaseFilePath = path.resolve(options.databaseFilePath);
   const objectRootPath = path.resolve(options.objectRootPath);
   const scopeId = options.scopeId?.trim() || 'default-scope';
+  const clock = options.clock ?? (() => new Date());
   const previewSessions = new Map<string, GalleryPreviewSession>();
 
   const renderPage = (imported: boolean): string => {
@@ -790,6 +945,33 @@ export function createGalleryUserSurface(options: GalleryUserSurfaceOptions): Ga
         status: 'error',
         message: 'Gallery is unavailable in the current trusted runtime.',
       }, false);
+    }
+  };
+
+  const renderMemoriesPage = (memoryKey?: string): string => {
+    try {
+      const projection = deriveGalleryMemories(listCanonicalMedia(databaseFilePath), clock());
+      if (memoryKey === undefined) {
+        return renderGalleryMemoriesPage({ status: 'available', projection });
+      }
+      const memory = [...projection.onThisDay, ...projection.yearReviews]
+        .find(item => item.key === memoryKey);
+      if (memory) {
+        return renderGalleryMemoriesPage({ status: 'available', projection, memory });
+      }
+      const requestedYear = memoryKey.startsWith('year-')
+        ? Number(memoryKey.slice('year-'.length))
+        : undefined;
+      return renderGalleryMemoriesPage(
+        requestedYear === undefined
+          ? { status: 'empty', projection }
+          : { status: 'empty', projection, requestedYear },
+      );
+    } catch {
+      return renderGalleryMemoriesPage({
+        status: 'error',
+        message: 'Gallery Memories are unavailable in the current trusted runtime.',
+      });
     }
   };
 
@@ -1227,6 +1409,33 @@ export function createGalleryUserSurface(options: GalleryUserSurfaceOptions): Ga
           return;
         }
         await handleExport(req, res);
+        return;
+      }
+      if (url.pathname === GALLERY_MEMORIES_PATH || url.pathname === `${GALLERY_MEMORIES_PATH}/`) {
+        if (req.method !== 'GET') {
+          sendMethodNotAllowed(res, 'GET');
+          return;
+        }
+        sendHtml(res, 200, renderMemoriesPage());
+        return;
+      }
+      if (url.pathname.startsWith(GALLERY_MEMORY_PATH_PREFIX)) {
+        if (req.method !== 'GET') {
+          sendMethodNotAllowed(res, 'GET');
+          return;
+        }
+        const suffix = url.pathname.slice(GALLERY_MEMORY_PATH_PREFIX.length);
+        const segments = suffix.split('/');
+        if (segments.length !== 1 || !segments[0]) {
+          sendJsonError(res, 404, 'not_found');
+          return;
+        }
+        const memoryKey = safeMemoryKeyFromPath(segments[0]);
+        if (!memoryKey) {
+          sendJsonError(res, 404, 'not_found');
+          return;
+        }
+        sendHtml(res, 200, renderMemoriesPage(memoryKey));
         return;
       }
       if (url.pathname === GALLERY_ALBUMS_PATH) {
