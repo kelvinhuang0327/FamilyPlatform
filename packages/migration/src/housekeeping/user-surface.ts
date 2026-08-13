@@ -43,6 +43,10 @@ import {
   parseHousekeepingOcrRequest,
   type HousekeepingOcrProvider,
 } from './ocr.js';
+import {
+  resolveHousekeepingOcrProvider,
+  type HousekeepingOcrServerConfiguration,
+} from './ocr-provider-composition.js';
 import type {
   HousekeepingBackupEnvelopeV2,
   HousekeepingCleaningType,
@@ -206,8 +210,10 @@ export interface HousekeepingUserSurfaceOptions {
   readonly resolveTrustedContext: AccountingTrustedContextResolver;
   readonly seedHouseholdId?: string | undefined;
   readonly clock?: Clock | undefined;
-  /** Explicitly supplied by the local/demo composition; never inferred from environment state. */
+  /** Explicit fallback used when server configuration does not select a provider. */
   readonly ocrProvider?: HousekeepingOcrProvider | undefined;
+  /** Supplied only by server composition; never populated from a browser request. */
+  readonly ocrServerConfig?: HousekeepingOcrServerConfiguration | undefined;
 }
 
 export interface HousekeepingUserSurface {
@@ -632,7 +638,7 @@ const renderHousekeepingHtml = (): string => `<!doctype html>
     .form-grid { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 16px; align-items: end; }
     .settings-grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 16px; align-items: end; }
     .settings-table { width: 100%; border-collapse: collapse; margin-top: 16px; }
-    #default-rates-list, #room-types-list { max-width: 100%; overflow-x: auto; }
+    #default-rates-list, #room-types-list { position: relative; max-width: 100%; overflow-x: auto; }
     .settings-table th, .settings-table td { padding: 9px 8px; border-bottom: 1px solid #e3eaee; text-align: left; vertical-align: middle; }
     .settings-table th { color: #52606d; font-size: .78rem; text-transform: uppercase; letter-spacing: .04em; }
     .settings-table input, .settings-table select { min-height: 36px; padding: 6px 8px; }
@@ -1743,15 +1749,19 @@ export function createHousekeepingUserSurface(
   if (options.seedHouseholdId !== undefined && !seedHouseholdId) {
     throw new Error('Housekeeping seedHouseholdId must be non-empty.');
   }
+  if (options.ocrProvider !== undefined && typeof options.ocrProvider.extract !== 'function') {
+    throw new TypeError('Housekeeping OCR provider must expose an extract function.');
+  }
+  const ocrProvider = resolveHousekeepingOcrProvider({
+    configuration: options.ocrServerConfig ?? {},
+    fallbackProvider: options.ocrProvider,
+  });
   const databaseFilePath = options.databaseFilePath ?? DEFAULT_DATABASE_FILE_PATH;
   fs.mkdirSync(path.dirname(databaseFilePath), { recursive: true });
   const repository = new SqliteHousekeepingMigrationRepository(databaseFilePath);
   const clock: Clock = options.clock ?? { now: () => Date.now() };
   if (seedHouseholdId !== undefined) seedHousekeepingRepository(repository, seedHouseholdId, clock);
   const service = createHousekeepingCommandService({ repository, clock });
-  if (options.ocrProvider !== undefined && typeof options.ocrProvider.extract !== 'function') {
-    throw new TypeError('Housekeeping OCR provider must expose an extract function.');
-  }
   const pageHtml = renderHousekeepingHtml();
   const dailyStatsHtml = renderHousekeepingDailyStatsHtml();
   const reportsHtml = renderHousekeepingReportsHtml();
@@ -1796,7 +1806,7 @@ export function createHousekeepingUserSurface(
         sendMethodNotAllowed(res, 'POST');
         return;
       }
-      if (options.ocrProvider === undefined) {
+      if (ocrProvider === undefined) {
         throw new HousekeepingRequestError(
           503,
           'service_unavailable',
@@ -1815,7 +1825,7 @@ export function createHousekeepingUserSurface(
 
       let providerOutput: unknown;
       try {
-        providerOutput = await options.ocrProvider.extract(parsedRequest.input);
+        providerOutput = await ocrProvider.extract(parsedRequest.input);
       } catch {
         sendJson(res, 502, {
           ok: false,

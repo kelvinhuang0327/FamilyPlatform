@@ -12,6 +12,10 @@ import {
   type HousekeepingOcrInput,
   type HousekeepingOcrProvider,
 } from '../src/index.js';
+import {
+  EXPECTED_SYNTHETIC_HOUSEKEEPING_OCR_CANDIDATE,
+  SYNTHETIC_HOUSEKEEPING_OCR_FIXTURE_FILENAME,
+} from './fixtures/synthetic-housekeeping-ocr.js';
 
 const runtimeRoot = path.join(process.cwd(), '.runtime', 'fp2-b071-housekeeping-ocr-test');
 fs.mkdirSync(runtimeRoot, { recursive: true });
@@ -20,7 +24,10 @@ after(() => {
   fs.rmSync(runtimeRoot, { recursive: true, force: true });
 });
 
-const SYNTHETIC_PNG_BASE64 = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=';
+const SYNTHETIC_PNG_BASE64 = fs.readFileSync(new URL(
+  `./fixtures/${SYNTHETIC_HOUSEKEEPING_OCR_FIXTURE_FILENAME}`,
+  import.meta.url,
+)).toString('base64');
 
 interface HttpResult {
   readonly status: number;
@@ -280,7 +287,10 @@ describe('Housekeeping OCR server boundary', () => {
         bytes: Buffer.from(SYNTHETIC_PNG_BASE64, 'base64'),
       });
       assert.equal(fetchCalls, 0);
-      assert.equal((result as { housekeeperName: string }).housekeeperName, '合成房務員');
+      assert.equal(
+        (result as { housekeeperName: string }).housekeeperName,
+        EXPECTED_SYNTHETIC_HOUSEKEEPING_OCR_CANDIDATE.housekeeperName,
+      );
     } finally {
       globalThis.fetch = originalFetch;
     }

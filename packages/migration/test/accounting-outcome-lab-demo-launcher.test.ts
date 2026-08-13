@@ -2,6 +2,10 @@ import { equal, ok, rejects } from 'node:assert/strict';
 import * as http from 'node:http';
 import { describe, test } from 'node:test';
 import { startAccountingOutcomeLabDemoLauncher } from '../src/index.js';
+import {
+  createSyntheticHousekeepingOcrPng,
+  SYNTHETIC_HOUSEKEEPING_OCR_FIXTURE_MIME,
+} from './fixtures/synthetic-housekeeping-ocr.js';
 
 function makeRequest(
   url: string,
@@ -117,6 +121,39 @@ describe('Accounting Outcome Lab Demo Launcher', () => {
     await rejects(async () => {
       await makeRequest(targetUrl);
     });
+  });
+
+  test('threads missing-key Gemini configuration to the bounded Housekeeping OCR boundary', async () => {
+    const launcher = await startAccountingOutcomeLabDemoLauncher({
+      host: '127.0.0.1',
+      port: 0,
+      silent: true,
+      housekeepingOcrServerConfig: { providerSelection: 'gemini' },
+    });
+    const originalFetch = globalThis.fetch;
+    let externalFetchCalls = 0;
+    globalThis.fetch = (async (...args: Parameters<typeof fetch>) => {
+      const target = String(args[0]);
+      if (target.startsWith(launcher.baseUrl)) return originalFetch(...args);
+      externalFetchCalls += 1;
+      throw new Error('No provider network request is allowed in B074.');
+    }) as typeof fetch;
+    try {
+      const response = await fetch(`${launcher.baseUrl}/housekeeping/api/ocr`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({
+          contentType: SYNTHETIC_HOUSEKEEPING_OCR_FIXTURE_MIME,
+          data: createSyntheticHousekeepingOcrPng().toString('base64'),
+        }),
+      });
+      equal(response.status, 503);
+      equal((await response.json() as any).error?.code, 'service_unavailable');
+      equal(externalFetchCalls, 0);
+    } finally {
+      globalThis.fetch = originalFetch;
+      await launcher.stop();
+    }
   });
 
   test('no substantive HTML/JSON regression against baseline contract', async () => {

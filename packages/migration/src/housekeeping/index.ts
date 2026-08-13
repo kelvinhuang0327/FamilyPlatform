@@ -9,4 +9,5 @@ export * from './types.js';
 export * from './user-surface.js';
 export * from './ocr.js';
 export * from './gemini-ocr-provider.js';
+export * from './ocr-provider-composition.js';
 export * from './xlsx-export.js';

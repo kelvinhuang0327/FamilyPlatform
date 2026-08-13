@@ -48,6 +48,7 @@ import {
   type HousekeepingUserSurface,
 } from '../housekeeping/user-surface.js';
 import { createDeterministicFakeHousekeepingOcrProvider } from '../housekeeping/ocr.js';
+import type { HousekeepingOcrServerConfiguration } from '../housekeeping/ocr-provider-composition.js';
 import { renderFamilyHomePage } from '../family-home.js';
 import {
   createGalleryUserSurface,
@@ -215,6 +216,7 @@ export interface OutcomeLabServerOptions {
   readonly housekeepingDatabaseFilePath?: string | undefined;
   readonly resolveHousekeepingTrustedContext?: AccountingTrustedContextResolver | undefined;
   readonly housekeepingSeedHouseholdId?: string | undefined;
+  readonly housekeepingOcrServerConfig?: HousekeepingOcrServerConfiguration | undefined;
   readonly accountingUserSurface?: AccountingUserSurface | undefined;
   readonly galleryDatabaseFilePath?: string | undefined;
   readonly galleryObjectRootPath?: string | undefined;
@@ -328,6 +330,7 @@ export function createOutcomeLabServer(
           ?? createDefaultDemoHousekeepingTrustedContextResolver(),
         seedHouseholdId: options.housekeepingSeedHouseholdId ?? DEFAULT_DEMO_HOUSEKEEPING_HOUSEHOLD_ID,
         ocrProvider: createDeterministicFakeHousekeepingOcrProvider(),
+        ocrServerConfig: options.housekeepingOcrServerConfig,
       });
       accountingSurface = options.accountingUserSurface ?? createDefaultAccountingUserSurface();
       gallerySurface = createGalleryUserSurface({

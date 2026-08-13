@@ -1,6 +1,10 @@
 import { createOutcomeLabServer } from './outcome-lab-service.js';
 import type { AccountingTrustedContextResolver } from '../accounting/node-http-server.js';
 import type { AccountingUserSurface } from '../accounting/user-surface.js';
+import {
+  readHousekeepingOcrServerConfiguration,
+  type HousekeepingOcrServerConfiguration,
+} from '../housekeeping/ocr-provider-composition.js';
 
 export interface AccountingOutcomeLabDemoLauncherOptions {
   readonly host?: string;
@@ -9,6 +13,7 @@ export interface AccountingOutcomeLabDemoLauncherOptions {
   readonly housekeepingDatabaseFilePath?: string | undefined;
   readonly resolveHousekeepingTrustedContext?: AccountingTrustedContextResolver;
   readonly housekeepingSeedHouseholdId?: string | undefined;
+  readonly housekeepingOcrServerConfig?: HousekeepingOcrServerConfiguration | undefined;
   readonly accountingUserSurface?: AccountingUserSurface | undefined;
   readonly galleryDatabaseFilePath?: string | undefined;
   readonly galleryObjectRootPath?: string | undefined;
@@ -48,6 +53,7 @@ export async function startAccountingOutcomeLabDemoLauncher(
     housekeepingDatabaseFilePath: options.housekeepingDatabaseFilePath,
     resolveHousekeepingTrustedContext: options.resolveHousekeepingTrustedContext,
     housekeepingSeedHouseholdId: options.housekeepingSeedHouseholdId,
+    housekeepingOcrServerConfig: options.housekeepingOcrServerConfig,
     accountingUserSurface: options.accountingUserSurface,
     galleryDatabaseFilePath: options.galleryDatabaseFilePath,
     galleryObjectRootPath: options.galleryObjectRootPath,
@@ -108,7 +114,9 @@ export async function startAccountingOutcomeLabDemoLauncher(
 async function runCli(): Promise<void> {
   let instance: AccountingOutcomeLabDemoLauncherInstance | null = null;
   try {
-    instance = await startAccountingOutcomeLabDemoLauncher();
+    instance = await startAccountingOutcomeLabDemoLauncher({
+      housekeepingOcrServerConfig: readHousekeepingOcrServerConfiguration(process.env),
+    });
 
     const shutdown = async (signal: string) => {
       console.log(`Received ${signal}, shutting down Accounting Outcome Lab Demo Server...`);
