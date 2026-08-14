@@ -1,7 +1,7 @@
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 import { pathToFileURL } from 'node:url';
-import { deflateSync } from 'node:zlib';
+import { deflateSync, inflateSync } from 'node:zlib';
 import type { HousekeepingOcrCandidate } from '../../src/housekeeping/ocr.js';
 
 export const SYNTHETIC_HOUSEKEEPING_OCR_FIXTURE_MIME = 'image/png' as const;
@@ -227,6 +227,115 @@ export function createSyntheticHousekeepingOcrPng(): Buffer {
     pngChunk('IDAT', deflateSync(scanlines, { level: 9 })),
     pngChunk('IEND', Buffer.alloc(0)),
   ]);
+}
+
+export interface PngCanonicalPayload {
+  readonly signature: Buffer;
+  readonly ihdr: Buffer;
+  readonly decompressedScanlines: Buffer;
+  readonly chunkTypes: readonly string[];
+}
+
+export function inspectPngCanonicalPayload(buffer: Buffer): PngCanonicalPayload {
+  if (!Buffer.isBuffer(buffer) || buffer.byteLength < 8) {
+    throw new Error('Invalid PNG: buffer is too short for PNG signature.');
+  }
+
+  const signature = buffer.subarray(0, 8);
+  if (!signature.equals(PNG_SIGNATURE)) {
+    throw new Error('Invalid PNG signature.');
+  }
+
+  let offset = 8;
+  let ihdr: Buffer | undefined = undefined;
+  const idatChunks: Buffer[] = [];
+  const chunkTypes: string[] = [];
+  let reachedTerminalIend = false;
+
+  while (offset < buffer.byteLength) {
+    if (reachedTerminalIend) {
+      throw new Error('Invalid PNG: extra data found after terminal IEND chunk.');
+    }
+
+    if (offset + 8 > buffer.byteLength) {
+      throw new Error('Invalid PNG: truncated chunk header.');
+    }
+
+    const length = buffer.readUInt32BE(offset);
+    const type = buffer.subarray(offset + 4, offset + 8).toString('ascii');
+    const dataStart = offset + 8;
+    const dataEnd = dataStart + length;
+    const crcEnd = dataEnd + 4;
+
+    if (crcEnd > buffer.byteLength || length > 0x7fffffff) {
+      throw new Error(`Invalid PNG: chunk ${type} extends beyond buffer bounds.`);
+    }
+
+    const chunkData = buffer.subarray(dataStart, dataEnd);
+    chunkTypes.push(type);
+
+    if (type === 'IHDR') {
+      if (ihdr !== undefined) {
+        throw new Error('Invalid PNG: duplicate IHDR chunk.');
+      }
+      if (chunkTypes.length !== 1) {
+        throw new Error('Invalid PNG: IHDR must be the first chunk.');
+      }
+      if (length !== 13) {
+        throw new Error('Invalid PNG: IHDR chunk must be 13 bytes.');
+      }
+      ihdr = Buffer.from(chunkData);
+    } else if (type === 'IDAT') {
+      if (ihdr === undefined) {
+        throw new Error('Invalid PNG: IDAT chunk appeared before IHDR.');
+      }
+      idatChunks.push(Buffer.from(chunkData));
+    } else if (type === 'IEND') {
+      if (ihdr === undefined) {
+        throw new Error('Invalid PNG: IEND chunk appeared before IHDR.');
+      }
+      if (idatChunks.length === 0) {
+        throw new Error('Invalid PNG: IEND chunk appeared before any IDAT chunk.');
+      }
+      if (length !== 0) {
+        throw new Error('Invalid PNG: IEND chunk must have 0 length.');
+      }
+      reachedTerminalIend = true;
+    }
+
+    offset = crcEnd;
+  }
+
+  if (!reachedTerminalIend) {
+    throw new Error('Invalid PNG: missing terminal IEND chunk.');
+  }
+
+  if (ihdr === undefined) {
+    throw new Error('Invalid PNG: missing IHDR chunk.');
+  }
+
+  if (idatChunks.length === 0) {
+    throw new Error('Invalid PNG: missing IDAT chunk.');
+  }
+
+  const concatenatedIdat = Buffer.concat(idatChunks);
+  let decompressedScanlines: Buffer;
+  try {
+    decompressedScanlines = inflateSync(concatenatedIdat);
+  } catch (error) {
+    throw new Error(
+      `Invalid PNG: failed to inflate IDAT payload: ${
+        error instanceof Error ? error.message : String(error)
+      }`,
+    );
+  }
+
+  return {
+    signature: Buffer.from(signature),
+    ihdr,
+    decompressedScanlines,
+    chunkTypes,
+  };
 }
 
 const invokedPath = process.argv[1];

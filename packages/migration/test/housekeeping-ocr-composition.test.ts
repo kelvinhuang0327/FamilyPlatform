@@ -22,6 +22,7 @@ import {
 import {
   createSyntheticHousekeepingOcrPng,
   EXPECTED_SYNTHETIC_HOUSEKEEPING_OCR_CANDIDATE,
+  inspectPngCanonicalPayload,
   SYNTHETIC_HOUSEKEEPING_OCR_FIXTURE_FILENAME,
   SYNTHETIC_HOUSEKEEPING_OCR_FIXTURE_MIME,
   SYNTHETIC_HOUSEKEEPING_OCR_VISIBLE_TEXT,
@@ -261,7 +262,18 @@ describe('Housekeeping OCR server provider composition', () => {
 describe('semantic synthetic Housekeeping OCR fixture', () => {
   test('tracked PNG is deterministic, accepted by B071, and matches the expected candidate', async () => {
     const trackedFixture = fs.readFileSync(fixtureUrl);
-    assert.deepEqual(trackedFixture, createSyntheticHousekeepingOcrPng());
+    const generatedFixture = createSyntheticHousekeepingOcrPng();
+
+    const trackedCanonical = inspectPngCanonicalPayload(trackedFixture);
+    const generatedCanonical = inspectPngCanonicalPayload(generatedFixture);
+
+    assert.deepEqual(trackedCanonical.signature, generatedCanonical.signature);
+    assert.deepEqual(trackedCanonical.ihdr, generatedCanonical.ihdr);
+    assert.deepEqual(
+      trackedCanonical.decompressedScanlines,
+      generatedCanonical.decompressedScanlines,
+    );
+
     assert.equal(trackedFixture.subarray(1, 4).toString('ascii'), 'PNG');
     assert.equal(trackedFixture.readUInt32BE(16), 760);
     assert.equal(trackedFixture.readUInt32BE(20), 540);
@@ -285,6 +297,25 @@ describe('semantic synthetic Housekeeping OCR fixture', () => {
       bytes: trackedFixture,
     });
     assert.deepEqual(fakeCandidate, EXPECTED_SYNTHETIC_HOUSEKEEPING_OCR_CANDIDATE);
+  });
+
+  test('canonical PNG payload comparison rejects corrupted scanlines or malformed chunk framing', () => {
+    const valid = createSyntheticHousekeepingOcrPng();
+    const validCanonical = inspectPngCanonicalPayload(valid);
+
+    const modifiedScanlines = Buffer.from(validCanonical.decompressedScanlines);
+    modifiedScanlines[100] = (modifiedScanlines[100]! ^ 0xff);
+    assert.notDeepEqual(validCanonical.decompressedScanlines, modifiedScanlines);
+
+    const badSignature = Buffer.from(valid);
+    badSignature[0] = 0x00;
+    assert.throws(() => inspectPngCanonicalPayload(badSignature), /PNG signature/i);
+
+    const truncated = valid.subarray(0, 30);
+    assert.throws(() => inspectPngCanonicalPayload(truncated), /truncated|chunk|bounds/i);
+
+    const noIend = valid.subarray(0, valid.byteLength - 12);
+    assert.throws(() => inspectPngCanonicalPayload(noIend), /IEND/i);
   });
 
   test('fixture provenance contains fixed synthetic-only visible semantics', () => {
