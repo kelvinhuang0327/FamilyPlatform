@@ -99,6 +99,7 @@ export interface AccountingCommitSessionSummary {
 export interface AccountingStatementFileInput {
   readonly fileName: string;
   readonly bytes: Uint8Array;
+  readonly password?: string;
 }
 
 export interface AccountingStatementPreviewRow {
@@ -637,7 +638,7 @@ export function createAccountingMigrationSessionWorkflow(
       }
 
       try {
-        const parsed = parseAccountingStatement(input);
+        const parsed = await parseAccountingStatement(input);
         const fileName = safeStatementFileName(input.fileName);
         const sourceFingerprint = `statement:${createSourceFingerprint({
           format: parsed.format ?? 'unknown',

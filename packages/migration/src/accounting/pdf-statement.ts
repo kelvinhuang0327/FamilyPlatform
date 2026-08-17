@@ -1,9 +1,11 @@
 import { inflateSync } from 'node:zlib';
+import * as pdfjsLib from 'pdfjs-dist/legacy/build/pdf.mjs';
 
 export type AccountingPdfIssueCode =
   | 'malformed_pdf'
   | 'unsupported_pdf_content'
-  | 'password_protected_pdf';
+  | 'password_protected_pdf'
+  | 'incorrect_pdf_password';
 
 export interface AccountingPdfTextResult {
   readonly text?: string;
@@ -321,18 +323,96 @@ const extractTextOperators = (source: string): string => {
   return output.replace(/[ \t]+\n/g, '\n').trim();
 };
 
+const extractTextFromPageItems = (items: readonly unknown[]): string => {
+  let currentY = -1;
+  let line = '';
+  const lines: string[] = [];
+  for (const item of items) {
+    if (typeof item !== 'object' || item === null) continue;
+    if (!('str' in item) || typeof (item as { str: unknown }).str !== 'string') continue;
+    const str = (item as { str: string }).str;
+    const hasEOL = 'hasEOL' in item && Boolean((item as { hasEOL: unknown }).hasEOL);
+    const transform = 'transform' in item && Array.isArray((item as { transform: unknown }).transform)
+      ? (item as { transform: number[] }).transform
+      : undefined;
+    const y = transform !== undefined && transform.length >= 6 ? Math.round(transform[5] ?? 0) : -1;
+    if (currentY !== -1 && y !== -1 && Math.abs(y - currentY) > 2) {
+      if (line.trim() !== '') lines.push(line.trim());
+      line = '';
+    }
+    if (y !== -1) currentY = y;
+    line += str;
+    if (hasEOL) {
+      if (line.trim() !== '') lines.push(line.trim());
+      line = '';
+      currentY = -1;
+    }
+  }
+  if (line.trim() !== '') lines.push(line.trim());
+  return lines.join('\n');
+};
+
 const pdfIssue = (
   code: AccountingPdfIssueCode,
   reason: string,
 ): AccountingPdfTextResult => ({ issue: { code, reason } });
 
-export function extractAccountingPdfText(bytes: Uint8Array): AccountingPdfTextResult {
+export async function extractAccountingPdfText(
+  bytes: Uint8Array,
+  password?: string,
+): Promise<AccountingPdfTextResult> {
   const source = Buffer.from(bytes).toString('latin1');
   if (!source.startsWith('%PDF-')) {
     return pdfIssue('malformed_pdf', 'The uploaded bytes do not have a valid PDF signature.');
   }
-  if (source.includes('/Encrypt')) {
-    return pdfIssue('password_protected_pdf', 'Password-protected PDFs are not supported by this importer.');
+
+  const isEncrypted = source.includes('/Encrypt');
+  if (isEncrypted) {
+    if (password === undefined || password === '') {
+      return pdfIssue('password_protected_pdf', 'This PDF statement is password-protected. Enter the password to preview it.');
+    }
+
+    try {
+      const loadingTask = pdfjsLib.getDocument({
+        data: new Uint8Array(bytes),
+        password,
+        useSystemFonts: true,
+        verbosity: 0,
+        disableFontFace: true,
+        stopAtErrors: true,
+      });
+      const pdfDoc = await loadingTask.promise;
+      const textFragments: string[] = [];
+      for (let pageNum = 1; pageNum <= pdfDoc.numPages; pageNum += 1) {
+        const page = await pdfDoc.getPage(pageNum);
+        const content = await page.getTextContent();
+        const pageText = extractTextFromPageItems(content.items);
+        if (pageText !== '') textFragments.push(pageText);
+        if (textFragments.join('\n').length > MAX_EXTRACTED_TEXT_LENGTH) {
+          return pdfIssue('unsupported_pdf_content', 'The extracted PDF text exceeds the bounded import limit.');
+        }
+      }
+
+      const text = textFragments.join('\n').trim();
+      if (text === '') {
+        return pdfIssue('unsupported_pdf_content', 'The PDF contains no supported text content.');
+      }
+      return { text };
+    } catch (error: unknown) {
+      if (
+        typeof error === 'object'
+        && error !== null
+        && 'name' in error
+        && (error as { name: string }).name === 'PasswordException'
+      ) {
+        const code = (error as { code?: number }).code;
+        if (code === 1) {
+          return pdfIssue('password_protected_pdf', 'This PDF statement is password-protected. Enter the password to preview it.');
+        }
+        return pdfIssue('incorrect_pdf_password', 'Incorrect PDF password.');
+      }
+      return pdfIssue('malformed_pdf', 'The PDF content could not be read safely.');
+    }
   }
 
   const streamPattern = /(?:^|\r\n|\n|\r)stream(?:\r\n|\n|\r)/g;

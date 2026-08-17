@@ -1,7 +1,9 @@
 import assert from 'node:assert/strict';
+import crypto from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { test } from 'node:test';
 import { deflateSync } from 'node:zlib';
+import { jsPDF } from 'jspdf';
 import * as XLSX from 'xlsx';
 import {
   createAccountingTrustedSessionResolver,
@@ -106,6 +108,146 @@ const syntheticBalanceOnlyPdf = (): Uint8Array => syntheticPdfBytes([
   '臺幣活存 0325000***001 TWD 6,781.00',
 ]);
 
+const PADDING = Buffer.from([
+  0x28, 0xbf, 0x4e, 0x5e, 0x4e, 0x75, 0x8a, 0x41,
+  0x64, 0x00, 0x4e, 0x56, 0xff, 0xfa, 0x01, 0x08,
+  0x2e, 0x2e, 0x00, 0xb6, 0xd0, 0x68, 0x3e, 0x80,
+  0x2f, 0x0c, 0xa9, 0xfe, 0x64, 0x53, 0x69, 0x7a,
+]);
+
+const computeKeyR2 = (password: string, oBuffer: Buffer, pNumber: number, idBuffer: Buffer): Buffer => {
+  const pwBuf = Buffer.alloc(32);
+  const userBuf = Buffer.from(password, 'latin1');
+  userBuf.copy(pwBuf, 0, 0, Math.min(32, userBuf.length));
+  if (userBuf.length < 32) {
+    PADDING.copy(pwBuf, userBuf.length, 0, 32 - userBuf.length);
+  }
+  const pBuf = Buffer.alloc(4);
+  pBuf.writeInt32LE(pNumber, 0);
+
+  const hash = crypto.createHash('md5')
+    .update(pwBuf)
+    .update(oBuffer)
+    .update(pBuf)
+    .update(idBuffer)
+    .digest();
+  return hash.subarray(0, 5);
+};
+
+const rc4 = (key: Uint8Array, data: Buffer): Buffer => {
+  const s = new Uint8Array(256);
+  for (let i = 0; i < 256; i += 1) s[i] = i;
+  let j = 0;
+  for (let i = 0; i < 256; i += 1) {
+    j = (j + s[i]! + key[i % key.length]!) & 255;
+    const temp = s[i]!;
+    s[i] = s[j]!;
+    s[j] = temp;
+  }
+  let i = 0;
+  j = 0;
+  const out = Buffer.alloc(data.length);
+  for (let k = 0; k < data.length; k += 1) {
+    i = (i + 1) & 255;
+    j = (j + s[i]!) & 255;
+    const temp = s[i]!;
+    s[i] = s[j]!;
+    s[j] = temp;
+    out[k] = data[k]! ^ s[(s[i]! + s[j]!) & 255]!;
+  }
+  return out;
+};
+
+const encryptObject = (key: Uint8Array, objNum: number, genNum: number, data: Buffer): Buffer => {
+  const objBuf = Buffer.alloc(5);
+  objBuf.writeUIntLE(objNum, 0, 3);
+  objBuf.writeUInt16LE(genNum, 3);
+  const objKey = crypto.createHash('md5').update(key).update(objBuf).digest().subarray(0, 10);
+  return rc4(objKey, data);
+};
+
+const syntheticEncryptedPdf = (
+  lines: readonly string[],
+  password = 'synthetic-statement-password',
+): Uint8Array => {
+  const pNumber = -4;
+  const fileId = Buffer.from('0123456789abcdef0123456789abcdef', 'hex');
+  const ownerHash = crypto.createHash('md5').update(PADDING).digest().subarray(0, 5);
+  const oBuffer = rc4(ownerHash, PADDING);
+  const encKey = computeKeyR2(password, oBuffer, pNumber, fileId);
+  const uBuffer = rc4(encKey, PADDING);
+
+  const utf16HexStr = (val: string) => {
+    let res = '';
+    for (let i = 0; i < val.length; i += 1) {
+      res += val.charCodeAt(i).toString(16).padStart(4, '0').toUpperCase();
+    }
+    return res;
+  };
+
+  const toUnicodeCMap = `/CIDInit /ProcSet findresource begin
+12 dict begin
+begincmap
+/CIDSystemInfo << /Registry (Adobe) /Ordering (UCS) /Supplement 0 >> def
+/CMapName /Custom-ToUnicode def
+/CMapType 2 def
+1 begincodespacerange
+<0000> <FFFF>
+endcodespacerange
+1 beginbfrange
+<0000> <FFFF> <0000>
+endbfrange
+endcmap
+CMapName currentdict /CMap defineresource pop
+end
+end`;
+
+  const content = [
+    'BT',
+    '/F1 8 Tf',
+    '36 720 Td',
+    ...lines.flatMap(line => [`<${utf16HexStr(line)}> Tj`, '0 -14 Td']),
+    'ET',
+    '',
+  ].join('\n');
+
+  const contentRaw = Buffer.from(content, 'latin1');
+  const encContent = encryptObject(encKey, 7, 0, contentRaw);
+  const cmapRaw = Buffer.from(toUnicodeCMap, 'latin1');
+  const encCmap = encryptObject(encKey, 6, 0, cmapRaw);
+
+  const oHex = oBuffer.toString('hex');
+  const uHex = uBuffer.toString('hex');
+  const idHex = fileId.toString('hex');
+
+  const objects = [
+    '<< /Type /Catalog /Pages 2 0 R >>',
+    '<< /Type /Pages /Kids [3 0 R] /Count 1 >>',
+    '<< /Type /Page /Parent 2 0 R /MediaBox [0 0 1000 1000] /Resources << /Font << /F1 4 0 R >> >> /Contents 7 0 R >>',
+    '<< /Type /Font /Subtype /Type0 /BaseFont /Custom /Encoding /Identity-H /DescendantFonts [5 0 R] /ToUnicode 6 0 R >>',
+    '<< /Type /Font /Subtype /CIDFontType2 /BaseFont /Custom /CIDSystemInfo << /Registry (Adobe) /Ordering (Identity) /Supplement 0 >> /FontDescriptor << /Type /FontDescriptor /FontName /Custom /Flags 4 >> >>',
+    `<< /Length ${encCmap.length} >>\nstream\n${encCmap.toString('latin1')}\nendstream`,
+    `<< /Length ${encContent.length} >>\nstream\n${encContent.toString('latin1')}\nendstream`,
+    `<< /Filter /Standard /V 1 /R 2 /O <${oHex}> /U <${uHex}> /P ${pNumber} >>`,
+  ];
+
+  const header = '%PDF-1.4\n';
+  const offsets = [0];
+  let body = '';
+  for (let index = 0; index < objects.length; index += 1) {
+    offsets.push(header.length + body.length);
+    body += `${index + 1} 0 obj\n${objects[index]}\nendobj\n`;
+  }
+  const xrefOffset = header.length + body.length;
+  const xref = [
+    `xref\n0 ${objects.length + 1}`,
+    '0000000000 65535 f ',
+    ...offsets.slice(1).map(offset => `${String(offset).padStart(10, '0')} 00000 n `),
+  ].join('\n');
+  const trailer = `trailer\n<< /Size ${objects.length + 1} /Root 1 0 R /Encrypt 8 0 R /ID [<${idHex}> <${idHex}>] >>\nstartxref\n${xrefOffset}\n%%EOF\n`;
+  return Buffer.from(`${header}${body}${xref}\n${trailer}`, 'latin1');
+};
+
 const trackedSyntheticPdf = new Uint8Array(
   readFileSync(new URL('./fixtures/synthetic-accounting-statement.pdf', import.meta.url)),
 );
@@ -128,11 +270,11 @@ const trustedResolverFor = (actor: ReturnType<typeof syntheticActor>) =>
     }),
   });
 
-test('parses a deterministic synthetic PDF through canonical bank statement semantics', () => {
+test('parses a deterministic synthetic PDF through canonical bank statement semantics', async () => {
   const statement = syntheticBankPdf();
-  const first = parseAccountingStatement({ fileName: 'synthetic-bank.pdf', bytes: statement });
-  const second = parseAccountingStatement({ fileName: 'synthetic-bank.pdf', bytes: statement });
-  const compressed = parseAccountingStatement({
+  const first = await parseAccountingStatement({ fileName: 'synthetic-bank.pdf', bytes: statement });
+  const second = await parseAccountingStatement({ fileName: 'synthetic-bank.pdf', bytes: statement });
+  const compressed = await parseAccountingStatement({
     fileName: 'synthetic-bank-compressed.pdf',
     bytes: syntheticPdfBytes([
       '交易日期|摘要|提款|存款|轉入帳戶/備註',
@@ -171,8 +313,8 @@ test('parses a deterministic synthetic PDF through canonical bank statement sema
   assert.deepEqual(normalizedRows(compressed.acceptedRows), normalizedRows(first.acceptedRows));
 });
 
-test('parses the tracked synthetic browser PDF fixture', () => {
-  const result = parseAccountingStatement({
+test('parses the tracked synthetic browser PDF fixture', async () => {
+  const result = await parseAccountingStatement({
     fileName: 'synthetic-accounting-statement.pdf',
     bytes: trackedSyntheticPdf,
   });
@@ -186,8 +328,8 @@ test('parses the tracked synthetic browser PDF fixture', () => {
   ]);
 });
 
-test('recovers PDF balance snapshots with strict date, currency, identifier, and finite-value semantics', () => {
-  const result = parseAccountingStatement({
+test('recovers PDF balance snapshots with strict date, currency, identifier, and finite-value semantics', async () => {
+  const result = await parseAccountingStatement({
     fileName: 'synthetic-balances.pdf',
     bytes: syntheticBalancePdf(),
   });
@@ -217,8 +359,8 @@ test('recovers PDF balance snapshots with strict date, currency, identifier, and
   ]);
 });
 
-test('supports a balance-only PDF result without inventing transactions or dates', () => {
-  const result = parseAccountingStatement({
+test('supports a balance-only PDF result without inventing transactions or dates', async () => {
+  const result = await parseAccountingStatement({
     fileName: 'synthetic-balance-only.pdf',
     bytes: syntheticBalanceOnlyPdf(),
   });
@@ -229,15 +371,15 @@ test('supports a balance-only PDF result without inventing transactions or dates
   assert.equal(result.acceptedBalances[0]?.date, '2025/10/31');
 });
 
-test('rejects malformed PDF balance candidates deterministically while preserving valid candidates', () => {
-  const unsupportedCurrency = parseAccountingStatement({
+test('rejects malformed PDF balance candidates deterministically while preserving valid candidates', async () => {
+  const unsupportedCurrency = await parseAccountingStatement({
     fileName: 'unsupported-balance-currency.pdf',
     bytes: syntheticPdfBytes([
       '資料日期:2025/10/31',
       '臺幣活存 0325000***003 XYZ 1.00',
     ]),
   });
-  const nonFiniteBalance = parseAccountingStatement({
+  const nonFiniteBalance = await parseAccountingStatement({
     fileName: 'non-finite-balance.pdf',
     bytes: syntheticPdfBytes([
       '資料日期:2025/10/31',
@@ -245,20 +387,20 @@ test('rejects malformed PDF balance candidates deterministically while preservin
       '臺幣活存 0325000***005 TWD 2.00',
     ]),
   });
-  const invalidDate = parseAccountingStatement({
+  const invalidDate = await parseAccountingStatement({
     fileName: 'invalid-balance-date.pdf',
     bytes: syntheticPdfBytes([
       '資料日期:2025/02/30',
       '臺幣活存 0325000***006 TWD 3.00',
     ]),
   });
-  const missingDate = parseAccountingStatement({
+  const missingDate = await parseAccountingStatement({
     fileName: 'missing-balance-date.pdf',
     bytes: syntheticPdfBytes([
       '臺幣活存 0325000***007 TWD 4.00',
     ]),
   });
-  const unmaskedIdentifier = parseAccountingStatement({
+  const unmaskedIdentifier = await parseAccountingStatement({
     fileName: 'unmasked-balance-identifier.pdf',
     bytes: syntheticPdfBytes([
       '資料日期:2025/10/31',
@@ -275,7 +417,7 @@ test('rejects malformed PDF balance candidates deterministically while preservin
   assert.equal(unmaskedIdentifier.rejectedBalances[0]?.code, 'invalid_balance_account_identifier');
 });
 
-test('does not emit account identifiers or balance values in parser diagnostics', () => {
+test('does not emit account identifiers or balance values in parser diagnostics', async () => {
   const logs: string[] = [];
   const originalLog = console.log;
   const originalWarn = console.warn;
@@ -287,7 +429,7 @@ test('does not emit account identifiers or balance values in parser diagnostics'
   console.warn = capture;
   console.error = capture;
   try {
-    parseAccountingStatement({
+    await parseAccountingStatement({
       fileName: 'synthetic-balances.pdf',
       bytes: syntheticBalancePdf(),
     });
@@ -300,8 +442,8 @@ test('does not emit account identifiers or balance values in parser diagnostics'
   assert.doesNotMatch(logs.join('\n'), /0325000|6781|127\.5/);
 });
 
-test('classifies malformed PDF rows deterministically without accepting invented amounts', () => {
-  const result = parseAccountingStatement({
+test('classifies malformed PDF rows deterministically without accepting invented amounts', async () => {
+  const result = await parseAccountingStatement({
     fileName: 'synthetic-malformed-row.pdf',
     bytes: syntheticPdfBytes([
       '交易日期|摘要|提款|存款|轉入帳戶/備註',
@@ -318,28 +460,88 @@ test('classifies malformed PDF rows deterministically without accepting invented
   assert.deepEqual(result.rejectedRows.map(row => row.code), ['invalid_date', 'invalid_amount']);
 });
 
-test('rejects invalid, unsupported, and password-protected PDFs before any canonical rows exist', () => {
-  const invalid = parseAccountingStatement({ fileName: 'invalid.pdf', bytes: bytes('not a PDF') });
-  const unsupported = parseAccountingStatement({
+test('rejects invalid, unsupported, and locked password-protected PDFs before any canonical rows exist', async () => {
+  const invalid = await parseAccountingStatement({ fileName: 'invalid.pdf', bytes: bytes('not a PDF') });
+  const unsupported = await parseAccountingStatement({
     fileName: 'unsupported.pdf',
     bytes: syntheticPdfBytes(['Demo Bank cover page without statement headers']),
   });
-  const encrypted = parseAccountingStatement({
+  const encryptedWithoutPassword = await parseAccountingStatement({
     fileName: 'encrypted.pdf',
-    bytes: syntheticPdfBytes(['交易日期|摘要|提款|存款'], { encrypted: true }),
+    bytes: syntheticEncryptedPdf(['交易日期|摘要|提款|存款']),
   });
 
   assert.equal(invalid.fileIssues[0]?.code, 'malformed_pdf');
   assert.equal(unsupported.fileIssues[0]?.code, 'missing_required_headers');
-  assert.equal(encrypted.fileIssues[0]?.code, 'password_protected_pdf');
-  for (const result of [invalid, unsupported, encrypted]) {
+  assert.equal(encryptedWithoutPassword.fileIssues[0]?.code, 'password_protected_pdf');
+  for (const result of [invalid, unsupported, encryptedWithoutPassword]) {
     assert.equal(result.acceptedRows.length, 0);
     assert.equal(result.rejectedRows.length, 0);
   }
 });
 
-test('parses legacy bank CSV semantics with quoted fields, BOM, CRLF, blanks, and partial rejection', () => {
-  const result = parseAccountingStatement({
+test('handles password-protected PDFs: wrong password is zero-write and correct password parses canonical rows', async () => {
+  const testPassword = 'synthetic-auth-password-789';
+  const encryptedBytes = syntheticEncryptedPdf([
+    '交易日期|摘要|提款|存款|轉入帳戶/備註',
+    '114/10/03|Encrypted lunch|320||Synthetic encrypted meal',
+    '114/10/04|Encrypted salary||2500|Synthetic encrypted payroll',
+  ], testPassword);
+
+  // 1. Without password -> password_protected_pdf
+  const noPassword = await parseAccountingStatement({
+    fileName: 'locked.pdf',
+    bytes: encryptedBytes,
+  });
+  assert.equal(noPassword.fileIssues[0]?.code, 'password_protected_pdf');
+  assert.equal(noPassword.acceptedRows.length, 0);
+
+  // 2. With wrong password -> incorrect_pdf_password
+  const wrongPassword = await parseAccountingStatement({
+    fileName: 'locked.pdf',
+    bytes: encryptedBytes,
+    password: 'wrong-pass-attempt',
+  });
+  assert.equal(wrongPassword.fileIssues[0]?.code, 'incorrect_pdf_password');
+  assert.equal(wrongPassword.fileIssues[0]?.reason, 'Incorrect PDF password.');
+  assert.equal(wrongPassword.acceptedRows.length, 0);
+  assert.doesNotMatch(JSON.stringify(wrongPassword), /wrong-pass-attempt/);
+
+  // 3. With correct password -> successful parse
+  const correctPassword = await parseAccountingStatement({
+    fileName: 'locked.pdf',
+    bytes: encryptedBytes,
+    password: testPassword,
+  });
+  assert.equal(correctPassword.format, 'pdf');
+  assert.equal(correctPassword.fileIssues.length, 0);
+  assert.equal(correctPassword.acceptedRows.length, 2);
+  assert.deepEqual(normalizedRows(correctPassword.acceptedRows), [
+    {
+      date: '2025/10/03',
+      type: 'expense',
+      amount: 320,
+      bank: '玉山銀行',
+      member: '家用',
+      mainCategory: '其他',
+      subCategory: '',
+      description: 'Encrypted lunch - Synthetic encrypted meal',
+    },
+    {
+      date: '2025/10/04',
+      type: 'income',
+      amount: 2500,
+      bank: '玉山銀行',
+      member: '家用',
+      mainCategory: '其他',
+      subCategory: '',
+      description: 'Encrypted salary - Synthetic encrypted payroll',
+    },
+  ]);
+});
+
+test('parses legacy bank CSV semantics with quoted fields, BOM, CRLF, blanks, and partial rejection', async () => {
+  const result = await parseAccountingStatement({
     fileName: 'synthetic-bank.csv',
     bytes: bytes(
       '\ufeff交易日期,摘要,提款,存款,轉入帳戶/備註,對方帳號,餘額\r\n'
@@ -380,20 +582,20 @@ test('parses legacy bank CSV semantics with quoted fields, BOM, CRLF, blanks, an
   assert.deepEqual(result.rejectedRows.map(row => row.code), ['invalid_date', 'invalid_amount']);
 });
 
-test('standard CSV and XLSX normalize to the same canonical transaction values', () => {
+test('standard CSV and XLSX normalize to the same canonical transaction values', async () => {
   const rows: unknown[][] = [
     ['日期', '銀行別', '主分類', '子分類', '說明', '成員', '金額', '類型'],
     ['2025/10/03', '玉山銀行', '收入', '薪資', '薪資轉帳', '家用', 50_000, '收入'],
     ['2025/10/04', '現金', '生活費用', '餐飲', '午餐, 家庭', '家用', -250, '支出'],
   ];
-  const csv = parseAccountingStatement({
+  const csv = await parseAccountingStatement({
     fileName: 'standard.csv',
     bytes: bytes(rows.map(row => row.map(value => {
       const text = String(value);
       return /[",\n]/.test(text) ? `"${text.replaceAll('"', '""')}"` : text;
     }).join(',')).join('\n')),
   });
-  const workbook = parseAccountingStatement({
+  const workbook = await parseAccountingStatement({
     fileName: 'standard.xlsx',
     bytes: xlsxBytes([
       { name: 'Summary', rows: [['項目', '值'], ['交易筆數', 2]] },
@@ -408,8 +610,8 @@ test('standard CSV and XLSX normalize to the same canonical transaction values',
   assert.deepEqual(workbook.rejectedRows, []);
 });
 
-test('falls back to the first XLSX worksheet only when Transactions is absent', () => {
-  const result = parseAccountingStatement({
+test('falls back to the first XLSX worksheet only when Transactions is absent', async () => {
+  const result = await parseAccountingStatement({
     fileName: 'ledger.xlsx',
     bytes: xlsxBytes([
       {
@@ -428,31 +630,31 @@ test('falls back to the first XLSX worksheet only when Transactions is absent', 
   assert.equal(result.acceptedRows[0]?.type, 'expense');
 });
 
-test('rejects unsafe statement shapes without accepted rows or destination control', () => {
-  const malformedCsv = parseAccountingStatement({
+test('rejects unsafe statement shapes without accepted rows or destination control', async () => {
+  const malformedCsv = await parseAccountingStatement({
     fileName: 'broken.csv',
     bytes: bytes('交易日期,摘要,提款,存款\n114/10/03,"unclosed,250,,'),
   });
-  const unsupported = parseAccountingStatement({
+  const unsupported = await parseAccountingStatement({
     fileName: 'statement.pdf',
     bytes: bytes('not parsed'),
   });
-  const missingHeaders = parseAccountingStatement({
+  const missingHeaders = await parseAccountingStatement({
     fileName: 'missing.csv',
     bytes: bytes('date,amount\n2025/10/03,10'),
   });
-  const invalidType = parseAccountingStatement({
+  const invalidType = await parseAccountingStatement({
     fileName: 'invalid-type.csv',
     bytes: bytes(
       '日期,銀行別,主分類,子分類,說明,成員,金額,類型\n'
       + '2025/10/03,現金,其他,,safe,家用,10,transfer',
     ),
   });
-  const corruptXlsx = parseAccountingStatement({
+  const corruptXlsx = await parseAccountingStatement({
     fileName: 'corrupt.xlsx',
     bytes: bytes('not an xlsx workbook'),
   });
-  const noTransactionSheet = parseAccountingStatement({
+  const noTransactionSheet = await parseAccountingStatement({
     fileName: 'summary-only.xlsx',
     bytes: xlsxBytes([{ name: 'Summary', rows: [['項目', '值'], ['交易筆數', 2]] }]),
   });
@@ -468,8 +670,8 @@ test('rejects unsafe statement shapes without accepted rows or destination contr
   }
 });
 
-test('does not map a household column from a statement into canonical row fields', () => {
-  const result = parseAccountingStatement({
+test('does not map a household column from a statement into canonical row fields', async () => {
+  const result = await parseAccountingStatement({
     fileName: 'household-column.csv',
     bytes: bytes(
       '日期,銀行別,主分類,子分類,說明,成員,金額,類型,householdId\n'
@@ -946,4 +1148,171 @@ test('statement rows survive SQLite reopen and remain canonical CRUD/export cons
   });
   assert.ok(exportedRows.some(row => row.includes('Edited imported statement row')));
   assert.ok(exportedRows.some(row => row.includes(600)));
+});
+
+test('password-protected PDF statement preview UI and API workflow: locked -> wrong password -> correct password -> commit, zero ephemeral residual', async () => {
+  const repository = new ObservedAccountingMigrationRepository();
+  const context = createSessionWorkflowContext({ repository });
+  const actor = syntheticActor('pdf-pw-household', 'pdf-pw-subject');
+  const server = createOutcomeLabServer({
+    port: 0,
+    accountingUserSurface: createAccountingUserSurface({
+      workflow: context.workflow,
+      resolveTrustedContext: trustedResolverFor(actor),
+    }),
+  });
+  await server.start();
+
+  const secretPass = 'synthetic-secret-pass-42';
+  const pdfBytes = syntheticEncryptedPdf([
+    '交易日期|摘要|提款|存款|轉入帳戶/備註',
+    '114/10/03|Encrypted lunch|280||Synthetic encrypted meal',
+    '114/10/04|Encrypted salary||3200|Synthetic encrypted payroll',
+  ], secretPass);
+  const base64Content = Buffer.from(pdfBytes).toString('base64');
+
+  try {
+    const page = await (await fetch(`${server.baseUrl}/accounting`)).text();
+    assert.match(page, /data-testid="accounting-statement-password-group"/);
+    assert.match(page, /data-testid="accounting-statement-password"/);
+
+    // 1. Initial preview attempt with locked PDF and no password -> zero-write, password_protected_pdf
+    const lockedResponse = await postJson(`${server.baseUrl}`, '/accounting/statement/preview', {
+      fileName: 'statement-locked.pdf',
+      contentBase64: base64Content,
+    });
+    const lockedBody = await lockedResponse.json() as {
+      ok: boolean;
+      data: {
+        previewSessionId: string;
+        format: string;
+        acceptedRowCount: number;
+        rejections: Array<{ code: string; reason: string }>;
+        errorCount: number;
+      };
+    };
+    assert.equal(lockedResponse.status, 200);
+    assert.equal(lockedBody.ok, true);
+    assert.equal(lockedBody.data.acceptedRowCount, 0);
+    assert.equal(lockedBody.data.rejections[0]?.code, 'password_protected_pdf');
+    assert.equal(repository.transactionCalls, 0);
+
+    // 2. Preview attempt with wrong password -> zero-write, incorrect_pdf_password, no password leaked
+    const wrongResponse = await postJson(`${server.baseUrl}`, '/accounting/statement/preview', {
+      fileName: 'statement-locked.pdf',
+      contentBase64: base64Content,
+      password: 'wrong-attempted-password',
+    });
+    const wrongBody = await wrongResponse.json() as {
+      ok: boolean;
+      data: {
+        previewSessionId: string;
+        format: string;
+        acceptedRowCount: number;
+        rejections: Array<{ code: string; reason: string }>;
+        errorCount: number;
+      };
+    };
+    assert.equal(wrongResponse.status, 200);
+    assert.equal(wrongBody.ok, true);
+    assert.equal(wrongBody.data.acceptedRowCount, 0);
+    assert.equal(wrongBody.data.rejections[0]?.code, 'incorrect_pdf_password');
+    assert.equal(wrongBody.data.rejections[0]?.reason, 'Incorrect PDF password.');
+    assert.doesNotMatch(JSON.stringify(wrongBody), /wrong-attempted-password/);
+    assert.equal(repository.transactionCalls, 0);
+
+    // 3. Preview attempt with correct password -> zero-write, successfully prepared preview session
+    const correctResponse = await postJson(`${server.baseUrl}`, '/accounting/statement/preview', {
+      fileName: 'statement-locked.pdf',
+      contentBase64: base64Content,
+      password: secretPass,
+    });
+    const correctBody = await correctResponse.json() as {
+      ok: boolean;
+      data: {
+        previewSessionId: string;
+        format: string;
+        acceptedRowCount: number;
+        rejectedRowCount: number;
+        errorCount: number;
+        rows: Array<{ description: string }>;
+      };
+    };
+    assert.equal(correctResponse.status, 200);
+    assert.equal(correctBody.ok, true);
+    assert.equal(correctBody.data.format, 'pdf');
+    assert.equal(correctBody.data.acceptedRowCount, 2);
+    assert.equal(correctBody.data.rejectedRowCount, 0);
+    assert.equal(correctBody.data.errorCount, 0);
+    assert.equal(correctBody.data.rows[0]?.description, 'Encrypted lunch - Synthetic encrypted meal');
+    assert.equal(repository.transactionCalls, 0);
+
+    // Ensure secret password is never in the preview response
+    assert.doesNotMatch(JSON.stringify(correctBody), new RegExp(secretPass));
+
+    // 4. Commit preview through canonical path -> persisted in ledger
+    const commitResponse = await postJson(`${server.baseUrl}`, '/accounting/statement/commit', {
+      previewSessionId: correctBody.data.previewSessionId,
+      currency: 'TWD',
+    });
+    const commitBody = await commitResponse.json() as {
+      ok: boolean;
+      data: { status: string; committedTransactionCount: number; committedBalanceCount: number };
+    };
+    assert.equal(commitResponse.status, 200);
+    assert.equal(commitBody.ok, true);
+    assert.equal(commitBody.data.status, 'committed');
+    assert.equal(commitBody.data.committedTransactionCount, 2);
+    assert.equal(repository.transactionCalls, 1);
+    assert.equal(repository.listActiveTransactions(actor.householdId).length, 2);
+
+    // Verify after-commit ledger view
+    const afterCommit = await (await fetch(`${server.baseUrl}/accounting?statementImported=1`)).text();
+    assert.match(afterCommit, /data-testid="accounting-statement-import-success"/);
+    assert.match(afterCommit, /data-testid="accounting-transaction-count">2/);
+    assert.doesNotMatch(afterCommit, new RegExp(secretPass));
+  } finally {
+    await server.stop();
+  }
+});
+
+test('password-protected PDF with balances recovers balance snapshots faithfully', async () => {
+  const repository = new ObservedAccountingMigrationRepository();
+  const context = createSessionWorkflowContext({ repository });
+  const actor = syntheticActor('pdf-pw-bal-household', 'pdf-pw-bal-subject');
+  const secretPass = 'synthetic-balance-secret-99';
+
+  const pdfBytes = syntheticEncryptedPdf([
+    '資料日期:2025/10/31',
+    '臺幣活存 0325000***001 TWD 8,900.00',
+    '外幣活存 0325000***002 USD 350.00',
+    '交易日期|摘要|提款|存款|轉入帳戶/備註',
+    '114/10/03|Encrypted lunch|280||Synthetic encrypted meal',
+  ], secretPass);
+
+  const preview = await context.workflow.startStatementPreview(actor, {
+    fileName: 'statement-balances-locked.pdf',
+    bytes: pdfBytes,
+    password: secretPass,
+  });
+
+  assert.equal(preview.status, 'success');
+  if (preview.status !== 'success') return;
+  assert.equal(preview.value.acceptedRowCount, 1);
+  assert.equal(preview.value.acceptedBalanceCount, 2);
+  assert.equal(preview.value.rejectedBalanceCount, 0);
+  assert.equal(preview.value.balanceStatus, 'recovered');
+
+  const plan = await context.workflow.prepareStatementPlan(actor, preview.value.previewSessionId, 'TWD');
+  assert.equal(plan.status, 'success');
+  if (plan.status !== 'success' || !plan.value.ready) return;
+
+  const commit = await context.workflow.commitStatementPlan(actor, plan.value.planSessionId);
+  assert.equal(commit.status, 'success');
+  if (commit.status !== 'success') return;
+  assert.equal(commit.value.committedTransactionCount, 1);
+  assert.equal(commit.value.committedBalanceCount, 2);
+
+  assert.equal(repository.listActiveTransactions(actor.householdId).length, 1);
+  assert.equal(repository.listActiveBalances(actor.householdId).length, 2);
 });

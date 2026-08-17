@@ -370,6 +370,10 @@ const renderStatementImportPanel = (): string => `
         <p class="record-meta">Choose a CSV, XLSX, or text-based PDF statement. Preview is non-mutating; only an explicit commit writes accepted transactions and recovered balance snapshots to this trusted household ledger.</p>
         <label class="field-label" for="accounting-statement-file">Statement file</label>
         <input id="accounting-statement-file" data-testid="accounting-statement-file" type="file" accept=".csv,.xlsx,.pdf">
+        <div class="field-group" data-testid="accounting-statement-password-group" hidden>
+          <label class="field-label" for="accounting-statement-password">PDF Password (required for password-protected statements)</label>
+          <input id="accounting-statement-password" data-testid="accounting-statement-password" type="password" placeholder="Enter PDF password" autocomplete="off">
+        </div>
         <label class="field-label" for="accounting-statement-currency">Currency for transactions (required when transaction rows are present)</label>
         <input id="accounting-statement-currency" data-testid="accounting-statement-currency" placeholder="e.g. TWD" autocomplete="off">
         <div class="import-actions">
@@ -382,6 +386,8 @@ const renderStatementImportPanel = (): string => `
       <script>
         (() => {
           const fileInput = document.querySelector('[data-testid="accounting-statement-file"]');
+          const passwordGroup = document.querySelector('[data-testid="accounting-statement-password-group"]');
+          const passwordInput = document.querySelector('[data-testid="accounting-statement-password"]');
           const currencyInput = document.querySelector('[data-testid="accounting-statement-currency"]');
           const previewButton = document.querySelector('[data-testid="accounting-statement-preview-button"]');
           const commitButton = document.querySelector('[data-testid="accounting-statement-commit-button"]');
@@ -394,6 +400,11 @@ const renderStatementImportPanel = (): string => `
           const setStatus = (message, state) => {
             status.textContent = message;
             status.dataset.state = state;
+          };
+
+          const resetPasswordState = () => {
+            if (passwordInput) passwordInput.value = '';
+            if (passwordGroup) passwordGroup.hidden = true;
           };
 
           const resetPreview = () => {
@@ -493,6 +504,7 @@ const renderStatementImportPanel = (): string => `
           fileInput.addEventListener('change', () => {
             selectedFile = fileInput.files?.[0] ?? null;
             resetPreview();
+            resetPasswordState();
             previewButton.disabled = selectedFile === null;
             if (selectedFile === null) {
               setStatus('Choose a .csv, .xlsx, or .pdf file, then preview it.', 'pending');
@@ -500,6 +512,15 @@ const renderStatementImportPanel = (): string => `
               setStatus('Ready to preview ' + selectedFile.name + '.', 'pending');
             }
           });
+
+          if (passwordInput) {
+            passwordInput.addEventListener('keydown', (event) => {
+              if (event.key === 'Enter') {
+                event.preventDefault();
+                if (!previewButton.disabled) previewButton.click();
+              }
+            });
+          }
 
           currencyInput.addEventListener('input', () => {
             if (previewData) {
@@ -515,10 +536,14 @@ const renderStatementImportPanel = (): string => `
             previewButton.disabled = true;
             setStatus('Parsing the statement and preparing a non-mutating preview…', 'pending');
             try {
-              const result = await postJson('${ACCOUNTING_STATEMENT_PREVIEW_PATH}', {
+              const payload = {
                 fileName: selectedFile.name,
                 contentBase64: await base64For(selectedFile),
-              });
+              };
+              if (passwordInput && passwordInput.value) {
+                payload.password = passwordInput.value;
+              }
+              const result = await postJson('${ACCOUNTING_STATEMENT_PREVIEW_PATH}', payload);
               if (!result.body.ok) {
                 setStatus('The statement preview could not be created.', 'error');
                 previewButton.disabled = false;
@@ -527,15 +552,32 @@ const renderStatementImportPanel = (): string => `
               previewSessionId = result.body.data.previewSessionId;
               previewData = result.body.data;
               renderPreview(previewData);
-              if (previewData.errorCount > 0) {
+
+              const hasPasswordIssue = previewData.rejections.some(r => r.code === 'password_protected_pdf');
+              const hasWrongPassword = previewData.rejections.some(r => r.code === 'incorrect_pdf_password');
+
+              if (hasPasswordIssue) {
+                if (passwordGroup) passwordGroup.hidden = false;
+                if (passwordInput) passwordInput.focus();
+                setStatus('This statement is password-protected. Enter the PDF password and preview again.', 'error');
+              } else if (hasWrongPassword) {
+                if (passwordGroup) passwordGroup.hidden = false;
+                if (passwordInput) {
+                  passwordInput.value = '';
+                  passwordInput.focus();
+                }
+                setStatus('Incorrect PDF password. Check the password and preview again.', 'error');
+              } else if (previewData.errorCount > 0) {
                 setStatus('The statement has structural errors. Correct it and preview again.', 'error');
               } else if (previewData.acceptedRowCount + previewData.acceptedBalanceCount === 0) {
                 setStatus('No valid transaction rows or balance snapshots are available to commit.', 'error');
               } else if (currencyInput.value.trim() === '') {
+                resetPasswordState();
                 setStatus(previewData.currencyRequired
                   ? 'Preview succeeded. Enter the transaction currency before committing.'
                   : 'Preview succeeded. Inspect the balance snapshots, then choose Commit Statement explicitly.', 'success');
               } else {
+                resetPasswordState();
                 setStatus('Preview succeeded. Inspect the transactions and balance snapshots, then choose Commit Statement explicitly.', 'success');
               }
               commitButton.disabled = previewData.acceptedRowCount + previewData.acceptedBalanceCount === 0
@@ -879,10 +921,17 @@ const decodeBase64 = (value: unknown): Uint8Array | undefined => {
 };
 
 const parseStatementPreviewRequest = (value: unknown): AccountingStatementFileInput | undefined => {
-  if (!isPlainObject(value) || !hasExactKeys(value, ['fileName', 'contentBase64'])) return undefined;
+  if (!isPlainObject(value)) return undefined;
+  if (!hasExactKeys(value, ['fileName', 'contentBase64']) && !hasExactKeys(value, ['fileName', 'contentBase64', 'password'])) {
+    return undefined;
+  }
   if (!isNonEmptyString(value.fileName)) return undefined;
   const bytes = decodeBase64(value.contentBase64);
-  return bytes === undefined ? undefined : { fileName: value.fileName, bytes };
+  if (bytes === undefined) return undefined;
+  const password = 'password' in value && typeof value.password === 'string' && value.password.length > 0
+    ? value.password
+    : undefined;
+  return { fileName: value.fileName, bytes, ...(password !== undefined ? { password } : {}) };
 };
 
 const parseStatementCommitRequest = (value: unknown): {

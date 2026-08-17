@@ -735,13 +735,17 @@ const parseXlsx = (
   }
 };
 
-export function parseAccountingStatement({
-  fileName,
-  bytes,
-}: {
+export interface AccountingStatementInput {
   readonly fileName: string;
   readonly bytes: Uint8Array;
-}): AccountingStatementParseResult {
+  readonly password?: string;
+}
+
+export async function parseAccountingStatement({
+  fileName,
+  bytes,
+  password,
+}: AccountingStatementInput): Promise<AccountingStatementParseResult> {
   if (typeof fileName !== 'string' || fileName.trim() === '') {
     return emptyResult(undefined, fileIssue('unsupported_extension', 'A .csv, .xlsx, or .pdf file name is required.'));
   }
@@ -790,7 +794,7 @@ export function parseAccountingStatement({
     matrix = workbookResult.matrix ?? [];
     worksheetName = workbookResult.worksheetName;
   } else {
-    const extracted = extractAccountingPdfText(bytes);
+    const extracted = await extractAccountingPdfText(bytes, password);
     if (extracted.issue !== undefined) {
       return emptyResult(format, fileIssue(extracted.issue.code, extracted.issue.reason));
     }
