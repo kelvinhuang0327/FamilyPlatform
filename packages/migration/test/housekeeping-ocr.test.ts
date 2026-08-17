@@ -348,7 +348,9 @@ describe('Housekeeping OCR server boundary', () => {
       assert.equal(page.status, 200);
       assert.match(page.bodyText, /data-testid="housekeeping-ocr"/);
       assert.match(page.bodyText, /id="ocr-file"/);
-      assert.match(page.bodyText, /Use synthetic image/);
+      assert.match(page.bodyText, /accept="image\/jpeg,image\/png"/);
+      assert.doesNotMatch(page.bodyText, /Use synthetic image/);
+      assert.doesNotMatch(page.bodyText, /id="ocr-synthetic-button"/);
       assert.match(page.bodyText, /Confirm and save record/);
       assert.match(page.bodyText, /Cancel preview/);
       assert.doesNotMatch(page.bodyText, /GoogleGenerativeAI|gemini|apiKey|client credential/i);

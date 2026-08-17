@@ -741,11 +741,10 @@ const renderHousekeepingHtml = (): string => `<!doctype html>
     </section>
 
     <section class="panel" aria-labelledby="ocr-title" data-testid="housekeeping-ocr">
-      <div class="record-header"><div><h2 id="ocr-title">OCR preview</h2><p class="ocr-help">Choose a supported synthetic image or a local JPEG/PNG. OCR runs through the local server boundary and returns a preview; nothing is saved until you explicitly confirm.</p></div></div>
+      <div class="record-header"><div><h2 id="ocr-title">OCR preview</h2><p class="ocr-help">Choose a local JPEG or PNG. OCR runs through the local server boundary and returns a preview; nothing is saved until you explicitly confirm.</p></div></div>
       <form id="ocr-form">
         <div class="ocr-actions">
           <label>Housekeeping image<input id="ocr-file" type="file" accept="image/jpeg,image/png"></label>
-          <button id="ocr-synthetic-button" class="secondary" type="button">Use synthetic image</button>
           <button id="ocr-submit-button" type="submit">Preview OCR</button>
         </div>
       </form>
@@ -805,7 +804,6 @@ const renderHousekeepingHtml = (): string => `<!doctype html>
       const addRoomMappingButton = document.getElementById('add-room-mapping-button');
       const ocrForm = document.getElementById('ocr-form');
       const ocrFile = document.getElementById('ocr-file');
-      const ocrSyntheticButton = document.getElementById('ocr-synthetic-button');
       const ocrSubmitButton = document.getElementById('ocr-submit-button');
       const ocrState = document.getElementById('ocr-state');
       const ocrPreview = document.getElementById('ocr-preview');
@@ -841,8 +839,6 @@ const renderHousekeepingHtml = (): string => `<!doctype html>
         }
         return payload;
       };
-
-      const SYNTHETIC_PNG_BASE64 = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=';
 
       const readFileAsBase64 = (file) => new Promise((resolve, reject) => {
         const reader = new FileReader();
@@ -1141,12 +1137,6 @@ const renderHousekeepingHtml = (): string => `<!doctype html>
         if (target) target.closest('[data-mapping-row]').remove();
       });
 
-      const syntheticFile = () => {
-        const binary = atob(SYNTHETIC_PNG_BASE64);
-        const bytes = Uint8Array.from(binary, character => character.charCodeAt(0));
-        return new File([bytes], 'synthetic-housekeeping.png', { type: 'image/png' });
-      };
-
       ocrFile.addEventListener('change', () => {
         selectedOcrFile = ocrFile.files?.[0] || null;
         currentOcrPreview = null;
@@ -1157,18 +1147,10 @@ const renderHousekeepingHtml = (): string => `<!doctype html>
         ocrState.className = 'state';
       });
 
-      ocrSyntheticButton.addEventListener('click', () => {
-        selectedOcrFile = syntheticFile();
-        currentOcrPreview = null;
-        ocrPreview.hidden = true;
-        ocrState.textContent = 'Synthetic image selected. Ready for a server-side preview.';
-        ocrState.className = 'state';
-      });
-
       ocrForm.addEventListener('submit', async (event) => {
         event.preventDefault();
         if (selectedOcrFile === null) {
-          ocrState.textContent = 'Choose an image or use the synthetic image first.';
+          ocrState.textContent = 'Choose a JPEG or PNG image first.';
           ocrState.className = 'state error';
           return;
         }
