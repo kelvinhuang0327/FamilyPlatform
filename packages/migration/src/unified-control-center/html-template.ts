@@ -189,6 +189,33 @@ export function renderUnifiedControlCenterHtml(data: UnifiedControlCenterResult)
       margin-top: 1.25rem;
       padding: 0.8rem;
     }
+    .ocr-status {
+      background: rgba(88, 166, 255, 0.08);
+      border-left: 3px solid var(--accent-blue);
+      border-radius: 4px;
+      color: var(--text-primary);
+      font-size: 0.88rem;
+      margin-top: 0.75rem;
+      padding: 0.8rem;
+    }
+    .ocr-status dl {
+      margin: 0.35rem 0 0;
+    }
+    .ocr-status dt {
+      color: var(--text-muted, var(--text-secondary, #8b949e));
+      font-size: 0.75rem;
+      font-weight: 700;
+      letter-spacing: 0.04em;
+      margin-top: 0.55rem;
+      text-transform: uppercase;
+    }
+    .ocr-status dt:first-of-type {
+      margin-top: 0;
+    }
+    .ocr-status dd {
+      margin: 0.15rem 0 0;
+      font-weight: 600;
+    }
     .section-kicker {
       color: var(--accent-blue);
       font-size: 0.78rem;
@@ -484,6 +511,19 @@ export function renderUnifiedControlCenterHtml(data: UnifiedControlCenterResult)
         `).join('')}
       </div>
       <p class="scope-note"><strong>Deferred scope:</strong> ${escapeHtml(showcase.deferredScopeNote)}</p>
+      <aside class="ocr-status" aria-label="Housekeeping OCR current status">
+        <p class="section-kicker">Housekeeping OCR</p>
+        <dl>
+          <dt>Secure server architecture</dt>
+          <dd>${escapeHtml(showcase.housekeepingOcrStatus.architecture)}</dd>
+          <dt>Gemini server adapter</dt>
+          <dd>${escapeHtml(showcase.housekeepingOcrStatus.geminiAdapter)}</dd>
+          <dt>Live Gemini verification</dt>
+          <dd>${escapeHtml(showcase.housekeepingOcrStatus.liveVerification)} — ${escapeHtml(showcase.housekeepingOcrStatus.deferredReason)}</dd>
+          <dt>Production OCR accuracy</dt>
+          <dd>${escapeHtml(showcase.housekeepingOcrStatus.productionAccuracy)}</dd>
+        </dl>
+      </aside>
     </section>
 
     <!-- 0. Unified Migration Readiness Decision Panel -->

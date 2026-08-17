@@ -88,11 +88,21 @@ export interface DemoDataBoundary {
   readonly householdPerformanceNote: string;
 }
 
+export interface DemoHousekeepingOcrStatus {
+  readonly architecture: 'READY';
+  readonly geminiAdapter: 'IMPLEMENTED';
+  readonly liveVerification: 'DEFERRED';
+  readonly deferredReason: 'runtime credential provisioning unavailable';
+  readonly productionAccuracy: 'NOT_ESTABLISHED';
+  readonly approvedShowcaseItem: false;
+}
+
 export interface DemoShowcase {
   readonly title: string;
   readonly scopeLabel: string;
   readonly productAreas: readonly DemoProductArea[];
   readonly deferredScopeNote: string;
+  readonly housekeepingOcrStatus: DemoHousekeepingOcrStatus;
   readonly dataBoundary: DemoDataBoundary;
 }
 
@@ -334,8 +344,16 @@ export function computeUnifiedControlCenterResult(input: {
         highlight: '11 safe session-only migrated games',
       },
     ],
+    housekeepingOcrStatus: {
+      architecture: 'READY',
+      geminiAdapter: 'IMPLEMENTED',
+      liveVerification: 'DEFERRED',
+      deferredReason: 'runtime credential provisioning unavailable',
+      productionAccuracy: 'NOT_ESTABLISHED',
+      approvedShowcaseItem: false,
+    },
     deferredScopeNote:
-      'Privacy-, child-data-, and AI-redesign features are excluded from this approved migration scope. Housekeeping OCR remains SERVER_SIDE_AI_REDESIGN_REQUIRED.',
+      'Privacy- and child-data features remain excluded from this approved migration scope. Housekeeping OCR is adjacent readiness, not an approved showcase item: secure server OCR architecture READY; Gemini server adapter IMPLEMENTED; live Gemini verification DEFERRED — runtime credential provisioning unavailable; production OCR accuracy NOT ESTABLISHED.',
     dataBoundary: {
       label: 'Synthetic Evaluation',
       accuracyNote: 'Not Production Accuracy',

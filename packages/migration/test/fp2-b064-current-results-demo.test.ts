@@ -55,7 +55,23 @@ describe('FP2-B064 current results demo surface', () => {
         'Monthly dashboard',
       ]);
       assert.match(status.showcase.productAreas[0]?.highlight ?? '', /PDF.*balance|balance.*PDF/i);
-      assert.match(status.showcase.deferredScopeNote, /SERVER_SIDE_AI_REDESIGN_REQUIRED/);
+      assert.equal(status.showcase.housekeepingOcrStatus.architecture, 'READY');
+      assert.equal(status.showcase.housekeepingOcrStatus.geminiAdapter, 'IMPLEMENTED');
+      assert.equal(status.showcase.housekeepingOcrStatus.liveVerification, 'DEFERRED');
+      assert.equal(
+        status.showcase.housekeepingOcrStatus.deferredReason,
+        'runtime credential provisioning unavailable',
+      );
+      assert.equal(status.showcase.housekeepingOcrStatus.productionAccuracy, 'NOT_ESTABLISHED');
+      assert.equal(status.showcase.housekeepingOcrStatus.approvedShowcaseItem, false);
+      assert.match(status.showcase.deferredScopeNote, /secure server OCR architecture READY/);
+      assert.match(status.showcase.deferredScopeNote, /Gemini server adapter IMPLEMENTED/);
+      assert.match(status.showcase.deferredScopeNote, /live Gemini verification DEFERRED/);
+      assert.match(status.showcase.deferredScopeNote, /runtime credential provisioning unavailable/);
+      assert.match(status.showcase.deferredScopeNote, /production OCR accuracy NOT ESTABLISHED/);
+      assert.match(status.showcase.deferredScopeNote, /not an approved showcase item/i);
+      assert.doesNotMatch(status.showcase.deferredScopeNote, /SERVER_SIDE_AI_REDESIGN_REQUIRED/);
+      assert.doesNotMatch(status.showcase.deferredScopeNote, /live Gemini (has )?succeeded|production-ready|credential currently exists/i);
       assert.equal(status.showcase.dataBoundary.label, 'Synthetic Evaluation');
       assert.equal(status.showcase.dataBoundary.accuracyNote, 'Not Production Accuracy');
       assert.equal(status.showcase.dataBoundary.householdPerformanceNote, 'Not Real Household Performance');
@@ -76,14 +92,27 @@ describe('FP2-B064 current results demo surface', () => {
         'Records + statistics + reports + XLSX',
         'Checklist/config + printable output',
         '11 safe session-only migrated games',
-        'SERVER_SIDE_AI_REDESIGN_REQUIRED',
+        'secure server OCR architecture READY',
+        'Gemini server adapter IMPLEMENTED',
+        'live Gemini verification DEFERRED',
+        'runtime credential provisioning unavailable',
+        'production OCR accuracy NOT ESTABLISHED',
+        'Housekeeping OCR',
+        status.showcase.housekeepingOcrStatus.architecture,
+        status.showcase.housekeepingOcrStatus.geminiAdapter,
+        status.showcase.housekeepingOcrStatus.liveVerification,
+        status.showcase.housekeepingOcrStatus.deferredReason,
+        status.showcase.housekeepingOcrStatus.productionAccuracy,
         'Synthetic Evaluation',
         'Not Production Accuracy',
         'Not Real Household Performance',
       ]) {
         assert.ok(html.includes(marker), `Missing /demo marker: ${marker}`);
       }
+      assert.doesNotMatch(html, /SERVER_SIDE_AI_REDESIGN_REQUIRED/);
       assert.doesNotMatch(html, /100%[^<\n]{0,80}legacy[^<\n]{0,80}migrat/i);
+      assert.match(html, /Housekeeping[\s\S]{0,400}6 \/ 6/);
+      assert.doesNotMatch(html, /live Gemini (has )?succeeded|production-ready OCR|Gemini credential currently exists/i);
     } finally {
       await launcher.stop();
       await rm(tempDir, { recursive: true, force: true });
