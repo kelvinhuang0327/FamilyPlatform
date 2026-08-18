@@ -38,7 +38,7 @@ describe('FP2-B064 current results demo surface', () => {
       assert.deepEqual(
         status.showcase.productAreas.map(area => [area.name, area.completedCount, area.approvedCount, area.percentage]),
         [
-          ['Accounting', 7, 7, 100],
+          ['Accounting', 8, 8, 100],
           ['Gallery', 6, 6, 100],
           ['Housekeeping', 6, 6, 100],
           ['Mission', 3, 3, 100],
@@ -51,6 +51,7 @@ describe('FP2-B064 current results demo surface', () => {
         'CSV/XLSX statement import',
         'PDF statement import',
         'Account balance snapshot preview/commit',
+        'Password-protected PDF statement import',
         'XLSX export',
         'Monthly dashboard',
       ]);
@@ -85,6 +86,7 @@ describe('FP2-B064 current results demo surface', () => {
         'CSV/XLSX statement import',
         'PDF statement import',
         'Account balance snapshot preview/commit',
+        'Password-protected PDF statement import',
         'XLSX export',
         'Monthly dashboard',
         'PDF statements + balance snapshots',
@@ -109,10 +111,18 @@ describe('FP2-B064 current results demo surface', () => {
       ]) {
         assert.ok(html.includes(marker), `Missing /demo marker: ${marker}`);
       }
+      assert.match(html, /Accounting[\s\S]{0,400}8 \/ 8/);
       assert.doesNotMatch(html, /SERVER_SIDE_AI_REDESIGN_REQUIRED/);
       assert.doesNotMatch(html, /100%[^<\n]{0,80}legacy[^<\n]{0,80}migrat/i);
       assert.match(html, /Housekeeping[\s\S]{0,400}6 \/ 6/);
       assert.doesNotMatch(html, /live Gemini (has )?succeeded|production-ready OCR|Gemini credential currently exists/i);
+
+      // Security boundary assertions
+      const statusJsonText = JSON.stringify(status);
+      assert.doesNotMatch(html, /password\s*[:=]\s*["'][^"']+["']/i);
+      assert.doesNotMatch(statusJsonText, /password\s*[:=]\s*["'][^"']+["']/i);
+      assert.doesNotMatch(html, /persist(ed|ing)?\s+password/i);
+      assert.doesNotMatch(statusJsonText, /persist(ed|ing)?\s+password/i);
     } finally {
       await launcher.stop();
       await rm(tempDir, { recursive: true, force: true });

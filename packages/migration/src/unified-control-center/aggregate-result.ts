@@ -271,8 +271,8 @@ export function computeUnifiedControlCenterResult(input: {
         id: 'accounting',
         name: 'Accounting',
         scopeLabel: 'Accounting Operational',
-        completedCount: 7,
-        approvedCount: 7,
+        completedCount: 8,
+        approvedCount: 8,
         percentage: 100,
         approvedItems: [
           'Transaction CRUD',
@@ -280,6 +280,7 @@ export function computeUnifiedControlCenterResult(input: {
           'CSV/XLSX statement import',
           'PDF statement import',
           'Account balance snapshot preview/commit',
+          'Password-protected PDF statement import',
           'XLSX export',
           'Monthly dashboard',
         ],
