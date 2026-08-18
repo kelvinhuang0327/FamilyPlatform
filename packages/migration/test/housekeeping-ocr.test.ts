@@ -358,4 +358,77 @@ describe('Housekeeping OCR server boundary', () => {
       await server.close();
     }
   });
+
+  test('provider-unavailable state returns 503, creates zero writes, does not substitute fake provider, and leaves manual entry fully usable with clear fallback guidance', async () => {
+    const directory = fs.mkdtempSync(path.join(runtimeRoot, 'provider-unavailable-fallback-'));
+    const householdId = 'household-unavailable-fallback';
+    const surface = createHousekeepingUserSurface({
+      databaseFilePath: path.join(directory, 'housekeeping.sqlite'),
+      resolveTrustedContext: trustedContextFor(householdId),
+      seedHouseholdId: householdId,
+      clock: { now: () => 1_786_032_000_000 },
+    });
+    const server = await startSurfaceServer(surface);
+    try {
+      const recordsBefore = await request(`${server.baseUrl}/housekeeping/api/records`);
+      assert.equal(recordsBefore.status, 200);
+      assert.equal(recordsBefore.json.ok, true);
+      const initialCount = recordsBefore.json.records.length;
+
+      const ocrResult = await request(
+        `${server.baseUrl}${HOUSEKEEPING_OCR_API_PATH}`,
+        jsonInit('POST', ocrBody()),
+      );
+      assert.equal(ocrResult.status, 503);
+      assert.equal(ocrResult.json.ok, false);
+      assert.equal(ocrResult.json.error.code, 'service_unavailable');
+
+      const recordsAfter = await request(`${server.baseUrl}/housekeeping/api/records`);
+      assert.equal(recordsAfter.status, 200);
+      assert.equal(recordsAfter.json.records.length, initialCount);
+      assert.deepEqual(recordsAfter.json.records, recordsBefore.json.records);
+
+      const page = await request(`${server.baseUrl}/housekeeping`);
+      assert.equal(page.status, 200);
+      assert.match(page.bodyText, /OCR is unavailable right now\. You can continue with manual Housekeeping entry\./);
+      assert.match(page.bodyText, /id="create-form"/);
+      assert.match(page.bodyText, /name="housekeeperName"/);
+      assert.match(page.bodyText, /name="date"/);
+      assert.match(page.bodyText, /name="roomNumber"/);
+      assert.match(page.bodyText, /name="cleaningType"/);
+      assert.doesNotMatch(page.bodyText, /GoogleGenerativeAI|GEMINI_API_KEY|HOUSEKEEPING_OCR_PROVIDER|client credential/i);
+
+      const manualCreate = await request(
+        `${server.baseUrl}/housekeeping/api/records`,
+        jsonInit('POST', {
+          housekeeperName: '手動輸入房務員',
+          date: '2026-08-15',
+          roomNumber: '302',
+          cleaningType: 'checkout',
+        }),
+      );
+      assert.equal(manualCreate.status, 200);
+      assert.equal(manualCreate.json.ok, true);
+      assert.equal(manualCreate.json.operation, 'created');
+      assert.equal(manualCreate.json.value.housekeeperName, '手動輸入房務員');
+
+      const recordsFinal = await request(`${server.baseUrl}/housekeeping/api/records`);
+      assert.equal(recordsFinal.json.records.length, initialCount + 1);
+      assert.equal(recordsFinal.json.records.at(-1).housekeeperName, '手動輸入房務員');
+    } finally {
+      await server.close();
+    }
+  });
+
+  test('client script does not perform automatic retry on unavailable OCR response', async () => {
+    const { surface } = createSurface('no-retry', createDeterministicFakeHousekeepingOcrProvider());
+    const server = await startSurfaceServer(surface);
+    try {
+      const page = await request(`${server.baseUrl}/housekeeping`);
+      assert.equal(page.status, 200);
+      assert.doesNotMatch(page.bodyText, /ocrSubmitButton.*setInterval|retryOcr|autoRetry/i);
+    } finally {
+      await server.close();
+    }
+  });
 });

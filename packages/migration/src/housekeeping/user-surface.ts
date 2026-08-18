@@ -835,7 +835,10 @@ const renderHousekeepingHtml = (): string => `<!doctype html>
         const response = await fetch(url, { ...options, headers: { 'Content-Type': 'application/json', ...(options.headers || {}) } });
         const payload = await response.json().catch(() => ({}));
         if (!response.ok || payload.ok === false) {
-          throw new Error(payload.error?.message || 'Housekeeping request failed.');
+          const error = new Error(payload.error?.message || 'Housekeeping request failed.');
+          error.status = response.status;
+          error.code = payload.error?.code;
+          throw error;
         }
         return payload;
       };
@@ -1171,9 +1174,20 @@ const renderHousekeepingHtml = (): string => `<!doctype html>
           ocrState.className = 'state';
           setFeedback('OCR preview ready. No Housekeeping record was written.');
         } catch (error) {
-          ocrState.textContent = error instanceof Error ? error.message : 'OCR preview could not be created.';
+          const isUnavailable = Boolean(
+            error && (
+              error.status === 503
+              || error.code === 'service_unavailable'
+              || error.code === 'ocr_provider_unavailable'
+              || (typeof error.message === 'string' && error.message.includes('Housekeeping OCR is not enabled'))
+            )
+          );
+          const message = isUnavailable
+            ? 'OCR is unavailable right now. You can continue with manual Housekeeping entry.'
+            : (error instanceof Error ? error.message : 'OCR preview could not be created.');
+          ocrState.textContent = message;
           ocrState.className = 'state error';
-          setFeedback(ocrState.textContent, true);
+          setFeedback(message, true);
         } finally {
           ocrSubmitButton.disabled = false;
         }

@@ -172,4 +172,40 @@ describe('Housekeeping OCR synthetic UI alignment', () => {
       await server.close();
     }
   });
+
+  test('provider-unavailable mode produces bounded error without fake fallback and preserves manual entry', async () => {
+    const directory = fs.mkdtempSync(path.join(runtimeRoot, 'unavailable-mode-'));
+    const householdId = 'household-unavailable-synthetic';
+    const surface = createHousekeepingUserSurface({
+      databaseFilePath: path.join(directory, 'housekeeping.sqlite'),
+      resolveTrustedContext: trustedContextFor(householdId),
+      seedHouseholdId: householdId,
+      clock: { now: () => 1_786_032_000_000 },
+      ocrServerConfig: { providerSelection: 'gemini' }, // unconfigured gemini (no key)
+    });
+    const server = await startSurfaceServer(surface);
+    try {
+      const before = await request(`${server.baseUrl}/housekeeping/api/records`);
+      const ocrAttempt = await request(
+        `${server.baseUrl}${HOUSEKEEPING_OCR_API_PATH}`,
+        jsonInit('POST', {
+          contentType: 'image/png',
+          data: CANONICAL_FIXTURE_BASE64,
+        }),
+      );
+      assert.equal(ocrAttempt.status, 503);
+      assert.equal(ocrAttempt.json.ok, false);
+      assert.equal(ocrAttempt.json.error.code, 'service_unavailable');
+
+      const after = await request(`${server.baseUrl}/housekeeping/api/records`);
+      assert.equal(after.json.records.length, before.json.records.length);
+
+      const page = await request(`${server.baseUrl}/housekeeping`);
+      assert.equal(page.status, 200);
+      assert.match(page.bodyText, /OCR is unavailable right now\. You can continue with manual Housekeeping entry\./);
+      assert.doesNotMatch(page.bodyText, /GEMINI_API_KEY|HOUSEKEEPING_OCR_PROVIDER|client credential/i);
+    } finally {
+      await server.close();
+    }
+  });
 });
