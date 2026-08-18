@@ -1209,9 +1209,20 @@ const renderHousekeepingHtml = (
               || (typeof error.message === 'string' && error.message.includes('Housekeeping OCR is not enabled'))
             )
           );
+          const isClientValidation = Boolean(
+            error && (
+              error.status === 413
+              || error.status === 415
+              || error.code === 'payload_too_large'
+              || error.code === 'unsupported_media'
+              || error.message === 'The selected image could not be read.'
+            )
+          );
           const message = isUnavailable
             ? 'OCR is unavailable right now. You can continue with manual Housekeeping entry.'
-            : (error instanceof Error ? error.message : 'OCR preview could not be created.');
+            : isClientValidation
+              ? (error instanceof Error ? error.message : 'The selected image is invalid.')
+              : 'OCR could not process this image right now. You can continue with manual Housekeeping entry or try again later.';
           ocrState.textContent = message;
           ocrState.className = 'state error';
           setFeedback(message, true);
