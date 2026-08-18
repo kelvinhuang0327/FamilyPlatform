@@ -90,7 +90,11 @@ export interface DemoDataBoundary {
 
 export interface DemoHousekeepingOcrStatus {
   readonly architecture: 'READY';
+  readonly secureArchitecture: 'READY';
   readonly geminiAdapter: 'IMPLEMENTED';
+  readonly availabilityPreflight: 'READY';
+  readonly providerUnavailableFallback: 'READY';
+  readonly providerFailureRecovery: 'READY';
   readonly liveVerification: 'DEFERRED';
   readonly deferredReason: 'runtime credential provisioning unavailable';
   readonly productionAccuracy: 'NOT_ESTABLISHED';
@@ -347,14 +351,18 @@ export function computeUnifiedControlCenterResult(input: {
     ],
     housekeepingOcrStatus: {
       architecture: 'READY',
+      secureArchitecture: 'READY',
       geminiAdapter: 'IMPLEMENTED',
+      availabilityPreflight: 'READY',
+      providerUnavailableFallback: 'READY',
+      providerFailureRecovery: 'READY',
       liveVerification: 'DEFERRED',
       deferredReason: 'runtime credential provisioning unavailable',
       productionAccuracy: 'NOT_ESTABLISHED',
       approvedShowcaseItem: false,
     },
     deferredScopeNote:
-      'Privacy- and child-data features remain excluded from this approved migration scope. Housekeeping OCR is adjacent readiness, not an approved showcase item: secure server OCR architecture READY; Gemini server adapter IMPLEMENTED; live Gemini verification DEFERRED — runtime credential provisioning unavailable; production OCR accuracy NOT ESTABLISHED.',
+      'Privacy- and child-data features remain excluded from this approved migration scope. Housekeeping OCR is adjacent readiness, not an approved showcase item: secure server OCR architecture READY; Gemini server adapter IMPLEMENTED; OCR availability preflight READY (checked before submission); provider-unavailable fallback READY with manual-entry path; provider-failure recovery READY with no writes/retries; live Gemini verification DEFERRED — runtime credential provisioning unavailable; production OCR accuracy NOT ESTABLISHED.',
     dataBoundary: {
       label: 'Synthetic Evaluation',
       accuracyNote: 'Not Production Accuracy',

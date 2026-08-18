@@ -57,7 +57,11 @@ describe('FP2-B064 current results demo surface', () => {
       ]);
       assert.match(status.showcase.productAreas[0]?.highlight ?? '', /PDF.*balance|balance.*PDF/i);
       assert.equal(status.showcase.housekeepingOcrStatus.architecture, 'READY');
+      assert.equal(status.showcase.housekeepingOcrStatus.secureArchitecture, 'READY');
       assert.equal(status.showcase.housekeepingOcrStatus.geminiAdapter, 'IMPLEMENTED');
+      assert.equal(status.showcase.housekeepingOcrStatus.availabilityPreflight, 'READY');
+      assert.equal(status.showcase.housekeepingOcrStatus.providerUnavailableFallback, 'READY');
+      assert.equal(status.showcase.housekeepingOcrStatus.providerFailureRecovery, 'READY');
       assert.equal(status.showcase.housekeepingOcrStatus.liveVerification, 'DEFERRED');
       assert.equal(
         status.showcase.housekeepingOcrStatus.deferredReason,
@@ -68,6 +72,9 @@ describe('FP2-B064 current results demo surface', () => {
       assert.match(status.showcase.deferredScopeNote, /secure server OCR architecture READY/);
       assert.match(status.showcase.deferredScopeNote, /Gemini server adapter IMPLEMENTED/);
       assert.match(status.showcase.deferredScopeNote, /live Gemini verification DEFERRED/);
+      assert.match(status.showcase.deferredScopeNote, /availability preflight READY/i);
+      assert.match(status.showcase.deferredScopeNote, /provider[- ]?unavailable fallback READY/i);
+      assert.match(status.showcase.deferredScopeNote, /provider-failure recovery READY/i);
       assert.match(status.showcase.deferredScopeNote, /runtime credential provisioning unavailable/);
       assert.match(status.showcase.deferredScopeNote, /production OCR accuracy NOT ESTABLISHED/);
       assert.match(status.showcase.deferredScopeNote, /not an approved showcase item/i);
@@ -95,12 +102,19 @@ describe('FP2-B064 current results demo surface', () => {
         'Checklist/config + printable output',
         '11 safe session-only migrated games',
         'secure server OCR architecture READY',
+        'OCR availability preflight READY',
         'Gemini server adapter IMPLEMENTED',
         'live Gemini verification DEFERRED',
+        'manual entry remains usable',
+        'no writes or retries',
         'runtime credential provisioning unavailable',
         'production OCR accuracy NOT ESTABLISHED',
         'Housekeeping OCR',
         status.showcase.housekeepingOcrStatus.architecture,
+        status.showcase.housekeepingOcrStatus.secureArchitecture,
+        status.showcase.housekeepingOcrStatus.availabilityPreflight,
+        status.showcase.housekeepingOcrStatus.providerUnavailableFallback,
+        status.showcase.housekeepingOcrStatus.providerFailureRecovery,
         status.showcase.housekeepingOcrStatus.geminiAdapter,
         status.showcase.housekeepingOcrStatus.liveVerification,
         status.showcase.housekeepingOcrStatus.deferredReason,

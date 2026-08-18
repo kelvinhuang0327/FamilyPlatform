@@ -515,9 +515,15 @@ export function renderUnifiedControlCenterHtml(data: UnifiedControlCenterResult)
         <p class="section-kicker">Housekeeping OCR</p>
         <dl>
           <dt>Secure server architecture</dt>
-          <dd>${escapeHtml(showcase.housekeepingOcrStatus.architecture)}</dd>
+          <dd>${escapeHtml(showcase.housekeepingOcrStatus.architecture)} (secure server boundary)</dd>
           <dt>Gemini server adapter</dt>
           <dd>${escapeHtml(showcase.housekeepingOcrStatus.geminiAdapter)}</dd>
+          <dt>OCR availability preflight</dt>
+          <dd>${escapeHtml(showcase.housekeepingOcrStatus.availabilityPreflight)} — checked before each submission.</dd>
+          <dt>Unavailable fallback</dt>
+          <dd>${escapeHtml(showcase.housekeepingOcrStatus.providerUnavailableFallback)} — manual entry remains usable.</dd>
+          <dt>Provider-failure recovery</dt>
+          <dd>${escapeHtml(showcase.housekeepingOcrStatus.providerFailureRecovery)} — no writes or retries.</dd>
           <dt>Live Gemini verification</dt>
           <dd>${escapeHtml(showcase.housekeepingOcrStatus.liveVerification)} — ${escapeHtml(showcase.housekeepingOcrStatus.deferredReason)}</dd>
           <dt>Production OCR accuracy</dt>
