@@ -216,8 +216,11 @@ export interface HousekeepingUserSurfaceOptions {
   readonly ocrServerConfig?: HousekeepingOcrServerConfiguration | undefined;
 }
 
+export type HousekeepingOcrAvailability = 'available' | 'unavailable';
+
 export interface HousekeepingUserSurface {
   readonly pageHtml: string;
+  readonly ocrAvailability: HousekeepingOcrAvailability;
   handleRequest(req: http.IncomingMessage, res: http.ServerResponse): Promise<void>;
   close(): void;
 }
@@ -616,7 +619,9 @@ const seedHousekeepingRepository = (
   }
 };
 
-const renderHousekeepingHtml = (): string => `<!doctype html>
+const renderHousekeepingHtml = (
+  ocrAvailability: HousekeepingOcrAvailability = 'available',
+): string => `<!doctype html>
 <html lang="en">
 <head>
   <meta charset="utf-8">
@@ -740,15 +745,15 @@ const renderHousekeepingHtml = (): string => `<!doctype html>
       </form>
     </section>
 
-    <section class="panel" aria-labelledby="ocr-title" data-testid="housekeeping-ocr">
+    <section class="panel" aria-labelledby="ocr-title" data-testid="housekeeping-ocr" data-ocr-availability="${ocrAvailability}">
       <div class="record-header"><div><h2 id="ocr-title">OCR preview</h2><p class="ocr-help">Choose a local JPEG or PNG. OCR runs through the local server boundary and returns a preview; nothing is saved until you explicitly confirm.</p></div></div>
       <form id="ocr-form">
         <div class="ocr-actions">
           <label>Housekeeping image<input id="ocr-file" type="file" accept="image/jpeg,image/png"></label>
-          <button id="ocr-submit-button" type="submit">Preview OCR</button>
+          <button id="ocr-submit-button" type="submit"${ocrAvailability === 'unavailable' ? ' disabled aria-disabled="true"' : ''}>Preview OCR</button>
         </div>
       </form>
-      <div id="ocr-state" class="state" role="status" aria-live="polite">No OCR image selected.</div>
+      <div id="ocr-state" class="state" role="status" aria-live="polite">${ocrAvailability === 'unavailable' ? 'OCR unavailable — manual Housekeeping entry is still available.' : 'No OCR image selected.'}</div>
       <div id="ocr-preview" class="ocr-preview" data-testid="housekeeping-ocr-preview" hidden>
         <h3>Review extracted fields</h3>
         <form id="ocr-preview-form">
@@ -802,6 +807,8 @@ const renderHousekeepingHtml = (): string => `<!doctype html>
       const statsResult = document.getElementById('stats-result');
       const addRoomBonusConfigButton = document.getElementById('add-room-bonus-config-button');
       const addRoomMappingButton = document.getElementById('add-room-mapping-button');
+      const ocrSection = document.querySelector('[data-testid="housekeeping-ocr"]');
+      const ocrAvailability = ocrSection?.dataset.ocrAvailability === 'unavailable' ? 'unavailable' : 'available';
       const ocrForm = document.getElementById('ocr-form');
       const ocrFile = document.getElementById('ocr-file');
       const ocrSubmitButton = document.getElementById('ocr-submit-button');
@@ -865,7 +872,13 @@ const renderHousekeepingHtml = (): string => `<!doctype html>
         ocrPreview.hidden = true;
         ocrSummaryFields.innerHTML = '';
         ocrRoomList.innerHTML = '';
-        ocrState.textContent = message;
+        if (ocrAvailability === 'unavailable') {
+          ocrSubmitButton.disabled = true;
+          ocrState.textContent = 'OCR unavailable — manual Housekeeping entry is still available.';
+        } else {
+          ocrSubmitButton.disabled = false;
+          ocrState.textContent = message;
+        }
         ocrState.className = 'state';
       };
 
@@ -1144,6 +1157,14 @@ const renderHousekeepingHtml = (): string => `<!doctype html>
         selectedOcrFile = ocrFile.files?.[0] || null;
         currentOcrPreview = null;
         ocrPreview.hidden = true;
+        if (ocrAvailability === 'unavailable') {
+          selectedOcrFile = null;
+          ocrSubmitButton.disabled = true;
+          ocrState.textContent = 'OCR unavailable — manual Housekeeping entry is still available.';
+          ocrState.className = 'state';
+          return;
+        }
+        ocrSubmitButton.disabled = false;
         ocrState.textContent = selectedOcrFile === null
           ? 'No OCR image selected.'
           : selectedOcrFile.name + ' selected. Ready for a server-side preview.';
@@ -1152,6 +1173,12 @@ const renderHousekeepingHtml = (): string => `<!doctype html>
 
       ocrForm.addEventListener('submit', async (event) => {
         event.preventDefault();
+        if (ocrAvailability === 'unavailable') {
+          ocrSubmitButton.disabled = true;
+          ocrState.textContent = 'OCR unavailable — manual Housekeeping entry is still available.';
+          ocrState.className = 'state';
+          return;
+        }
         if (selectedOcrFile === null) {
           ocrState.textContent = 'Choose a JPEG or PNG image first.';
           ocrState.className = 'state error';
@@ -1189,7 +1216,9 @@ const renderHousekeepingHtml = (): string => `<!doctype html>
           ocrState.className = 'state error';
           setFeedback(message, true);
         } finally {
-          ocrSubmitButton.disabled = false;
+          if (ocrAvailability !== 'unavailable') {
+            ocrSubmitButton.disabled = false;
+          }
         }
       });
 
@@ -1752,13 +1781,16 @@ export function createHousekeepingUserSurface(
     configuration: options.ocrServerConfig ?? {},
     fallbackProvider: options.ocrProvider,
   });
+  const ocrAvailability: HousekeepingOcrAvailability = ocrProvider === undefined
+    ? 'unavailable'
+    : 'available';
   const databaseFilePath = options.databaseFilePath ?? DEFAULT_DATABASE_FILE_PATH;
   fs.mkdirSync(path.dirname(databaseFilePath), { recursive: true });
   const repository = new SqliteHousekeepingMigrationRepository(databaseFilePath);
   const clock: Clock = options.clock ?? { now: () => Date.now() };
   if (seedHouseholdId !== undefined) seedHousekeepingRepository(repository, seedHouseholdId, clock);
   const service = createHousekeepingCommandService({ repository, clock });
-  const pageHtml = renderHousekeepingHtml();
+  const pageHtml = renderHousekeepingHtml(ocrAvailability);
   const dailyStatsHtml = renderHousekeepingDailyStatsHtml();
   const reportsHtml = renderHousekeepingReportsHtml();
   const reportMonthFromUrl = (value: string | null): string => {
@@ -1961,6 +1993,7 @@ export function createHousekeepingUserSurface(
 
   return {
     pageHtml,
+    ocrAvailability,
     async handleRequest(req, res) {
       const url = new URL(req.url ?? '/', `http://${req.headers.host ?? 'localhost'}`);
       if (url.pathname === HOUSEKEEPING_USER_SURFACE_PATH || url.pathname === HOUSEKEEPING_USER_SURFACE_PATH + '/') {

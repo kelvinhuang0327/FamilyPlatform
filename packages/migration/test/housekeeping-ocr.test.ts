@@ -388,8 +388,11 @@ describe('Housekeeping OCR server boundary', () => {
       assert.equal(recordsAfter.json.records.length, initialCount);
       assert.deepEqual(recordsAfter.json.records, recordsBefore.json.records);
 
+      assert.equal(surface.ocrAvailability, 'unavailable');
       const page = await request(`${server.baseUrl}/housekeeping`);
       assert.equal(page.status, 200);
+      assert.match(page.bodyText, /data-ocr-availability="unavailable"/);
+      assert.match(page.bodyText, /OCR unavailable — manual Housekeeping entry is still available\./);
       assert.match(page.bodyText, /OCR is unavailable right now\. You can continue with manual Housekeeping entry\./);
       assert.match(page.bodyText, /id="create-form"/);
       assert.match(page.bodyText, /name="housekeeperName"/);

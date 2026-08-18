@@ -14,7 +14,7 @@ import {
   SYNTHETIC_HOUSEKEEPING_OCR_FIXTURE_FILENAME,
 } from './fixtures/synthetic-housekeeping-ocr.js';
 
-const runtimeRoot = path.join(process.cwd(), '.runtime', 'fp2-b076-housekeeping-ocr-synthetic-ui-test');
+const runtimeRoot = path.join(process.cwd(), '.runtime', 'fp2-b081-housekeeping-ocr-synthetic-ui-test');
 fs.mkdirSync(runtimeRoot, { recursive: true });
 
 after(() => {
@@ -173,7 +173,7 @@ describe('Housekeeping OCR synthetic UI alignment', () => {
     }
   });
 
-  test('provider-unavailable mode produces bounded error without fake fallback and preserves manual entry', async () => {
+  test('provider-unavailable mode exposes unavailable capability, renders initial guidance, disables submit, and prevents unnecessary OCR requests', async () => {
     const directory = fs.mkdtempSync(path.join(runtimeRoot, 'unavailable-mode-'));
     const householdId = 'household-unavailable-synthetic';
     const surface = createHousekeepingUserSurface({
@@ -183,9 +183,37 @@ describe('Housekeeping OCR synthetic UI alignment', () => {
       clock: { now: () => 1_786_032_000_000 },
       ocrServerConfig: { providerSelection: 'gemini' }, // unconfigured gemini (no key)
     });
+
+    assert.equal(surface.ocrAvailability, 'unavailable');
+
     const server = await startSurfaceServer(surface);
     try {
       const before = await request(`${server.baseUrl}/housekeeping/api/records`);
+      const initialRecordCount = before.json.records.length;
+
+      // 1. Initial page load exposes preflight state immediately
+      const page = await request(`${server.baseUrl}/housekeeping`);
+      assert.equal(page.status, 200);
+      assert.match(page.bodyText, /data-ocr-availability="unavailable"/);
+      assert.match(page.bodyText, /<button id="ocr-submit-button" type="submit" disabled/);
+      assert.match(page.bodyText, /OCR unavailable — manual Housekeeping entry is still available\./);
+      assert.doesNotMatch(page.bodyText, /GEMINI_API_KEY|HOUSEKEEPING_OCR_PROVIDER|client credential|GoogleGenerativeAI|gemini-1\.5/i);
+
+      // 2. Manual entry form remains fully usable
+      assert.match(page.bodyText, /id="create-form"/);
+      const manualCreate = await request(
+        `${server.baseUrl}/housekeeping/api/records`,
+        jsonInit('POST', {
+          housekeeperName: '林小姐',
+          date: '2026-08-16',
+          roomNumber: '201',
+          cleaningType: 'checkout',
+        }),
+      );
+      assert.equal(manualCreate.status, 200);
+      assert.equal(manualCreate.json.ok, true);
+
+      // 3. Defense-in-depth: direct OCR request returns 503 service_unavailable
       const ocrAttempt = await request(
         `${server.baseUrl}${HOUSEKEEPING_OCR_API_PATH}`,
         jsonInit('POST', {
@@ -198,12 +226,66 @@ describe('Housekeeping OCR synthetic UI alignment', () => {
       assert.equal(ocrAttempt.json.error.code, 'service_unavailable');
 
       const after = await request(`${server.baseUrl}/housekeeping/api/records`);
-      assert.equal(after.json.records.length, before.json.records.length);
+      assert.equal(after.json.records.length, initialRecordCount + 1);
+    } finally {
+      await server.close();
+    }
+  });
 
+  test('available fake-provider mode exposes available capability and preserves preview->confirm workflow', async () => {
+    const directory = fs.mkdtempSync(path.join(runtimeRoot, 'available-mode-'));
+    const householdId = 'household-available-synthetic';
+    const surface = createHousekeepingUserSurface({
+      databaseFilePath: path.join(directory, 'housekeeping.sqlite'),
+      resolveTrustedContext: trustedContextFor(householdId),
+      seedHouseholdId: householdId,
+      clock: { now: () => 1_786_032_000_000 },
+      ocrServerConfig: { providerSelection: 'fake' },
+    });
+
+    assert.equal(surface.ocrAvailability, 'available');
+
+    const server = await startSurfaceServer(surface);
+    try {
       const page = await request(`${server.baseUrl}/housekeeping`);
       assert.equal(page.status, 200);
-      assert.match(page.bodyText, /OCR is unavailable right now\. You can continue with manual Housekeeping entry\./);
-      assert.doesNotMatch(page.bodyText, /GEMINI_API_KEY|HOUSEKEEPING_OCR_PROVIDER|client credential/i);
+      assert.match(page.bodyText, /data-ocr-availability="available"/);
+      assert.doesNotMatch(page.bodyText, /<button id="ocr-submit-button" type="submit" disabled/);
+      assert.match(page.bodyText, /No OCR image selected\./);
+      assert.doesNotMatch(page.bodyText, /GEMINI_API_KEY|HOUSEKEEPING_OCR_PROVIDER|client credential|GoogleGenerativeAI/i);
+
+      const recordsBefore = await request(`${server.baseUrl}/housekeeping/api/records`);
+      const initialCount = recordsBefore.json.records.length;
+
+      // Preview is zero-write
+      const preview = await request(
+        `${server.baseUrl}${HOUSEKEEPING_OCR_API_PATH}`,
+        jsonInit('POST', {
+          contentType: 'image/png',
+          data: CANONICAL_FIXTURE_BASE64,
+        }),
+      );
+      assert.equal(preview.status, 200);
+      assert.equal(preview.json.ok, true);
+
+      const recordsAfterPreview = await request(`${server.baseUrl}/housekeeping/api/records`);
+      assert.equal(recordsAfterPreview.json.records.length, initialCount);
+
+      // Confirm writes the record
+      const confirmResult = await request(
+        `${server.baseUrl}/housekeeping/api/records`,
+        jsonInit('POST', {
+          housekeeperName: preview.json.value.housekeeperName,
+          date: preview.json.value.date,
+          rooms: preview.json.value.rooms,
+          dailySummary: preview.json.value.dailySummary,
+        }),
+      );
+      assert.equal(confirmResult.status, 200);
+      assert.equal(confirmResult.json.ok, true);
+
+      const recordsFinal = await request(`${server.baseUrl}/housekeeping/api/records`);
+      assert.equal(recordsFinal.json.records.length, initialCount + 1);
     } finally {
       await server.close();
     }
