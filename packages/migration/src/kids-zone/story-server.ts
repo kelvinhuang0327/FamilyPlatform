@@ -9,6 +9,7 @@ import { renderSpellWizardPage } from './spell-wizard-page.js';
 import { renderKidsZoneLandingPage, renderStoryPage } from './story-page.js';
 import { renderSudokuPage } from './sudoku-page.js';
 import { renderTrafficSafetyPage } from './traffic-safety-page.js';
+import { renderWeatherDressUpPage } from './weather-dress-up-page.js';
 import { renderZooExplorerPage } from './zoo-explorer-page.js';
 
 export interface StoryServerOptions {
@@ -37,6 +38,22 @@ const writeText = (response: http.ServerResponse, statusCode: number, body: stri
   response.end(body);
 };
 
+const renderLandingPage = (): string => {
+  const baseHtml = renderKidsZoneLandingPage();
+  const weatherCard = `      <section class="card story-card">
+        <div class="story-emoji" aria-hidden="true">🌤️</div>
+        <h2>天氣換裝趣</h2>
+        <p class="subtitle">根據天氣，打造最合適的穿搭，完成五回合挑戰。</p>
+        <div class="actions">
+          <a class="choice" href="/kids-zone/game/weather-dress-up" data-testid="weather-dress-up-entry">
+            <span class="choice-index">▶</span>
+            <span>開始天氣換裝</span>
+          </a>
+        </div>
+      </section>`;
+  return baseHtml.replace('    </div>\n  </main>', `${weatherCard}\n    </div>\n  </main>`);
+};
+
 export const createKidsZoneStoryServer = (): http.Server => http.createServer((request, response) => {
   if (request.method !== 'GET') {
     writeText(response, 405, 'Method Not Allowed');
@@ -46,7 +63,7 @@ export const createKidsZoneStoryServer = (): http.Server => http.createServer((r
   const requestUrl = new URL(request.url ?? '/', 'http://127.0.0.1');
   switch (requestUrl.pathname) {
     case '/kids-zone':
-      writeHtml(response, 200, renderKidsZoneLandingPage());
+      writeHtml(response, 200, renderLandingPage());
       return;
     case '/kids-zone/game/story':
       writeHtml(response, 200, renderStoryPage());
@@ -80,6 +97,9 @@ export const createKidsZoneStoryServer = (): http.Server => http.createServer((r
       return;
     case '/kids-zone/game/spell-wizard':
       writeHtml(response, 200, renderSpellWizardPage());
+      return;
+    case '/kids-zone/game/weather-dress-up':
+      writeHtml(response, 200, renderWeatherDressUpPage());
       return;
     default:
       writeText(response, 404, 'Not Found');
