@@ -11,6 +11,7 @@ export type AccountingMigrationServiceErrorCode =
   | 'household_scope_mismatch'
   | 'invalid_transaction'
   | 'transaction_not_found'
+  | 'invalid_budget'
   | 'accounting_operation_failed';
 
 export interface AccountingMigrationServiceError {
@@ -54,8 +55,13 @@ export const invalidActorContextError = (): AccountingMigrationServiceError =>
 export const householdScopeMismatchError = (): AccountingMigrationServiceError =>
   error('household_scope_mismatch', 'The requested Accounting scope is not allowed.');
 
+export const invalidBudgetError = (
+  message = 'A valid monthly budget amount and month are required.',
+): AccountingMigrationServiceError => error('invalid_budget', message);
+
 export const accountingOperationFailedError = (): AccountingMigrationServiceError =>
   error('accounting_operation_failed', 'The Accounting operation failed.');
+
 
 export async function authorizeAccountingOperation(
   authorization: AccountingAuthorizationPort,

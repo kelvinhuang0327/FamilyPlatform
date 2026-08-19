@@ -17,6 +17,7 @@ import type { AccountingTransactionInput } from './transactions.js';
 import { projectAccountingLedgerView } from './ledger-view.js';
 import {
   calculateAccountingMonthlySummary,
+  isValidAccountingMonth,
   normalizeAccountingMonth,
   shiftAccountingMonth,
   type AccountingMonthlySummary,
@@ -31,6 +32,7 @@ export const ACCOUNTING_USER_SURFACE_PATH = '/accounting';
 export const ACCOUNTING_EXPORT_PATH = `${ACCOUNTING_USER_SURFACE_PATH}/export.xlsx`;
 export const ACCOUNTING_TRANSACTION_PATH = `${ACCOUNTING_USER_SURFACE_PATH}/transactions`;
 export const ACCOUNTING_TRANSACTION_NEW_PATH = `${ACCOUNTING_TRANSACTION_PATH}/new`;
+export const ACCOUNTING_BUDGET_PATH = `${ACCOUNTING_USER_SURFACE_PATH}/budget`;
 const ACCOUNTING_PREVIEW_PATH = `${ACCOUNTING_USER_SURFACE_PATH}/preview`;
 const ACCOUNTING_COMMIT_PATH = `${ACCOUNTING_USER_SURFACE_PATH}/commit`;
 export const ACCOUNTING_STATEMENT_PREVIEW_PATH = `${ACCOUNTING_USER_SURFACE_PATH}/statement/preview`;
@@ -50,7 +52,11 @@ type AccountingLedgerWorkflow = Pick<
   | 'createTransaction'
   | 'updateTransaction'
   | 'deleteTransaction'
+  | 'getBudget'
+  | 'setBudget'
+  | 'getBudgetProgress'
 >;
+
 
 export interface AccountingEditableTransactionView {
   readonly transactionId: string;
@@ -147,6 +153,44 @@ const summaryHighlightLines = (summary: AccountingMonthlySummary): readonly stri
   return `最大單筆交易是 ${summary.largestTransaction.date} 的${typeLabel}，金額 ${formatSummaryCurrency(summary.largestTransaction.amount, summary.largestTransaction.type)}。`;
 });
 
+const renderMonthlyBudget = (summary: AccountingMonthlySummary): string => {
+  const { budgetProgress, month } = summary;
+  const hasBudget = budgetProgress !== undefined && budgetProgress !== null;
+
+  const budgetStatsMarkup = hasBudget
+    ? `<div class="monthly-budget-stats" data-testid="accounting-budget-stats">
+        <div class="monthly-budget-metrics">
+          <div class="monthly-metric-card"><span class="summary-label">Budget</span><strong data-testid="accounting-budget-amount">${formatSummaryCurrency(budgetProgress.budgetAmount)}</strong></div>
+          <div class="monthly-metric-card"><span class="summary-label">Spent</span><strong data-testid="accounting-budget-spent">${formatSummaryCurrency(budgetProgress.spent, 'expense')}</strong></div>
+          <div class="monthly-metric-card"><span class="summary-label">Remaining</span><strong data-testid="accounting-budget-remaining">${formatSummaryCurrency(budgetProgress.remaining)}</strong></div>
+          <div class="monthly-metric-card"><span class="summary-label">Usage</span><strong data-testid="accounting-budget-percent">${Math.round(budgetProgress.percent)}%</strong></div>
+        </div>
+        <div class="budget-progress-container" data-testid="accounting-budget-progress-container">
+          <div class="budget-progress-bar ${budgetProgress.isOver ? 'over-budget' : ''}" data-testid="accounting-budget-progress-bar" style="width: ${Math.min(budgetProgress.percent, 100)}%;"></div>
+        </div>
+        ${budgetProgress.isOver ? `<p class="state danger over-budget-message" data-testid="accounting-budget-overage">⚠️ 已超支 $${budgetProgress.overage.toLocaleString()}</p>` : ''}
+      </div>`
+    : `<p class="state empty" data-testid="accounting-budget-empty">尚未設定本月總預算</p>`;
+
+  return `<section class="monthly-budget-section" id="accounting-monthly-budget" data-testid="accounting-monthly-budget" aria-labelledby="accounting-monthly-budget-title">
+    <div class="monthly-budget-header">
+      <div>
+        <span class="summary-label">Monthly Budget</span>
+        <h3 id="accounting-monthly-budget-title">本月預算</h3>
+      </div>
+    </div>
+    ${budgetStatsMarkup}
+    <form class="monthly-budget-form" method="post" action="${ACCOUNTING_BUDGET_PATH}" data-testid="accounting-budget-form">
+      <input type="hidden" name="month" value="${escapeHtml(month)}" data-testid="accounting-budget-month">
+      <div class="monthly-budget-inputs">
+        <label class="field-label" for="accounting-budget-amount">${hasBudget ? '更新預算金額' : '設定預算金額'} ($)</label>
+        <input id="accounting-budget-amount" name="amount" type="number" min="1" step="1" required placeholder="例如：50000" value="${hasBudget ? budgetProgress.budgetAmount : ''}" data-testid="accounting-budget-amount-input">
+        <button type="submit" data-testid="accounting-budget-save">${hasBudget ? '更新預算' : '設定預算'}</button>
+      </div>
+    </form>
+  </section>`;
+};
+
 const renderMonthlySummary = (summary: AccountingMonthlySummary): string => {
   const previousMonth = shiftAccountingMonth(summary.month, -1);
   const nextMonth = shiftAccountingMonth(summary.month, 1);
@@ -197,9 +241,11 @@ const renderMonthlySummary = (summary: AccountingMonthlySummary): string => {
       <div class="monthly-metric-card"><span class="summary-label">Transactions</span><strong data-testid="accounting-summary-count">${summary.transactionCount}</strong></div>
     </div>
     <p class="record-meta" data-testid="accounting-summary-date-range">Date range: ${escapeHtml(summary.dateRange)}</p>
+    ${renderMonthlyBudget(summary)}
     ${insightMarkup}
   </section>`;
 };
+
 
 const renderTransactionRows = (
   ledger: AccountingLedgerView,
@@ -703,6 +749,7 @@ export function renderAccountingPage(
     readonly imported?: boolean;
     readonly statementImported?: boolean;
     readonly transactionStatus?: TransactionStatus;
+    readonly budgetSaved?: boolean;
   } = {},
 ): string {
   if (state.status === 'error') {
@@ -759,6 +806,16 @@ export function renderAccountingPage(
       .monthly-period-nav { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 12px; margin-top: 18px; padding: 12px; border-radius: 12px; background: #f0f5f6; } .monthly-period-form { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; } .monthly-period-form .field-label { margin-right: 2px; } .monthly-period-form input { width: auto; min-width: 150px; } .monthly-period-form button { padding: 8px 10px; }
       .monthly-metrics { display: grid; grid-template-columns: repeat(5, minmax(0, 1fr)); gap: 10px; margin-top: 18px; } .monthly-metric-card { min-width: 0; padding: 14px; border: 1px solid #d7e0e5; border-radius: 12px; background: #fbfdfe; } .monthly-metric-card strong { display: block; margin-top: 4px; overflow-wrap: anywhere; font-size: 1.45rem; }
       .monthly-insights { margin-top: 18px; padding: 18px; border: 1px solid #e5d9b5; border-radius: 12px; background: #fffaf0; } .monthly-insight-story h3 { margin: 4px 0 8px; font-size: clamp(1.3rem, 3vw, 2rem); } .monthly-insight-story p { margin-bottom: 0; line-height: 1.6; } .monthly-insight-columns { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 16px; margin-top: 18px; } .monthly-insight-columns h4 { margin: 0 0 8px; } .monthly-insight-list { display: grid; gap: 8px; } .monthly-insight-list p { margin: 0; padding: 9px 10px; border-radius: 8px; background: #fff; line-height: 1.5; }
+      .monthly-budget-section { margin-top: 18px; padding: 18px; border: 1px solid #d7e0e5; border-radius: 12px; background: #fff; }
+      .monthly-budget-header h3 { margin: 4px 0 12px; font-size: 1.2rem; }
+      .monthly-budget-metrics { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 10px; margin-bottom: 12px; }
+      .budget-progress-container { width: 100%; height: 12px; background: #e3eaee; border-radius: 6px; overflow: hidden; margin: 12px 0 8px; }
+      .budget-progress-bar { height: 100%; background: #18556a; border-radius: 6px; transition: width 0.3s ease; }
+      .budget-progress-bar.over-budget { background: #b6424d; }
+      .over-budget-message { color: #8a2730; font-weight: 750; margin: 6px 0 12px; }
+      .monthly-budget-form { margin-top: 14px; padding-top: 14px; border-top: 1px solid #e3eaee; }
+      .monthly-budget-inputs { display: flex; flex-wrap: wrap; align-items: flex-end; gap: 10px; }
+      .monthly-budget-inputs input { width: auto; min-width: 160px; }
       .panel { margin-top: 18px; padding: 22px; } .panel h2 { margin-bottom: 4px; }
       .table-wrap { overflow-x: auto; } table { width: 100%; border-collapse: collapse; min-width: 560px; }
       th, td { padding: 10px 8px; border-bottom: 1px solid #e3eaee; text-align: left; vertical-align: top; }
@@ -772,8 +829,8 @@ export function renderAccountingPage(
       .preview-table th, .preview-table td { padding: 6px 8px; border-bottom: 1px solid #e3eaee; text-align: left; }
       .import-actions { display: flex; flex-wrap: wrap; gap: 10px; margin-top: 4px; } button { padding: 10px 14px; border: 0; border-radius: 8px; color: #fff; background: #18556a; font: inherit; font-weight: 750; cursor: pointer; } button:disabled { cursor: not-allowed; opacity: .5; } .import-summary { margin: 0; padding: 10px 12px; border-radius: 8px; background: #eef6f8; color: #18556a; font-weight: 700; }
       .visually-hidden { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; } .import-summary { min-width: 0; overflow-x: auto; }
-      @media (max-width: 900px) { .monthly-metrics { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
-      @media (max-width: 640px) { main { width: min(100% - 20px, 1120px); padding-top: 20px; } .app-header, .monthly-summary-header { display: grid; } .header-actions { justify-content: flex-start; } .summary, .monthly-metrics, .monthly-insight-columns { grid-template-columns: 1fr; } .monthly-period-nav { align-items: stretch; } .monthly-period-form { align-items: stretch; } .monthly-period-form input { flex: 1 1 140px; min-width: 0; } .panel { padding: 16px; border-radius: 12px; } }
+      @media (max-width: 900px) { .monthly-metrics { grid-template-columns: repeat(2, minmax(0, 1fr)); } .monthly-budget-metrics { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
+      @media (max-width: 640px) { main { width: min(100% - 20px, 1120px); padding-top: 20px; } .app-header, .monthly-summary-header { display: grid; } .header-actions { justify-content: flex-start; } .summary, .monthly-metrics, .monthly-insight-columns, .monthly-budget-metrics { grid-template-columns: 1fr; } .monthly-period-nav { align-items: stretch; } .monthly-period-form { align-items: stretch; } .monthly-period-form input { flex: 1 1 140px; min-width: 0; } .panel { padding: 16px; border-radius: 12px; } }
     </style>
   </head>
   <body>
@@ -791,6 +848,7 @@ export function renderAccountingPage(
       </section>
       ${options.imported === true ? '<p class="state" data-testid="accounting-import-success">Import committed successfully. The ledger below is the refreshed canonical view.</p>' : ''}
       ${options.statementImported === true ? '<p class="state notice" data-testid="accounting-statement-import-success">Statement import committed successfully. The ledger below is the refreshed canonical view.</p>' : ''}
+      ${options.budgetSaved === true ? '<p class="state notice" data-testid="accounting-budget-success">Monthly budget saved successfully.</p>' : ''}
       ${transactionNotice}
       ${isEmpty ? '<p class="state empty" data-testid="accounting-empty">Your canonical Accounting ledger is empty.</p>' : ''}
       ${renderImportPanel()}
@@ -802,6 +860,7 @@ export function renderAccountingPage(
   </body>
 </html>`;
 }
+
 
 const reconstructHeaders = (
   rawHeaders: readonly string[],
@@ -1161,10 +1220,12 @@ export function createAccountingUserSurface(
         && url.pathname !== ACCOUNTING_STATEMENT_PREVIEW_PATH
         && url.pathname !== ACCOUNTING_STATEMENT_COMMIT_PATH
         && url.pathname !== ACCOUNTING_EXPORT_PATH
+        && url.pathname !== ACCOUNTING_BUDGET_PATH
         && transactionRoute === undefined) {
         sendJsonError(res, 404, 'not_found');
         return;
       }
+
 
       try {
         const context = await options.resolveTrustedContext(requestInfoFrom(req));
@@ -1512,6 +1573,55 @@ export function createAccountingUserSurface(
           return;
         }
 
+        if (url.pathname === ACCOUNTING_BUDGET_PATH) {
+          if (req.method !== 'POST') {
+            res.setHeader('Allow', 'POST');
+            sendJsonError(res, 405, 'method_not_allowed');
+            return;
+          }
+
+          let body: string;
+          try {
+            body = await readRequestBody(req);
+          } catch {
+            sendHtml(res, 400, renderAccountingPage({
+              status: 'error',
+              message: 'The budget form could not be read.',
+            }));
+            return;
+          }
+
+          const params = new URLSearchParams(body);
+          const month = params.get('month');
+          const amountRaw = params.get('amount');
+          const amount = amountRaw === null || amountRaw.trim() === '' ? Number.NaN : Number(amountRaw);
+
+          if (!isValidAccountingMonth(month) || !Number.isInteger(amount) || !Number.isFinite(amount) || amount <= 0) {
+            sendHtml(res, 400, renderAccountingPage({
+              status: 'error',
+              message: 'A valid month in YYYY-MM format and positive integer budget amount are required.',
+            }));
+            return;
+          }
+
+          const result = await options.workflow.setBudget(context.actor, {
+            month: month as string,
+            amount,
+          });
+
+          if (result.status === 'error') {
+            const status = statusForWorkflowError(result.error.code);
+            sendHtml(res, status, renderAccountingPage({
+              status: 'error',
+              message: result.error.message,
+            }));
+            return;
+          }
+
+          sendRedirect(res, `${ACCOUNTING_USER_SURFACE_PATH}?month=${encodeURIComponent(result.value.month)}&budgetSaved=1#accounting-monthly-budget`);
+          return;
+        }
+
         if (req.method !== 'GET' || (url.pathname !== ACCOUNTING_USER_SURFACE_PATH
           && url.pathname !== ACCOUNTING_USER_SURFACE_PATH + '/')) {
           res.setHeader('Allow', 'GET, POST');
@@ -1522,27 +1632,31 @@ export function createAccountingUserSurface(
         const result = await options.workflow.readLedger(context.actor);
         if (result.status === 'success') {
           const selectedMonth = normalizeAccountingMonth(url.searchParams.get('month'));
+          let budget = null;
+          if (typeof options.workflow.getBudget === 'function') {
+            const budgetResult = await options.workflow.getBudget(context.actor, selectedMonth);
+            if (budgetResult.status === 'success') {
+              budget = budgetResult.value;
+            }
+          }
           const transactionStatus = transactionStatusFromUrl(url);
-          const pageOptions = transactionStatus === undefined
-            ? {
-                imported: url.searchParams.get('imported') === '1',
-                statementImported: url.searchParams.get('statementImported') === '1',
-              }
-            : {
-                imported: url.searchParams.get('imported') === '1',
-                statementImported: url.searchParams.get('statementImported') === '1',
-                transactionStatus,
-              };
+          const pageOptions = {
+            imported: url.searchParams.get('imported') === '1',
+            statementImported: url.searchParams.get('statementImported') === '1',
+            budgetSaved: url.searchParams.get('budgetSaved') === '1',
+            ...(transactionStatus === undefined ? {} : { transactionStatus }),
+          };
           sendHtml(res, 200, renderAccountingPage(
             {
               status: 'success',
               ledger: projectAccountingLedgerView(result.value),
-              monthlySummary: calculateAccountingMonthlySummary(result.value.transactions, selectedMonth),
+              monthlySummary: calculateAccountingMonthlySummary(result.value.transactions, selectedMonth, budget),
             },
             pageOptions,
           ));
           return;
         }
+
 
         const status = result.error.code === 'not_authorized'
           || result.error.code === 'household_scope_mismatch'

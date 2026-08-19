@@ -2,6 +2,7 @@ import type {
   AccountingMigrationRun,
   CommittedImportedBalance,
   CommittedImportedTransaction,
+  HouseholdBudget,
   HouseholdId,
 } from '@family-platform/domain';
 
@@ -26,6 +27,12 @@ export interface AccountingMigrationRepositoryTransaction {
   saveBalances(balances: readonly CommittedImportedBalance[]): void;
   removeTransactionsByRun(householdId: HouseholdId, migrationRunId: string): number;
   removeBalancesByRun(householdId: HouseholdId, migrationRunId: string): number;
+  findBudgetByMonth(
+    householdId: HouseholdId,
+    month: string,
+  ): HouseholdBudget | undefined;
+  saveBudget(budget: HouseholdBudget): void;
+  replaceBudget(budget: HouseholdBudget): void;
 }
 
 export interface AccountingMigrationRepository {
@@ -37,4 +44,9 @@ export interface AccountingMigrationRepository {
   listRuns(householdId: HouseholdId): AccountingMigrationRun[];
   listActiveTransactions(householdId: HouseholdId): CommittedImportedTransaction[];
   listActiveBalances(householdId: HouseholdId): CommittedImportedBalance[];
+  findBudgetByMonth(
+    householdId: HouseholdId,
+    month: string,
+  ): HouseholdBudget | undefined;
 }
+

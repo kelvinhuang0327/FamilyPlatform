@@ -99,6 +99,12 @@ implements AccountingMigrationRepository {
     this.readCalls += 1;
     return this.inner.listActiveBalances(householdId);
   }
+
+  findBudgetByMonth(householdId: HouseholdId, month: string) {
+    this.readCalls += 1;
+    return this.inner.findBudgetByMonth(householdId, month);
+  }
 }
+
 
 export { fixedClock };

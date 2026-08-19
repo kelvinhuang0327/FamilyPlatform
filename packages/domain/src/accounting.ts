@@ -110,3 +110,27 @@ export interface AccountingMigrationPreview {
   issues: AccountingPreviewIssue[];
   counts: AccountingPreviewCounts;
 }
+
+export interface HouseholdBudget {
+  readonly householdId: HouseholdId;
+  readonly month: string;
+  readonly amount: number;
+  readonly createdAt: number;
+  readonly updatedAt: number;
+}
+
+export interface HouseholdBudgetInput {
+  readonly month: string;
+  readonly amount: number;
+}
+
+export interface AccountingBudgetProgress {
+  readonly month: string;
+  readonly budgetAmount: number;
+  readonly spent: number;
+  readonly remaining: number;
+  readonly percent: number;
+  readonly isOver: boolean;
+  readonly overage: number;
+}
+

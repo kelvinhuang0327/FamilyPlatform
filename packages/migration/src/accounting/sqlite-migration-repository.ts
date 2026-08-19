@@ -8,6 +8,7 @@ import type {
   Clock,
   CommittedImportedBalance,
   CommittedImportedTransaction,
+  HouseholdBudget,
   HouseholdId,
   ImportBatchMetadata,
 } from '@family-platform/domain';
@@ -23,7 +24,8 @@ import type {
   ClaimPreviewSessionForPlanInput,
 } from './session-repository.js';
 
-const SCHEMA_VERSION = 2;
+const SCHEMA_VERSION = 3;
+
 const NUMBER_TAG = '__familyPlatformNumberV1__';
 const UNDEFINED_TAG = '__familyPlatformUndefinedV1__';
 const OPERATION_FAILURE = 'Accounting migration SQLite repository operation failed.';
@@ -331,6 +333,32 @@ const decodePlanSessionRow = (row: Record<string, unknown>): AccountingPlanSessi
   };
 };
 
+const decodeBudgetRow = (row: Record<string, unknown>): HouseholdBudget => {
+  const householdId = readText(row, 'household_id');
+  const month = readText(row, 'month');
+  const amount = row.amount;
+  const createdAt = row.created_at;
+  const updatedAt = row.updated_at;
+  if (
+    typeof amount !== 'number'
+    || !Number.isInteger(amount)
+    || amount <= 0
+    || typeof createdAt !== 'number'
+    || !Number.isInteger(createdAt)
+    || typeof updatedAt !== 'number'
+    || !Number.isInteger(updatedAt)
+  ) {
+    throw publicError(MALFORMED_RECORD);
+  }
+  return {
+    householdId,
+    month,
+    amount,
+    createdAt,
+    updatedAt,
+  };
+};
+
 const expectedColumns = {
   migration_runs: [
     ['entry_order', 'INTEGER', 0, 1],
@@ -376,6 +404,14 @@ const expectedColumns = {
     ['payload', 'TEXT', 0, 0],
     ['commit_payload', 'TEXT', 0, 0],
   ],
+  household_budgets: [
+    ['entry_order', 'INTEGER', 0, 1],
+    ['household_id', 'TEXT', 1, 0],
+    ['month', 'TEXT', 1, 0],
+    ['amount', 'INTEGER', 1, 0],
+    ['created_at', 'INTEGER', 1, 0],
+    ['updated_at', 'INTEGER', 1, 0],
+  ],
 } as const;
 
 const SESSION_TABLE_DDL = `
@@ -414,6 +450,19 @@ const SESSION_TABLE_DDL = `
     ON accounting_plan_sessions (expires_at);
 `;
 
+const BUDGET_TABLE_DDL = `
+  CREATE TABLE IF NOT EXISTS household_budgets (
+    entry_order INTEGER PRIMARY KEY,
+    household_id TEXT NOT NULL,
+    month TEXT NOT NULL,
+    amount INTEGER NOT NULL CHECK (amount > 0),
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL
+  ) STRICT;
+  CREATE UNIQUE INDEX IF NOT EXISTS household_budgets_household_month
+    ON household_budgets (household_id, month);
+`;
+
 const assertCompatibleSchema = (database: DatabaseSync): void => {
   for (const [table, expected] of Object.entries(expectedColumns)) {
     const sqlRow = database.prepare(
@@ -448,7 +497,7 @@ const initializeDatabase = (database: DatabaseSync): void => {
   if (typeof version !== 'number' || !Number.isInteger(version)) {
     throw publicError(INCOMPATIBLE_SCHEMA);
   }
-  if (version !== 0 && version !== 1 && version !== SCHEMA_VERSION) {
+  if (version !== 0 && version !== 1 && version !== 2 && version !== SCHEMA_VERSION) {
     throw publicError(INCOMPATIBLE_SCHEMA);
   }
 
@@ -486,6 +535,7 @@ const initializeDatabase = (database: DatabaseSync): void => {
       CREATE INDEX IF NOT EXISTS committed_balances_household_run
         ON committed_balances (household_id, migration_run_id);
       ${SESSION_TABLE_DDL}
+      ${BUDGET_TABLE_DDL}
       PRAGMA user_version = ${SCHEMA_VERSION};
       COMMIT;
     `);
@@ -493,6 +543,14 @@ const initializeDatabase = (database: DatabaseSync): void => {
     database.exec(`
       BEGIN IMMEDIATE;
       ${SESSION_TABLE_DDL}
+      ${BUDGET_TABLE_DDL}
+      PRAGMA user_version = ${SCHEMA_VERSION};
+      COMMIT;
+    `);
+  } else if (version === 2) {
+    database.exec(`
+      BEGIN IMMEDIATE;
+      ${BUDGET_TABLE_DDL}
       PRAGMA user_version = ${SCHEMA_VERSION};
       COMMIT;
     `);
@@ -500,6 +558,7 @@ const initializeDatabase = (database: DatabaseSync): void => {
 
   assertCompatibleSchema(database);
 };
+
 
 export class SqliteAccountingMigrationRepository
 implements AccountingMigrationRepository, AccountingSessionRepository, AccountingAtomicPlanCommitCapable {
@@ -635,6 +694,22 @@ implements AccountingMigrationRepository, AccountingSessionRepository, Accountin
         )
       ORDER BY balance_row.entry_order
     `).all(householdId).map(decodeBalanceRow));
+  }
+
+  findBudgetByMonth(
+    householdId: HouseholdId,
+    month: string,
+  ): HouseholdBudget | undefined {
+    this.#assertOpen();
+    return databaseCall(() => {
+      const row = this.#database.prepare(`
+        SELECT household_id, month, amount, created_at, updated_at
+        FROM household_budgets
+        WHERE household_id = ? AND month = ?
+        LIMIT 1
+      `).get(householdId, month);
+      return row === undefined ? undefined : decodeBudgetRow(row as Record<string, unknown>);
+    });
   }
 
   #assertOpen(): void {
@@ -803,8 +878,61 @@ implements AccountingMigrationRepository, AccountingSessionRepository, Accountin
         `).run(householdId, migrationRunId);
         return Number(result.changes);
       }),
+      findBudgetByMonth: (householdId, month) => databaseCall(() => {
+        const row = this.#database.prepare(`
+          SELECT household_id, month, amount, created_at, updated_at
+          FROM household_budgets
+          WHERE household_id = ? AND month = ?
+          LIMIT 1
+        `).get(householdId, month);
+        return row === undefined ? undefined : decodeBudgetRow(row as Record<string, unknown>);
+      }),
+      saveBudget: budget => databaseCall(() => {
+        const duplicate = this.#database.prepare(`
+          SELECT 1
+          FROM household_budgets
+          WHERE household_id = ? AND month = ?
+          LIMIT 1
+        `).get(budget.householdId, budget.month);
+        if (duplicate !== undefined) {
+          throw publicError('A budget already exists for this household and month.');
+        }
+        this.#database.prepare(`
+          INSERT INTO household_budgets (
+            household_id, month, amount, created_at, updated_at
+          ) VALUES (?, ?, ?, ?, ?)
+        `).run(
+          budget.householdId,
+          budget.month,
+          budget.amount,
+          budget.createdAt,
+          budget.updatedAt,
+        );
+      }),
+      replaceBudget: budget => databaseCall(() => {
+        const existing = this.#database.prepare(`
+          SELECT entry_order
+          FROM household_budgets
+          WHERE household_id = ? AND month = ?
+          LIMIT 1
+        `).get(budget.householdId, budget.month);
+        if (existing === undefined) {
+          throw publicError('The household budget does not exist.');
+        }
+        this.#database.prepare(`
+          UPDATE household_budgets
+          SET amount = ?, updated_at = ?
+          WHERE household_id = ? AND month = ?
+        `).run(
+          budget.amount,
+          budget.updatedAt,
+          budget.householdId,
+          budget.month,
+        );
+      }),
     };
   }
+
 
   savePreviewSession(session: AccountingPreviewSession): void {
     this.#assertOpen();
