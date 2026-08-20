@@ -329,4 +329,3 @@ export const calculateAccountingMonthlySummary = (
     budgetProgress,
   };
 };
-

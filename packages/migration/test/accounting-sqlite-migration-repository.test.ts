@@ -693,5 +693,3 @@ describe('SQLite Accounting monthly budget persistence and isolation', () => {
     repository.close();
   });
 });
-
-

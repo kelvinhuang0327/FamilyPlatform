@@ -133,4 +133,3 @@ export interface AccountingBudgetProgress {
   readonly isOver: boolean;
   readonly overage: number;
 }
-

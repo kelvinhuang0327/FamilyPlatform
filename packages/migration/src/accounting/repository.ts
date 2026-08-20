@@ -49,4 +49,3 @@ export interface AccountingMigrationRepository {
     month: string,
   ): HouseholdBudget | undefined;
 }
-

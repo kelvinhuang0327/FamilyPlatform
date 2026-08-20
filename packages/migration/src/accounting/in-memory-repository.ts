@@ -232,4 +232,3 @@ implements AccountingMigrationRepository {
     };
   }
 }
-
