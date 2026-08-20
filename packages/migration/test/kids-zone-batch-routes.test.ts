@@ -37,6 +37,7 @@ test('Kids Zone landing exposes all migrated games', async (t) => {
     '/kids-zone/game/sudoku',
     '/kids-zone/game/fruit-slice',
     '/kids-zone/game/weather-dress-up',
+    '/kids-zone/game/magic-bubble',
   ]) {
     assert.match(landing.body, new RegExp(`href="${route}"`));
   }
@@ -58,6 +59,7 @@ test('New Kids game routes render session pages with Back navigation', async (t)
     ['/kids-zone/game/sudoku', 'sudoku-page'],
     ['/kids-zone/game/fruit-slice', 'fruit-slice-page'],
     ['/kids-zone/game/weather-dress-up', 'weather-dress-up-page'],
+    ['/kids-zone/game/magic-bubble', 'magic-bubble-page'],
   ] as const;
   for (const [route, marker] of routes) {
     const page = await getText(`${started.baseUrl}${route}`);

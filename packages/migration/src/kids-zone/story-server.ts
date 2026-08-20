@@ -3,6 +3,7 @@ import { renderColorMatchPage } from './color-match-page.js';
 import { renderFruitSlicePage } from './fruit-slice-page.js';
 import { renderMathChallengePage } from './math-challenge-page.js';
 import { renderMazePage } from './maze-page.js';
+import { renderMagicBubblePage } from './magic-bubble-page.js';
 import { renderMemoryCardPage } from './memory-card-page.js';
 import { renderShapeMatchPage } from './shape-match-page.js';
 import { renderSpellWizardPage } from './spell-wizard-page.js';
@@ -51,7 +52,21 @@ const renderLandingPage = (): string => {
           </a>
         </div>
       </section>`;
-  return baseHtml.replace('    </div>\n  </main>', `${weatherCard}\n    </div>\n  </main>`);
+  const magicBubbleCard = `      <section class="card story-card">
+        <div class="story-emoji" aria-hidden="true">🫧</div>
+        <h2>魔法泡泡樂園</h2>
+        <p class="subtitle">戳破指定顏色的泡泡，完成限時反應挑戰。</p>
+        <div class="actions">
+          <a class="choice" href="/kids-zone/game/magic-bubble" data-testid="magic-bubble-entry">
+            <span class="choice-index">▶</span>
+            <span>開始魔法泡泡</span>
+          </a>
+        </div>
+      </section>`;
+  return baseHtml.replace(
+    '    </div>\n  </main>',
+    `${weatherCard}\n${magicBubbleCard}\n    </div>\n  </main>`,
+  );
 };
 
 export const createKidsZoneStoryServer = (): http.Server => http.createServer((request, response) => {
@@ -100,6 +115,9 @@ export const createKidsZoneStoryServer = (): http.Server => http.createServer((r
       return;
     case '/kids-zone/game/weather-dress-up':
       writeHtml(response, 200, renderWeatherDressUpPage());
+      return;
+    case '/kids-zone/game/magic-bubble':
+      writeHtml(response, 200, renderMagicBubblePage());
       return;
     default:
       writeText(response, 404, 'Not Found');
