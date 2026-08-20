@@ -1,4 +1,8 @@
-import type { CommittedImportedTransaction } from '@family-platform/domain';
+import type {
+  AccountingBudgetProgress,
+  CommittedImportedTransaction,
+  HouseholdBudget,
+} from '@family-platform/domain';
 
 export interface AccountingCategoryInsight {
   readonly label: string;
@@ -33,11 +37,12 @@ export interface AccountingMonthlySummary {
   readonly primaryTakeaway: string;
   readonly highlightLines: readonly string[];
   readonly reviewLines: readonly string[];
+  readonly budgetProgress?: AccountingBudgetProgress | null;
 }
 
 const MONTH_PATTERN = /^(\d{4})[-/](\d{2})$/;
 
-const parseMonth = (value: string | null | undefined): string | undefined => {
+export const parseMonth = (value: string | null | undefined): string | undefined => {
   if (typeof value !== 'string') return undefined;
   const match = MONTH_PATTERN.exec(value);
   if (match === null) return undefined;
@@ -50,6 +55,9 @@ const parseMonth = (value: string | null | undefined): string | undefined => {
 
   return `${String(year).padStart(4, '0')}-${String(month).padStart(2, '0')}`;
 };
+
+export const isValidAccountingMonth = (value: string | null | undefined): boolean =>
+  typeof value === 'string' && /^\d{4}-\d{2}$/.test(value) && parseMonth(value) === value;
 
 const currentMonth = (now: Date): string => {
   const safeNow = Number.isNaN(now.getTime()) ? new Date() : now;
@@ -74,7 +82,7 @@ const legacyMonthLabel = (month: string): string => month.replace('-', '/');
 
 const monthKeyFor = (date: string): string => date.slice(0, 7).replace('/', '-');
 
-const isLegacyForeignCurrencyTransaction = (
+export const isLegacyForeignCurrencyTransaction = (
   transaction: CommittedImportedTransaction,
 ): boolean => {
   const description = transaction.sourceDescription || '';
@@ -87,6 +95,7 @@ const isLegacyForeignCurrencyTransaction = (
       || description.includes('賣出')
       || description.includes('外幣'));
 };
+
 
 const categoryLabel = (transaction: CommittedImportedTransaction): string => {
   const mainCategory = transaction.sourceMainCategoryLabel.trim() || '未分類';
@@ -178,12 +187,48 @@ const largestTransactionFor = (
   };
 };
 
+export const calculateAccountingBudgetProgress = (
+  budget: HouseholdBudget | undefined | null,
+  transactions: readonly CommittedImportedTransaction[],
+  selectedMonth: string,
+): AccountingBudgetProgress | null => {
+  if (!budget) return null;
+
+  const month = normalizeAccountingMonth(selectedMonth);
+  const selectedTransactions = transactions.filter(transaction =>
+    monthKeyFor(transaction.occurredOn) === month
+    && transaction.direction === 'expense'
+    && !isLegacyForeignCurrencyTransaction(transaction));
+
+  const spent = Math.round(selectedTransactions.reduce(
+    (sum, transaction) => sum + transactionAmount(transaction),
+    0,
+  ));
+  const budgetAmount = budget.amount;
+  const remaining = Math.max(0, budgetAmount - spent);
+  const isOver = spent > budgetAmount;
+  const overage = isOver ? spent - budgetAmount : 0;
+  const percent = budgetAmount > 0 ? (spent / budgetAmount) * 100 : 0;
+
+  return {
+    month,
+    budgetAmount,
+    spent,
+    remaining,
+    percent,
+    isOver,
+    overage,
+  };
+};
+
 export const calculateAccountingMonthlySummary = (
   transactions: readonly CommittedImportedTransaction[],
   selectedMonth: string,
+  budget?: HouseholdBudget | null,
 ): AccountingMonthlySummary => {
   const month = normalizeAccountingMonth(selectedMonth);
   const activeMonth = legacyMonthLabel(month);
+  const budgetProgress = calculateAccountingBudgetProgress(budget, transactions, month);
   const selectedTransactions = transactions.filter(transaction =>
     monthKeyFor(transaction.occurredOn) === month
     && !isLegacyForeignCurrencyTransaction(transaction));
@@ -220,6 +265,7 @@ export const calculateAccountingMonthlySummary = (
       primaryTakeaway: '目前選取月份沒有本地交易資料。',
       highlightLines: [],
       reviewLines: [],
+      budgetProgress,
     };
   }
 
@@ -280,5 +326,6 @@ export const calculateAccountingMonthlySummary = (
     primaryTakeaway,
     highlightLines,
     reviewLines,
+    budgetProgress,
   };
 };

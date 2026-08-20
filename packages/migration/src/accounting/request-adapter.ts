@@ -178,6 +178,7 @@ const mapWorkflowError = (
     case 'plan_not_ready':
       return 'operation_conflict';
     case 'invalid_transaction':
+    case 'invalid_budget':
       return 'invalid_request';
     case 'transaction_not_found':
       return 'resource_unavailable';
@@ -185,6 +186,7 @@ const mapWorkflowError = (
       return 'internal_error';
   }
 };
+
 
 const adaptWorkflowResult = <T>(
   result: AccountingSessionWorkflowResult<T>,

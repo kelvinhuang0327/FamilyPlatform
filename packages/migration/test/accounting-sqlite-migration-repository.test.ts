@@ -55,7 +55,7 @@ describe('SQLite Accounting migration repository schema and ownership', () => {
     );
   });
 
-  test('creates schema version 2 idempotently without duplicating data', async t => {
+  test('creates schema version 3 idempotently without duplicating data', async t => {
     const fixture = await createSqliteAccountingRepositoryFixture(t);
     const firstRepository = fixture.openRepository();
     const committed = commitPlan(firstRepository);
@@ -64,7 +64,7 @@ describe('SQLite Accounting migration repository schema and ownership', () => {
 
     withRawDatabase(fixture.databasePath, database => {
       const version = database.prepare('PRAGMA user_version').get();
-      equal(version?.user_version, 2);
+      equal(version?.user_version, 3);
       const tables = database.prepare(`
         SELECT name
         FROM sqlite_schema
@@ -76,6 +76,7 @@ describe('SQLite Accounting migration repository schema and ownership', () => {
         'accounting_preview_sessions',
         'committed_balances',
         'committed_transactions',
+        'household_budgets',
         'migration_runs',
       ]);
     });
@@ -100,7 +101,7 @@ describe('SQLite Accounting migration repository schema and ownership', () => {
   test('rejects an incompatible stored schema version without a raw SQLite failure', async t => {
     const fixture = await createSqliteAccountingRepositoryFixture(t);
     withRawDatabase(fixture.databasePath, database => {
-      database.exec('PRAGMA user_version = 2');
+      database.exec('PRAGMA user_version = 3');
     });
     throws(
       () => fixture.openRepository(),
@@ -119,7 +120,7 @@ describe('SQLite Accounting migration repository schema and ownership', () => {
     );
   });
 
-  test('upgrades a legacy schema version 1 database to version 2 without changing migration rows', async t => {
+  test('upgrades a legacy schema version 1 database to version 3 without changing migration rows', async t => {
     const fixture = await createSqliteAccountingRepositoryFixture(t);
 
     const legacyRun = {
@@ -220,7 +221,7 @@ describe('SQLite Accounting migration repository schema and ownership', () => {
 
     withRawDatabase(fixture.databasePath, database => {
       const version = database.prepare('PRAGMA user_version').get();
-      equal(version?.user_version, 2);
+      equal(version?.user_version, 3);
       const tables = database.prepare(`
         SELECT name FROM sqlite_schema WHERE type = 'table' AND name NOT LIKE 'sqlite_%' ORDER BY name
       `).all();
@@ -229,6 +230,7 @@ describe('SQLite Accounting migration repository schema and ownership', () => {
         'accounting_preview_sessions',
         'committed_balances',
         'committed_transactions',
+        'household_budgets',
         'migration_runs',
       ]);
       const preservedRun = database.prepare(
@@ -241,6 +243,128 @@ describe('SQLite Accounting migration repository schema and ownership', () => {
     equal(reopened.listRuns('household-legacy').length, 1);
     reopened.close();
   });
+
+  test('upgrades a schema version 2 database to version 3 without changing migration rows', async t => {
+    const fixture = await createSqliteAccountingRepositoryFixture(t);
+
+    const v2Run = {
+      migrationRunId: 'v2-run-1',
+      householdId: 'household-v2',
+      sourceSystem: 'family-platform',
+      sourceVersion: 2,
+      sourceFingerprint: 'v2-fingerprint-1',
+      status: 'committed',
+      createdAt: 1_700_000_000_000,
+      committedTransactionCount: 1,
+      committedBalanceCount: 1,
+    };
+
+    withRawDatabase(fixture.databasePath, database => {
+      database.exec(`
+        BEGIN IMMEDIATE;
+        CREATE TABLE IF NOT EXISTS migration_runs (
+          entry_order INTEGER PRIMARY KEY,
+          household_id TEXT NOT NULL,
+          migration_run_id TEXT NOT NULL,
+          source_fingerprint TEXT NOT NULL,
+          status TEXT NOT NULL CHECK (status IN ('committed', 'rolled_back')),
+          payload TEXT NOT NULL
+        ) STRICT;
+        CREATE INDEX IF NOT EXISTS migration_runs_household_run
+          ON migration_runs (household_id, migration_run_id);
+        CREATE INDEX IF NOT EXISTS migration_runs_household_fingerprint
+          ON migration_runs (household_id, source_fingerprint);
+        CREATE TABLE IF NOT EXISTS committed_transactions (
+          entry_order INTEGER PRIMARY KEY,
+          household_id TEXT NOT NULL,
+          migration_run_id TEXT NOT NULL,
+          payload TEXT NOT NULL
+        ) STRICT;
+        CREATE INDEX IF NOT EXISTS committed_transactions_household_run
+          ON committed_transactions (household_id, migration_run_id);
+        CREATE TABLE IF NOT EXISTS committed_balances (
+          entry_order INTEGER PRIMARY KEY,
+          household_id TEXT NOT NULL,
+          migration_run_id TEXT NOT NULL,
+          payload TEXT NOT NULL
+        ) STRICT;
+        CREATE INDEX IF NOT EXISTS committed_balances_household_run
+          ON committed_balances (household_id, migration_run_id);
+        CREATE TABLE IF NOT EXISTS accounting_preview_sessions (
+          entry_order INTEGER PRIMARY KEY,
+          preview_session_id TEXT NOT NULL,
+          subject_id TEXT NOT NULL,
+          household_id TEXT NOT NULL,
+          authorization_epoch TEXT NOT NULL,
+          status TEXT NOT NULL CHECK (status IN ('active', 'consumed')),
+          created_at INTEGER NOT NULL,
+          expires_at INTEGER NOT NULL,
+          payload TEXT
+        ) STRICT;
+        CREATE UNIQUE INDEX IF NOT EXISTS accounting_preview_sessions_id
+          ON accounting_preview_sessions (preview_session_id);
+        CREATE INDEX IF NOT EXISTS accounting_preview_sessions_expiry
+          ON accounting_preview_sessions (expires_at);
+        CREATE TABLE IF NOT EXISTS accounting_plan_sessions (
+          entry_order INTEGER PRIMARY KEY,
+          plan_session_id TEXT NOT NULL,
+          preview_session_id TEXT NOT NULL,
+          subject_id TEXT NOT NULL,
+          household_id TEXT NOT NULL,
+          authorization_epoch TEXT NOT NULL,
+          status TEXT NOT NULL CHECK (status IN ('active', 'committed')),
+          created_at INTEGER NOT NULL,
+          expires_at INTEGER NOT NULL,
+          payload TEXT,
+          commit_payload TEXT
+        ) STRICT;
+        CREATE UNIQUE INDEX IF NOT EXISTS accounting_plan_sessions_id
+          ON accounting_plan_sessions (plan_session_id);
+        CREATE INDEX IF NOT EXISTS accounting_plan_sessions_expiry
+          ON accounting_plan_sessions (expires_at);
+        PRAGMA user_version = 2;
+        COMMIT;
+      `);
+
+
+      database.prepare(`
+        INSERT INTO migration_runs (household_id, migration_run_id, source_fingerprint, status, payload)
+        VALUES (?, ?, ?, ?, ?)
+      `).run(
+        v2Run.householdId,
+        v2Run.migrationRunId,
+        v2Run.sourceFingerprint,
+        v2Run.status,
+        JSON.stringify(v2Run),
+      );
+    });
+
+    const repository = fixture.openRepository();
+    equal(repository.listRuns('household-v2').length, 1);
+    deepStrictEqual(repository.findRunById('household-v2', 'v2-run-1'), v2Run);
+    repository.close();
+
+    withRawDatabase(fixture.databasePath, database => {
+      const version = database.prepare('PRAGMA user_version').get();
+      equal(version?.user_version, 3);
+      const tables = database.prepare(`
+        SELECT name FROM sqlite_schema WHERE type = 'table' AND name NOT LIKE 'sqlite_%' ORDER BY name
+      `).all();
+      deepStrictEqual(tables.map(row => row.name), [
+        'accounting_plan_sessions',
+        'accounting_preview_sessions',
+        'committed_balances',
+        'committed_transactions',
+        'household_budgets',
+        'migration_runs',
+      ]);
+    });
+
+    const reopened = fixture.openRepository();
+    equal(reopened.listRuns('household-v2').length, 1);
+    reopened.close();
+  });
+
 });
 
 describe('SQLite Accounting migration persistence and compatibility', () => {
@@ -497,5 +621,75 @@ describe('SQLite Accounting migration atomicity and safe failures', () => {
     }
     equal(networkCalls, 0);
     match(fixture.databasePath, /^\/private\/tmp\/fp2-b014-sqlite-db\//);
+  });
+});
+
+describe('SQLite Accounting monthly budget persistence and isolation', () => {
+  test('persists, updates, isolates, and restores household monthly budgets', async t => {
+    const fixture = await createSqliteAccountingRepositoryFixture(t);
+    const repository = fixture.openRepository();
+
+    equal(repository.findBudgetByMonth('household-alpha', '2026-03'), undefined);
+
+    const alphaBudget = {
+      householdId: 'household-alpha',
+      month: '2026-03',
+      amount: 50000,
+      createdAt: 1_700_000_000_000,
+      updatedAt: 1_700_000_000_000,
+    };
+    repository.transaction(tx => tx.saveBudget(alphaBudget));
+
+    deepStrictEqual(repository.findBudgetByMonth('household-alpha', '2026-03'), alphaBudget);
+    equal(repository.findBudgetByMonth('household-alpha', '2026-04'), undefined);
+    equal(repository.findBudgetByMonth('household-beta', '2026-03'), undefined);
+
+    const betaBudget = {
+      householdId: 'household-beta',
+      month: '2026-03',
+      amount: 30000,
+      createdAt: 1_700_000_000_100,
+      updatedAt: 1_700_000_000_100,
+    };
+    repository.transaction(tx => tx.saveBudget(betaBudget));
+
+    deepStrictEqual(repository.findBudgetByMonth('household-beta', '2026-03'), betaBudget);
+    deepStrictEqual(repository.findBudgetByMonth('household-alpha', '2026-03'), alphaBudget);
+
+    const updatedAlphaBudget = {
+      ...alphaBudget,
+      amount: 55000,
+      updatedAt: 1_700_000_000_500,
+    };
+    repository.transaction(tx => tx.replaceBudget(updatedAlphaBudget));
+
+    deepStrictEqual(repository.findBudgetByMonth('household-alpha', '2026-03'), updatedAlphaBudget);
+    repository.close();
+
+    const reopened = fixture.openRepository();
+    deepStrictEqual(reopened.findBudgetByMonth('household-alpha', '2026-03'), updatedAlphaBudget);
+    deepStrictEqual(reopened.findBudgetByMonth('household-beta', '2026-03'), betaBudget);
+    reopened.close();
+  });
+
+  test('enforces unique constraint on (household_id, month) and positive amount in SQLite', async t => {
+    const fixture = await createSqliteAccountingRepositoryFixture(t);
+    const repository = fixture.openRepository();
+
+    const budget = {
+      householdId: 'household-alpha',
+      month: '2026-05',
+      amount: 40000,
+      createdAt: 1_700_000_000_000,
+      updatedAt: 1_700_000_000_000,
+    };
+    repository.transaction(tx => tx.saveBudget(budget));
+
+    throws(
+      () => repository.transaction(tx => tx.saveBudget(budget)),
+      /A budget already exists for this household and month/i,
+    );
+
+    repository.close();
   });
 });

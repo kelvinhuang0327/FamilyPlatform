@@ -2,6 +2,7 @@ import type {
   AccountingMigrationRun,
   CommittedImportedBalance,
   CommittedImportedTransaction,
+  HouseholdBudget,
   HouseholdId,
 } from '@family-platform/domain';
 import type {
@@ -13,6 +14,7 @@ interface AccountingRepositoryState {
   runs: AccountingMigrationRun[];
   transactions: CommittedImportedTransaction[];
   balances: CommittedImportedBalance[];
+  budgets: HouseholdBudget[];
 }
 
 export interface InMemoryAccountingMigrationRepositoryOptions {
@@ -23,6 +25,7 @@ const emptyState = (): AccountingRepositoryState => ({
   runs: [],
   transactions: [],
   balances: [],
+  budgets: [],
 });
 
 const clone = <T>(value: T): T => structuredClone(value);
@@ -32,6 +35,13 @@ const runMatches = (
   householdId: HouseholdId,
   migrationRunId: string,
 ): boolean => run.householdId === householdId && run.migrationRunId === migrationRunId;
+
+const budgetMatches = (
+  budget: HouseholdBudget,
+  householdId: HouseholdId,
+  month: string,
+): boolean => budget.householdId === householdId && budget.month === month;
+
 
 export class InMemoryAccountingMigrationRepository
 implements AccountingMigrationRepository {
@@ -89,6 +99,15 @@ implements AccountingMigrationRepository {
     return clone(this.#state.balances.filter(balance =>
       balance.householdId === householdId
       && activeRunIds.has(balance.migrationRunId)));
+  }
+
+  findBudgetByMonth(
+    householdId: HouseholdId,
+    month: string,
+  ): HouseholdBudget | undefined {
+    const budget = this.#state.budgets.find(candidate =>
+      budgetMatches(candidate, householdId, month));
+    return budget === undefined ? undefined : clone(budget);
   }
 
   #activeTransaction(
@@ -189,6 +208,26 @@ implements AccountingMigrationRepository {
         const removed = before - state.balances.length;
         if (removed > 0) markChanged();
         return removed;
+      },
+      findBudgetByMonth: (householdId, month) => {
+        const budget = state.budgets.find(candidate =>
+          budgetMatches(candidate, householdId, month));
+        return budget === undefined ? undefined : clone(budget);
+      },
+      saveBudget: budget => {
+        if (state.budgets.some(candidate =>
+          budgetMatches(candidate, budget.householdId, budget.month))) {
+          throw new Error('A budget already exists for this household and month.');
+        }
+        state.budgets.push(clone(budget));
+        markChanged();
+      },
+      replaceBudget: budget => {
+        const index = state.budgets.findIndex(candidate =>
+          budgetMatches(candidate, budget.householdId, budget.month));
+        if (index < 0) throw new Error('The household budget does not exist.');
+        state.budgets[index] = clone(budget);
+        markChanged();
       },
     };
   }

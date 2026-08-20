@@ -1,6 +1,7 @@
 import type {
   AccountingActorContext,
   AccountingAuthorizationPort,
+  AccountingBudgetProgress,
   AccountingCommitResult,
   AccountingMigrationPreview,
   AccountingPreviewIssue,
@@ -13,9 +14,12 @@ import type {
   AccountingSessionId,
   AccountingSessionIdGenerator,
   Clock,
+  HouseholdBudget,
+  HouseholdBudgetInput,
   HouseholdId,
   ImportBatchMetadata,
 } from '@family-platform/domain';
+
 import type {
   AccountingMigrationServiceErrorCode,
   AccountingMigrationServiceResult,
@@ -224,7 +228,20 @@ export interface AccountingMigrationSessionWorkflow {
     actor: AccountingActorContext,
     transactionId: string,
   ): Promise<AccountingMigrationServiceResult<AccountingTransactionOperation>>;
+  getBudget(
+    actor: AccountingActorContext,
+    month: string,
+  ): Promise<AccountingMigrationServiceResult<HouseholdBudget | null>>;
+  setBudget(
+    actor: AccountingActorContext,
+    input: HouseholdBudgetInput,
+  ): Promise<AccountingMigrationServiceResult<HouseholdBudget>>;
+  getBudgetProgress(
+    actor: AccountingActorContext,
+    month: string,
+  ): Promise<AccountingMigrationServiceResult<AccountingBudgetProgress | null>>;
 }
+
 
 type SessionUnavailableResult = {
   readonly status: 'error';
@@ -866,6 +883,30 @@ export function createAccountingMigrationSessionWorkflow(
 
     deleteTransaction(actor, transactionId) {
       return service.deleteAccountingTransaction({ actor, transactionId });
+    },
+
+    getBudget(actor, month) {
+      return service.getBudget({
+        actor,
+        householdId: actor.householdId,
+        month,
+      });
+    },
+
+    setBudget(actor, input) {
+      return service.setBudget({
+        actor,
+        householdId: actor.householdId,
+        input,
+      });
+    },
+
+    getBudgetProgress(actor, month) {
+      return service.getBudgetProgress({
+        actor,
+        householdId: actor.householdId,
+        month,
+      });
     },
   };
 
