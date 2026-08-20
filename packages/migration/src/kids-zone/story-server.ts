@@ -7,6 +7,7 @@ import { renderMagicBubblePage } from './magic-bubble-page.js';
 import { renderMemoryCardPage } from './memory-card-page.js';
 import { renderShapeMatchPage } from './shape-match-page.js';
 import { renderSpellWizardPage } from './spell-wizard-page.js';
+import { renderStrategyMazePage } from './strategy-maze-page.js';
 import { renderKidsZoneLandingPage, renderStoryPage } from './story-page.js';
 import { renderSudokuPage } from './sudoku-page.js';
 import { renderTrafficSafetyPage } from './traffic-safety-page.js';
@@ -63,9 +64,20 @@ const renderLandingPage = (): string => {
           </a>
         </div>
       </section>`;
+  const strategyMazeCard = `      <section class="card story-card">
+        <div class="story-emoji" aria-hidden="true">🏰</div>
+        <h2>地下城策略迷宮</h2>
+        <p class="subtitle">避開陷阱與敵人，收集鑰匙，打開最後的寶箱。</p>
+        <div class="actions">
+          <a class="choice" href="/kids-zone/game/strategy-maze" data-testid="strategy-maze-entry">
+            <span class="choice-index">▶</span>
+            <span>開始策略迷宮</span>
+          </a>
+        </div>
+      </section>`;
   return baseHtml.replace(
     '    </div>\n  </main>',
-    `${weatherCard}\n${magicBubbleCard}\n    </div>\n  </main>`,
+    `${weatherCard}\n${magicBubbleCard}\n${strategyMazeCard}\n    </div>\n  </main>`,
   );
 };
 
@@ -118,6 +130,9 @@ export const createKidsZoneStoryServer = (): http.Server => http.createServer((r
       return;
     case '/kids-zone/game/magic-bubble':
       writeHtml(response, 200, renderMagicBubblePage());
+      return;
+    case '/kids-zone/game/strategy-maze':
+      writeHtml(response, 200, renderStrategyMazePage());
       return;
     default:
       writeText(response, 404, 'Not Found');
