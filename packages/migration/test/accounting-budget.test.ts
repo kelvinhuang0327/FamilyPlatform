@@ -22,17 +22,18 @@ import {
   createAccountingMigrationSessionWorkflow,
   createAccountingUserSurface,
   InMemoryAccountingMigrationRepository,
+  InMemoryAccountingSessionRepository,
   SqliteAccountingMigrationRepository,
 } from '../src/index.js';
 import { fixedClock } from './fixtures/accounting-application-core.js';
 import { createSqliteAccountingRepositoryFixture } from './fixtures/accounting-sqlite-migration-repository.js';
 
 const ALLOW_ALL_AUTHORIZATION: AccountingAuthorizationPort = {
-  authorize: async () => 'allow',
+  authorize: async () => 'allow' as const,
 };
 
 const DENY_ALL_AUTHORIZATION: AccountingAuthorizationPort = {
-  authorize: async () => 'deny',
+  authorize: async () => 'deny' as const,
 };
 
 const actorFor = (householdId: string, subjectId = 'user-1'): AccountingActorContext => ({
@@ -339,11 +340,11 @@ describe('Accounting Session Workflow and User Surface Budget Integration', () =
     });
     const workflow = createAccountingMigrationSessionWorkflow({
       service,
-      sessionRepository: repository,
+      sessionRepository: new InMemoryAccountingSessionRepository(),
       authorization: ALLOW_ALL_AUTHORIZATION,
       clock: fixedClock,
       sessionTtlMs: 60_000,
-      sessionIdGenerator: () => 'sess-1' as any,
+      sessionIdGenerator: { generate: () => 'sess-1' },
     });
     const actor = actorFor('household-1');
 
@@ -382,7 +383,7 @@ describe('Accounting Session Workflow and User Surface Budget Integration', () =
       authorization: ALLOW_ALL_AUTHORIZATION,
       clock: fixedClock,
       sessionTtlMs: 60_000,
-      sessionIdGenerator: () => 'sess-1' as any,
+      sessionIdGenerator: { generate: () => 'sess-1' },
     });
 
 
@@ -391,7 +392,7 @@ describe('Accounting Session Workflow and User Surface Budget Integration', () =
       workflow,
       resolveTrustedContext: async () => ({
         actor,
-        authorizationEpoch: 1,
+        authorizationEpoch: 'budget-test-epoch',
       }),
     });
 
@@ -506,4 +507,3 @@ describe('Accounting Session Workflow and User Surface Budget Integration', () =
     }
   });
 });
-
