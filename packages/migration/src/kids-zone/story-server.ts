@@ -10,6 +10,7 @@ import { renderSpellWizardPage } from './spell-wizard-page.js';
 import { renderStrategyMazePage } from './strategy-maze-page.js';
 import { renderKidsZoneLandingPage, renderStoryPage } from './story-page.js';
 import { renderSudokuPage } from './sudoku-page.js';
+import { renderTimeManagementPage } from './time-management-page.js';
 import { renderTrafficSafetyPage } from './traffic-safety-page.js';
 import { renderWeatherDressUpPage } from './weather-dress-up-page.js';
 import { renderZooExplorerPage } from './zoo-explorer-page.js';
@@ -75,9 +76,20 @@ const renderLandingPage = (): string => {
           </a>
         </div>
       </section>`;
+  const timeManagementCard = `      <section class="card story-card">
+        <div class="story-emoji" aria-hidden="true">🦸</div>
+        <h2>超級英雄任務表</h2>
+        <p class="subtitle">安排任務、掌握截止時間，完成三回合時間管理挑戰。</p>
+        <div class="actions">
+          <a class="choice" href="/kids-zone/game/time-management" data-testid="time-management-entry">
+            <span class="choice-index">▶</span>
+            <span>開始時間管理挑戰</span>
+          </a>
+        </div>
+      </section>`;
   return baseHtml.replace(
     '    </div>\n  </main>',
-    `${weatherCard}\n${magicBubbleCard}\n${strategyMazeCard}\n    </div>\n  </main>`,
+    `${weatherCard}\n${magicBubbleCard}\n${strategyMazeCard}\n${timeManagementCard}\n    </div>\n  </main>`,
   );
 };
 
@@ -133,6 +145,9 @@ export const createKidsZoneStoryServer = (): http.Server => http.createServer((r
       return;
     case '/kids-zone/game/strategy-maze':
       writeHtml(response, 200, renderStrategyMazePage());
+      return;
+    case '/kids-zone/game/time-management':
+      writeHtml(response, 200, renderTimeManagementPage());
       return;
     default:
       writeText(response, 404, 'Not Found');
