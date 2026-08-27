@@ -49,6 +49,12 @@ const CARDS: readonly FamilyHomeCard[] = [
     description: 'Track household supplies, low stock, and expiry dates.',
     testId: 'household-inventory-entry',
   },
+  {
+    href: '/shopping-list',
+    title: 'Household Shopping List',
+    description: 'Review the supplies your household needs to replenish.',
+    testId: 'household-shopping-list-entry',
+  },
 ];
 
 const renderCard = ({ href, title, description, testId }: FamilyHomeCard): string => `

@@ -4,6 +4,9 @@ import type { AccountingUserSurface } from '../accounting/user-surface.js';
 import type {
   HouseholdInventoryUserSurface,
 } from '../household-inventory/user-surface.js';
+import type {
+  HouseholdShoppingListUserSurface,
+} from '../household-shopping-list/user-surface.js';
 import {
   readHousekeepingOcrServerConfiguration,
   type HousekeepingOcrServerConfiguration,
@@ -22,6 +25,8 @@ export interface AccountingOutcomeLabDemoLauncherOptions {
   readonly householdInventoryDatabaseFilePath?: string | undefined;
   readonly resolveHouseholdInventoryTrustedContext?: AccountingTrustedContextResolver;
   readonly householdInventoryClock?: import('@family-platform/domain').Clock | undefined;
+  readonly householdShoppingListUserSurface?: HouseholdShoppingListUserSurface | undefined;
+  readonly householdShoppingListDatabaseFilePath?: string | undefined;
   readonly galleryDatabaseFilePath?: string | undefined;
   readonly galleryObjectRootPath?: string | undefined;
   readonly galleryScopeId?: string | undefined;
@@ -43,6 +48,7 @@ export interface AccountingOutcomeLabDemoLauncherInstance {
   readonly housekeepingApiUrl?: string;
   readonly accountingHtmlUrl?: string;
   readonly householdInventoryHtmlUrl?: string;
+  readonly householdShoppingListHtmlUrl?: string;
   stop(): Promise<void>;
 }
 
@@ -67,6 +73,8 @@ export async function startAccountingOutcomeLabDemoLauncher(
     householdInventoryDatabaseFilePath: options.householdInventoryDatabaseFilePath,
     resolveHouseholdInventoryTrustedContext: options.resolveHouseholdInventoryTrustedContext,
     householdInventoryClock: options.householdInventoryClock,
+    householdShoppingListUserSurface: options.householdShoppingListUserSurface,
+    householdShoppingListDatabaseFilePath: options.householdShoppingListDatabaseFilePath,
     galleryDatabaseFilePath: options.galleryDatabaseFilePath,
     galleryObjectRootPath: options.galleryObjectRootPath,
     galleryScopeId: options.galleryScopeId,
@@ -86,6 +94,7 @@ export async function startAccountingOutcomeLabDemoLauncher(
   const housekeepingApiUrl = `${baseUrl}/housekeeping/api/records`;
   const accountingHtmlUrl = `${baseUrl}/accounting`;
   const householdInventoryHtmlUrl = `${baseUrl}/inventory`;
+  const householdShoppingListHtmlUrl = `${baseUrl}/shopping-list`;
 
   if (!options.silent) {
     console.log('[Synthetic Evaluation] Family Migration Control Center Demo Server');
@@ -102,6 +111,7 @@ export async function startAccountingOutcomeLabDemoLauncher(
     console.log(`Housekeeping API URL: ${housekeepingApiUrl}`);
     console.log(`Accounting URL: ${accountingHtmlUrl}`);
     console.log(`Household Inventory URL: ${householdInventoryHtmlUrl}`);
+    console.log(`Household Shopping List URL: ${householdShoppingListHtmlUrl}`);
   }
 
   return {
@@ -120,6 +130,7 @@ export async function startAccountingOutcomeLabDemoLauncher(
     housekeepingApiUrl,
     accountingHtmlUrl,
     householdInventoryHtmlUrl,
+    householdShoppingListHtmlUrl,
     stop: async () => {
       await server.stop();
     },

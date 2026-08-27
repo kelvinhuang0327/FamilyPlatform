@@ -33,7 +33,7 @@ const INVENTORY_PATH_PREFIXES = [
   HOUSEHOLD_INVENTORY_USER_SURFACE_PATH,
   HOUSEHOLD_INVENTORY_ALIAS_PATH,
 ] as const;
-const DEFAULT_DATABASE_FILE_PATH = path.join(
+export const DEFAULT_HOUSEHOLD_INVENTORY_DATABASE_FILE_PATH = path.join(
   process.cwd(),
   '.runtime',
   'fp2-b096-household-inventory',
@@ -272,6 +272,10 @@ const renderItem = (item: HouseholdInventoryItem, prefix: string): string => `
             <div><span class="summary-label">Minimum</span><strong data-testid="household-inventory-minimum">${escapeHtml(String(item.minimumQuantity))}</strong></div>
             <div><span class="summary-label">Expires</span><strong data-testid="household-inventory-expires-on">${escapeHtml(item.expiresOn ?? '—')}</strong></div>
           </div>
+          ${item.lowStock ? `<form class="shopping-list-form" method="post" action="/shopping-list/items" data-testid="household-inventory-add-to-shopping-list-form">
+            <input name="sourceInventoryItemId" type="hidden" value="${escapeHtml(item.id)}">
+            <button type="submit" data-testid="household-inventory-add-to-shopping-list">Add to shopping list</button>
+          </form>` : ''}
           <details class="edit-panel">
             <summary data-testid="household-inventory-edit-toggle">Edit item</summary>
             <form method="post" action="${prefix}/items/${encodeURIComponent(item.id)}" data-testid="household-inventory-edit-form">
@@ -349,6 +353,7 @@ export function renderHouseholdInventoryPage(
       .item-summary { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: .7rem; margin: 1.2rem 0; padding: .85rem 0; border-top: 1px solid #e4edf1; border-bottom: 1px solid #e4edf1; }
       .item-summary > div { display: grid; gap: .25rem; min-width: 0; }
       .item-summary strong { overflow-wrap: anywhere; }
+      .shopping-list-form { display: flex; justify-content: flex-end; margin: 0 0 1rem; }
       .edit-panel summary { color: #3e8dad; font-weight: 900; cursor: pointer; }
       .edit-panel form { margin-top: 1rem; }
       .edit-panel .danger-button { color: #a33737; background: transparent; border: 1px solid #efb8b8; }
@@ -365,7 +370,7 @@ export function renderHouseholdInventoryPage(
   </head>
   <body>
     <main class="page" data-testid="household-inventory-page">
-      <div class="topbar"><a class="back-link" href="/">← Family Platform home</a></div>
+      <div class="topbar"><a class="back-link" href="/">← Family Platform home</a><a class="back-link" href="/shopping-list" data-testid="household-inventory-shopping-list-link">Shopping List →</a></div>
       <header>
         <p class="eyebrow">HOUSEHOLD INVENTORY</p>
         <h1>Keep the home stocked.</h1>
@@ -417,7 +422,7 @@ export function createHouseholdInventoryUserSurface(
     throw new TypeError('Household Inventory trusted household context is required.');
   }
 
-  const databaseFilePath = options.databaseFilePath ?? DEFAULT_DATABASE_FILE_PATH;
+  const databaseFilePath = options.databaseFilePath ?? DEFAULT_HOUSEHOLD_INVENTORY_DATABASE_FILE_PATH;
   fs.mkdirSync(path.dirname(databaseFilePath), { recursive: true });
   const repository = new SqliteHouseholdInventoryRepository(databaseFilePath);
   const clock: Clock = options.clock ?? { now: () => Date.now() };

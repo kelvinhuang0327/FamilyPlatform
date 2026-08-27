@@ -37,6 +37,7 @@ export * from './gallery-user-surface.js';
 export * from './gallery-migration/index.js';
 export * from './housekeeping/index.js';
 export * from './household-inventory/index.js';
+export * from './household-shopping-list/index.js';
 export * from './accounting-outcome-lab/index.js';
 export * from './unified-control-center/index.js';
 export * from './migration-rehearsal/index.js';

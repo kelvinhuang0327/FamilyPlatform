@@ -71,6 +71,11 @@ import {
   HOUSEHOLD_INVENTORY_USER_SURFACE_PATH,
   type HouseholdInventoryUserSurface,
 } from '../household-inventory/user-surface.js';
+import {
+  createHouseholdShoppingListUserSurface,
+  HOUSEHOLD_SHOPPING_LIST_USER_SURFACE_PATH,
+  type HouseholdShoppingListUserSurface,
+} from '../household-shopping-list/user-surface.js';
 import { createAccountingMigrationApplication } from '../accounting/composition.js';
 import { InMemoryAccountingMigrationRepository } from '../accounting/in-memory-repository.js';
 import { InMemoryAccountingSessionRepository } from '../accounting/in-memory-session-repository.js';
@@ -228,6 +233,8 @@ export interface OutcomeLabServerOptions {
   readonly householdInventoryDatabaseFilePath?: string | undefined;
   readonly resolveHouseholdInventoryTrustedContext?: AccountingTrustedContextResolver | undefined;
   readonly householdInventoryClock?: Clock | undefined;
+  readonly householdShoppingListUserSurface?: HouseholdShoppingListUserSurface | undefined;
+  readonly householdShoppingListDatabaseFilePath?: string | undefined;
   readonly galleryDatabaseFilePath?: string | undefined;
   readonly galleryObjectRootPath?: string | undefined;
   readonly galleryScopeId?: string | undefined;
@@ -252,6 +259,7 @@ export function createOutcomeLabServer(
   let housekeepingSurface: HousekeepingUserSurface | null = null;
   let accountingSurface: AccountingUserSurface | null = null;
   let householdInventorySurface: HouseholdInventoryUserSurface | null = null;
+  let householdShoppingListSurface: HouseholdShoppingListUserSurface | null = null;
   let gallerySurface: GalleryUserSurface | null = null;
 
   const createDefaultAccountingUserSurface = (): AccountingUserSurface => {
@@ -350,6 +358,14 @@ export function createOutcomeLabServer(
           ?? createDefaultDemoHousekeepingTrustedContextResolver(),
         clock: options.householdInventoryClock,
       });
+      householdShoppingListSurface = options.householdShoppingListUserSurface
+        ?? createHouseholdShoppingListUserSurface({
+          databaseFilePath: options.householdShoppingListDatabaseFilePath,
+          inventoryDatabaseFilePath: options.householdInventoryDatabaseFilePath,
+          resolveTrustedContext: options.resolveHouseholdInventoryTrustedContext
+            ?? createDefaultDemoHousekeepingTrustedContextResolver(),
+          clock: options.householdInventoryClock,
+        });
       gallerySurface = createGalleryUserSurface({
         databaseFilePath: options.galleryDatabaseFilePath ?? DEFAULT_GALLERY_DATABASE_FILE_PATH,
         objectRootPath: options.galleryObjectRootPath ?? DEFAULT_GALLERY_OBJECT_ROOT_PATH,
@@ -403,6 +419,12 @@ export function createOutcomeLabServer(
           || url.pathname === HOUSEHOLD_INVENTORY_ALIAS_PATH
           || url.pathname.startsWith(HOUSEHOLD_INVENTORY_ALIAS_PATH + '/')) {
           void householdInventorySurface?.handleRequest(req, res);
+          return;
+        }
+
+        if (url.pathname === HOUSEHOLD_SHOPPING_LIST_USER_SURFACE_PATH
+          || url.pathname.startsWith(HOUSEHOLD_SHOPPING_LIST_USER_SURFACE_PATH + '/')) {
+          void householdShoppingListSurface?.handleRequest(req, res);
           return;
         }
 
@@ -545,6 +567,10 @@ export function createOutcomeLabServer(
       if (householdInventorySurface) {
         householdInventorySurface.close();
         householdInventorySurface = null;
+      }
+      if (householdShoppingListSurface) {
+        householdShoppingListSurface.close();
+        householdShoppingListSurface = null;
       }
       if (gallerySurface) {
         gallerySurface.close();
