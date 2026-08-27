@@ -1,6 +1,9 @@
 import { createOutcomeLabServer } from './outcome-lab-service.js';
 import type { AccountingTrustedContextResolver } from '../accounting/node-http-server.js';
 import type { AccountingUserSurface } from '../accounting/user-surface.js';
+import type {
+  HouseholdInventoryUserSurface,
+} from '../household-inventory/user-surface.js';
 import {
   readHousekeepingOcrServerConfiguration,
   type HousekeepingOcrServerConfiguration,
@@ -15,6 +18,10 @@ export interface AccountingOutcomeLabDemoLauncherOptions {
   readonly housekeepingSeedHouseholdId?: string | undefined;
   readonly housekeepingOcrServerConfig?: HousekeepingOcrServerConfiguration | undefined;
   readonly accountingUserSurface?: AccountingUserSurface | undefined;
+  readonly householdInventoryUserSurface?: HouseholdInventoryUserSurface | undefined;
+  readonly householdInventoryDatabaseFilePath?: string | undefined;
+  readonly resolveHouseholdInventoryTrustedContext?: AccountingTrustedContextResolver;
+  readonly householdInventoryClock?: import('@family-platform/domain').Clock | undefined;
   readonly galleryDatabaseFilePath?: string | undefined;
   readonly galleryObjectRootPath?: string | undefined;
   readonly galleryScopeId?: string | undefined;
@@ -35,6 +42,7 @@ export interface AccountingOutcomeLabDemoLauncherInstance {
   readonly housekeepingHtmlUrl?: string;
   readonly housekeepingApiUrl?: string;
   readonly accountingHtmlUrl?: string;
+  readonly householdInventoryHtmlUrl?: string;
   stop(): Promise<void>;
 }
 
@@ -55,6 +63,10 @@ export async function startAccountingOutcomeLabDemoLauncher(
     housekeepingSeedHouseholdId: options.housekeepingSeedHouseholdId,
     housekeepingOcrServerConfig: options.housekeepingOcrServerConfig,
     accountingUserSurface: options.accountingUserSurface,
+    householdInventoryUserSurface: options.householdInventoryUserSurface,
+    householdInventoryDatabaseFilePath: options.householdInventoryDatabaseFilePath,
+    resolveHouseholdInventoryTrustedContext: options.resolveHouseholdInventoryTrustedContext,
+    householdInventoryClock: options.householdInventoryClock,
     galleryDatabaseFilePath: options.galleryDatabaseFilePath,
     galleryObjectRootPath: options.galleryObjectRootPath,
     galleryScopeId: options.galleryScopeId,
@@ -73,6 +85,7 @@ export async function startAccountingOutcomeLabDemoLauncher(
   const housekeepingHtmlUrl = `${baseUrl}/housekeeping`;
   const housekeepingApiUrl = `${baseUrl}/housekeeping/api/records`;
   const accountingHtmlUrl = `${baseUrl}/accounting`;
+  const householdInventoryHtmlUrl = `${baseUrl}/inventory`;
 
   if (!options.silent) {
     console.log('[Synthetic Evaluation] Family Migration Control Center Demo Server');
@@ -88,6 +101,7 @@ export async function startAccountingOutcomeLabDemoLauncher(
     console.log(`HTML Housekeeping URL: ${housekeepingHtmlUrl}`);
     console.log(`Housekeeping API URL: ${housekeepingApiUrl}`);
     console.log(`Accounting URL: ${accountingHtmlUrl}`);
+    console.log(`Household Inventory URL: ${householdInventoryHtmlUrl}`);
   }
 
   return {
@@ -105,6 +119,7 @@ export async function startAccountingOutcomeLabDemoLauncher(
     housekeepingHtmlUrl,
     housekeepingApiUrl,
     accountingHtmlUrl,
+    householdInventoryHtmlUrl,
     stop: async () => {
       await server.stop();
     },

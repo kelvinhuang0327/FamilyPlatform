@@ -65,6 +65,12 @@ import {
   ACCOUNTING_USER_SURFACE_PATH,
   type AccountingUserSurface,
 } from '../accounting/user-surface.js';
+import {
+  createHouseholdInventoryUserSurface,
+  HOUSEHOLD_INVENTORY_ALIAS_PATH,
+  HOUSEHOLD_INVENTORY_USER_SURFACE_PATH,
+  type HouseholdInventoryUserSurface,
+} from '../household-inventory/user-surface.js';
 import { createAccountingMigrationApplication } from '../accounting/composition.js';
 import { InMemoryAccountingMigrationRepository } from '../accounting/in-memory-repository.js';
 import { InMemoryAccountingSessionRepository } from '../accounting/in-memory-session-repository.js';
@@ -218,6 +224,10 @@ export interface OutcomeLabServerOptions {
   readonly housekeepingSeedHouseholdId?: string | undefined;
   readonly housekeepingOcrServerConfig?: HousekeepingOcrServerConfiguration | undefined;
   readonly accountingUserSurface?: AccountingUserSurface | undefined;
+  readonly householdInventoryUserSurface?: HouseholdInventoryUserSurface | undefined;
+  readonly householdInventoryDatabaseFilePath?: string | undefined;
+  readonly resolveHouseholdInventoryTrustedContext?: AccountingTrustedContextResolver | undefined;
+  readonly householdInventoryClock?: Clock | undefined;
   readonly galleryDatabaseFilePath?: string | undefined;
   readonly galleryObjectRootPath?: string | undefined;
   readonly galleryScopeId?: string | undefined;
@@ -241,6 +251,7 @@ export function createOutcomeLabServer(
   let activePort: number | undefined = undefined;
   let housekeepingSurface: HousekeepingUserSurface | null = null;
   let accountingSurface: AccountingUserSurface | null = null;
+  let householdInventorySurface: HouseholdInventoryUserSurface | null = null;
   let gallerySurface: GalleryUserSurface | null = null;
 
   const createDefaultAccountingUserSurface = (): AccountingUserSurface => {
@@ -333,6 +344,12 @@ export function createOutcomeLabServer(
         ocrServerConfig: options.housekeepingOcrServerConfig,
       });
       accountingSurface = options.accountingUserSurface ?? createDefaultAccountingUserSurface();
+      householdInventorySurface = options.householdInventoryUserSurface ?? createHouseholdInventoryUserSurface({
+        databaseFilePath: options.householdInventoryDatabaseFilePath,
+        resolveTrustedContext: options.resolveHouseholdInventoryTrustedContext
+          ?? createDefaultDemoHousekeepingTrustedContextResolver(),
+        clock: options.householdInventoryClock,
+      });
       gallerySurface = createGalleryUserSurface({
         databaseFilePath: options.galleryDatabaseFilePath ?? DEFAULT_GALLERY_DATABASE_FILE_PATH,
         objectRootPath: options.galleryObjectRootPath ?? DEFAULT_GALLERY_OBJECT_ROOT_PATH,
@@ -381,6 +398,14 @@ export function createOutcomeLabServer(
           return;
         }
 
+        if (url.pathname === HOUSEHOLD_INVENTORY_USER_SURFACE_PATH
+          || url.pathname.startsWith(HOUSEHOLD_INVENTORY_USER_SURFACE_PATH + '/')
+          || url.pathname === HOUSEHOLD_INVENTORY_ALIAS_PATH
+          || url.pathname.startsWith(HOUSEHOLD_INVENTORY_ALIAS_PATH + '/')) {
+          void householdInventorySurface?.handleRequest(req, res);
+          return;
+        }
+
         const isNavigationPath = url.pathname === '/'
           || url.pathname === '/kids-zone'
           || url.pathname === '/kids-zone/game/story'
@@ -388,7 +413,11 @@ export function createOutcomeLabServer(
           || url.pathname === '/kids-zone/game/shape-match'
           || url.pathname === '/mission'
           || url.pathname === ACCOUNTING_USER_SURFACE_PATH
-          || url.pathname === ACCOUNTING_USER_SURFACE_PATH + '/';
+          || url.pathname === ACCOUNTING_USER_SURFACE_PATH + '/'
+          || url.pathname === HOUSEHOLD_INVENTORY_USER_SURFACE_PATH
+          || url.pathname === HOUSEHOLD_INVENTORY_USER_SURFACE_PATH + '/'
+          || url.pathname === HOUSEHOLD_INVENTORY_ALIAS_PATH
+          || url.pathname === HOUSEHOLD_INVENTORY_ALIAS_PATH + '/';
         if (isNavigationPath && req.method !== 'GET') {
           res.writeHead(405, { 'Content-Type': 'text/plain; charset=utf-8' });
           res.end('Method Not Allowed');
@@ -512,6 +541,10 @@ export function createOutcomeLabServer(
       if (accountingSurface) {
         accountingSurface.close();
         accountingSurface = null;
+      }
+      if (householdInventorySurface) {
+        householdInventorySurface.close();
+        householdInventorySurface = null;
       }
       if (gallerySurface) {
         gallerySurface.close();

@@ -43,6 +43,12 @@ const CARDS: readonly FamilyHomeCard[] = [
     description: 'Browse canonical Gallery media and import a supported backup.',
     testId: 'gallery-entry',
   },
+  {
+    href: '/inventory',
+    title: 'Household Inventory',
+    description: 'Track household supplies, low stock, and expiry dates.',
+    testId: 'household-inventory-entry',
+  },
 ];
 
 const renderCard = ({ href, title, description, testId }: FamilyHomeCard): string => `
@@ -71,7 +77,7 @@ export const renderFamilyHomePage = (): string => `<!doctype html>
       h1 { margin-bottom: .6rem; font-size: clamp(2.2rem, 7vw, 4.5rem); letter-spacing: -.04em; }
       .eyebrow { margin-bottom: .75rem; color: #3e8dad; font-size: .8rem; font-weight: 900; letter-spacing: .12em; }
       .lede { margin-bottom: 0; color: #5e7285; font-size: clamp(1rem, 2vw, 1.2rem); line-height: 1.65; }
-      .product-grid { display: grid; grid-template-columns: repeat(5, minmax(0, 1fr)); gap: 1rem; }
+      .product-grid { display: grid; grid-template-columns: repeat(6, minmax(0, 1fr)); gap: 1rem; }
       .product-card { display: flex; align-items: flex-start; gap: 1rem; min-height: 12rem; padding: 1.35rem; border: 1px solid #d3e1e8; border-radius: 1.35rem; background: rgba(255, 255, 255, .92); box-shadow: 0 .75rem 1.8rem rgba(41, 76, 99, .09); text-decoration: none; transition: border-color .2s, transform .2s, box-shadow .2s; }
       .product-card:hover, .product-card:focus-visible { border-color: #4c9abd; box-shadow: 0 1rem 2rem rgba(41, 76, 99, .14); transform: translateY(-2px); }
       .product-card-icon { display: grid; flex: 0 0 2.6rem; place-items: center; width: 2.6rem; height: 2.6rem; border-radius: .9rem; color: #fff; background: #3e8dad; font-size: 1.4rem; font-weight: 900; }

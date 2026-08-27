@@ -7,3 +7,4 @@ export * from './accounting-request.js';
 export * from './accounting-session.js';
 export * from './authorization.js';
 export * from './household.js';
+export * from './household-inventory.js';
