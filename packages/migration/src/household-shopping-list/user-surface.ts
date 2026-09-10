@@ -151,7 +151,10 @@ const decodeItemId = (encoded: string): string | undefined => {
   }
 };
 
-const itemIdFromRelativePath = (relativePath: string, suffix: '' | '/delete' = ''): string | undefined => {
+const itemIdFromRelativePath = (
+  relativePath: string,
+  suffix: '' | '/delete' | '/purchase' = '',
+): string | undefined => {
   const prefix = 'items/';
   if (!relativePath.startsWith(prefix) || !relativePath.endsWith(suffix)) return undefined;
   const encodedId = relativePath.slice(prefix.length, relativePath.length - suffix.length);
@@ -186,6 +189,9 @@ const noticeFromUrl = (url: URL): PageNotice | undefined => {
   if (url.searchParams.get('added') === '1') {
     return { kind: 'success', message: 'Shopping request added or refreshed.' };
   }
+  if (url.searchParams.get('purchased') === '1') {
+    return { kind: 'success', message: 'Shopping request purchased and Inventory restocked.' };
+  }
   if (url.searchParams.get('deleted') === '1') {
     return { kind: 'success', message: 'Shopping request removed.' };
   }
@@ -200,9 +206,14 @@ const renderItem = (item: HouseholdShoppingListItem): string => `
           </div>
           <div class="item-actions">
             <p class="quantity"><span>Quantity needed</span><strong data-testid="household-shopping-list-requested-quantity">${escapeHtml(String(item.requestedQuantity))}</strong></p>
-            <form method="post" action="${HOUSEHOLD_SHOPPING_LIST_ITEMS_PATH}/${encodeURIComponent(item.id)}/delete" data-testid="household-shopping-list-delete-form" onsubmit="return window.confirm('Remove this shopping request?');">
-              <button class="danger-button" type="submit" data-testid="household-shopping-list-delete">Remove</button>
-            </form>
+            <div class="item-buttons">
+              <form method="post" action="${HOUSEHOLD_SHOPPING_LIST_ITEMS_PATH}/${encodeURIComponent(item.id)}/purchase" data-testid="household-shopping-list-purchase-form">
+                <button class="purchase-button" type="submit" data-testid="household-shopping-list-purchase">Mark Purchased</button>
+              </form>
+              <form method="post" action="${HOUSEHOLD_SHOPPING_LIST_ITEMS_PATH}/${encodeURIComponent(item.id)}/delete" data-testid="household-shopping-list-delete-form" onsubmit="return window.confirm('Remove this shopping request?');">
+                <button class="danger-button" type="submit" data-testid="household-shopping-list-delete">Remove</button>
+              </form>
+            </div>
           </div>
         </article>`;
 
@@ -245,13 +256,16 @@ export function renderHouseholdShoppingListPage(
       .shopping-items { display: grid; gap: 1rem; }
       .shopping-item { display: flex; align-items: center; justify-content: space-between; gap: 1rem; min-width: 0; padding: 1.15rem; border: 1px solid #d3e1e8; border-radius: 1.15rem; background: rgba(255, 255, 255, .94); box-shadow: 0 .65rem 1.4rem rgba(41, 76, 99, .07); }
       .item-meta { margin-bottom: .35rem; }
-      .item-actions { display: flex; align-items: center; gap: 1rem; }
+      .item-actions { display: flex; align-items: center; gap: 1rem; min-width: 0; }
+      .item-buttons { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: .6rem; }
       .quantity { display: grid; gap: .2rem; margin-bottom: 0; color: #71859a; font-size: .8rem; text-align: right; white-space: nowrap; }
       .quantity strong { color: #243247; font-size: 1.45rem; }
       button { min-height: 2.65rem; padding: .6rem 1rem; border: 1px solid #efb8b8; border-radius: .7rem; color: #a33737; background: transparent; font: inherit; font-weight: 900; cursor: pointer; }
       button:hover { background: #fff0f0; }
+      .purchase-button { border-color: #a7d8b9; color: #1d6b52; background: #f4fff8; }
+      .purchase-button:hover { background: #dff5e9; }
       button:focus-visible, a:focus-visible { outline: 3px solid rgba(62, 141, 173, .35); outline-offset: 2px; }
-      @media (max-width: 600px) { .page { width: min(calc(100% - 1rem), 64rem); } .topbar, .shopping-item { align-items: flex-start; flex-direction: column; } .item-actions { justify-content: space-between; width: 100%; } .quantity { text-align: left; } }
+      @media (max-width: 600px) { .page { width: min(calc(100% - 1rem), 64rem); } .topbar, .shopping-item { align-items: flex-start; flex-direction: column; } .item-actions { justify-content: space-between; width: 100%; } .item-buttons { justify-content: flex-start; width: 100%; } .quantity { text-align: left; } }
     </style>
   </head>
   <body>
@@ -300,7 +314,7 @@ export function createHouseholdShoppingListUserSurface(
   const inventoryRepository = new SqliteHouseholdInventoryRepository(inventoryDatabaseFilePath);
   let repository: SqliteHouseholdShoppingListRepository;
   try {
-    repository = new SqliteHouseholdShoppingListRepository(databaseFilePath);
+    repository = new SqliteHouseholdShoppingListRepository(databaseFilePath, inventoryDatabaseFilePath);
   } catch (error) {
     inventoryRepository.close();
     throw error;
@@ -427,6 +441,24 @@ export function createHouseholdShoppingListUserSurface(
       }
 
       if (relativePath.startsWith('api/items/')) {
+        const purchaseItemId = itemIdFromRelativePath(
+          relativePath.slice('api/'.length),
+          '/purchase',
+        );
+        if (purchaseItemId !== undefined) {
+          if (req.method !== 'POST') {
+            sendMethodNotAllowed(res, 'POST');
+            return;
+          }
+          const result = service.purchaseItem(context.actor, purchaseItemId);
+          if (resultError(result)) {
+            sendServiceError(res, result);
+            return;
+          }
+          sendJson(res, 200, { ok: true, ...result.value });
+          return;
+        }
+
         const itemId = itemIdFromRelativePath(relativePath.slice('api/'.length));
         if (itemId === undefined) {
           sendJsonError(res, 404, 'not_found', 'Shopping List route not found.');
@@ -466,6 +498,24 @@ export function createHouseholdShoppingListUserSurface(
           return;
         }
         sendRedirect(res, `${HOUSEHOLD_SHOPPING_LIST_USER_SURFACE_PATH}?added=1`);
+        return;
+      }
+
+      const purchaseItemId = itemIdFromRelativePath(relativePath, '/purchase');
+      if (purchaseItemId !== undefined) {
+        if (req.method !== 'POST') {
+          sendMethodNotAllowed(res, 'POST');
+          return;
+        }
+        const result = service.purchaseItem(context.actor, purchaseItemId);
+        if (resultError(result)) {
+          renderCurrentPage(context.actor, res, statusForError(result.error.code), {
+            kind: 'error',
+            message: errorMessage(result.error.code),
+          });
+          return;
+        }
+        sendRedirect(res, `${HOUSEHOLD_SHOPPING_LIST_USER_SURFACE_PATH}?purchased=1`);
         return;
       }
 

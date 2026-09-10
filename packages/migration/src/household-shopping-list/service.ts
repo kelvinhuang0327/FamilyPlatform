@@ -8,7 +8,10 @@ import type {
   HouseholdShoppingListItemRecord,
 } from '@family-platform/domain';
 import type { HouseholdInventoryService } from '../household-inventory/service.js';
-import type { HouseholdShoppingListRepository } from './repository.js';
+import type {
+  HouseholdShoppingListRepository,
+  HouseholdShoppingListPurchaseTransactionResult,
+} from './repository.js';
 
 export type HouseholdShoppingListServiceErrorCode =
   | 'invalid_actor_context'
@@ -29,6 +32,14 @@ export type HouseholdShoppingListServiceResult<T> =
 export interface HouseholdShoppingListDeleteResult {
   readonly id: HouseholdShoppingListItemId;
   readonly deleted: true;
+}
+
+export interface HouseholdShoppingListPurchaseResult {
+  readonly id: HouseholdShoppingListItemId;
+  readonly purchased: true;
+  readonly sourceInventoryItemId: HouseholdInventoryItemId;
+  readonly requestedQuantity: number;
+  readonly inventoryQuantity: number;
 }
 
 export interface HouseholdShoppingListIdGenerator {
@@ -54,6 +65,10 @@ export interface HouseholdShoppingListService {
     actor: AccountingActorContext,
     itemId: HouseholdShoppingListItemId,
   ): HouseholdShoppingListServiceResult<HouseholdShoppingListDeleteResult>;
+  purchaseItem(
+    actor: AccountingActorContext,
+    itemId: HouseholdShoppingListItemId,
+  ): HouseholdShoppingListServiceResult<HouseholdShoppingListPurchaseResult>;
 }
 
 const defaultIdGenerator: HouseholdShoppingListIdGenerator = {
@@ -179,6 +194,36 @@ export function createHouseholdShoppingListService({
           return failure('shopping_list_item_not_found', 'Household Shopping List item not found.');
         }
         return success({ id: itemId, deleted: true });
+      } catch {
+        return failure('shopping_list_operation_failed', 'Household Shopping List is temporarily unavailable.');
+      }
+    },
+
+    purchaseItem(actor, itemId) {
+      if (!isValidActor(actor)) return failure('invalid_actor_context', 'A valid household context is required.');
+      if (!validItemId(itemId)) {
+        return failure('shopping_list_item_not_found', 'Household Shopping List item not found.');
+      }
+      if (typeof repository.purchaseItem !== 'function') {
+        return failure('shopping_list_operation_failed', 'Household Shopping List is temporarily unavailable.');
+      }
+
+      try {
+        const transactionResult: HouseholdShoppingListPurchaseTransactionResult =
+          repository.purchaseItem(actor.householdId, itemId, readNow(clock));
+        if (transactionResult.status === 'shopping_list_item_not_found') {
+          return failure('shopping_list_item_not_found', 'Household Shopping List item not found.');
+        }
+        if (transactionResult.status === 'inventory_item_not_found') {
+          return failure('inventory_item_not_found', 'Household inventory item not found.');
+        }
+        return success({
+          id: transactionResult.value.shoppingItem.id,
+          purchased: true,
+          sourceInventoryItemId: transactionResult.value.shoppingItem.sourceInventoryItemId,
+          requestedQuantity: transactionResult.value.shoppingItem.requestedQuantity,
+          inventoryQuantity: transactionResult.value.inventoryItem.quantity,
+        });
       } catch {
         return failure('shopping_list_operation_failed', 'Household Shopping List is temporarily unavailable.');
       }

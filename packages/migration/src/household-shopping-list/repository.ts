@@ -1,8 +1,14 @@
 import { DatabaseSync } from 'node:sqlite';
+import * as path from 'node:path';
 import type {
+  HouseholdInventoryItemRecord,
   HouseholdId,
   HouseholdShoppingListItemRecord,
 } from '@family-platform/domain';
+import {
+  restockHouseholdInventoryItem,
+  type HouseholdInventoryDatabaseSchema,
+} from '../household-inventory/repository.js';
 
 export const HOUSEHOLD_SHOPPING_LIST_TABLE_NAME = 'household_shopping_list_items';
 const HOUSEHOLD_SOURCE_UNIQUE_INDEX = 'household_shopping_list_household_source';
@@ -144,18 +150,41 @@ export interface HouseholdShoppingListRepository {
   listItems(householdId: HouseholdId): HouseholdShoppingListItemRecord[];
   upsertItem(item: HouseholdShoppingListItemRecord): HouseholdShoppingListItemRecord;
   deleteItem(householdId: HouseholdId, itemId: string): boolean;
+  purchaseItem?(
+    householdId: HouseholdId,
+    itemId: string,
+    updatedAt: number,
+  ): HouseholdShoppingListPurchaseTransactionResult;
   close(): void;
 }
 
+export interface HouseholdShoppingListPurchase {
+  readonly shoppingItem: HouseholdShoppingListItemRecord;
+  readonly inventoryItem: HouseholdInventoryItemRecord;
+}
+
+export type HouseholdShoppingListPurchaseTransactionResult =
+  | { readonly status: 'success'; readonly value: HouseholdShoppingListPurchase }
+  | { readonly status: 'shopping_list_item_not_found' }
+  | { readonly status: 'inventory_item_not_found' };
+
 export class SqliteHouseholdShoppingListRepository implements HouseholdShoppingListRepository {
   readonly #database: DatabaseSync;
+  #inventorySchema: HouseholdInventoryDatabaseSchema = 'main';
+  #hasInventoryDatabase = false;
   #closed = false;
 
-  constructor(databaseFilePath: string) {
+  constructor(databaseFilePath: string, inventoryDatabaseFilePath?: string) {
     if (typeof databaseFilePath !== 'string'
       || databaseFilePath.trim().length === 0
       || databaseFilePath === ':memory:') {
       throw publicError('An explicit SQLite database file path is required.');
+    }
+    if (inventoryDatabaseFilePath !== undefined
+      && (typeof inventoryDatabaseFilePath !== 'string'
+        || inventoryDatabaseFilePath.trim().length === 0
+        || inventoryDatabaseFilePath === ':memory:')) {
+      throw publicError('An explicit Inventory SQLite database file path is required.');
     }
 
     let database: DatabaseSync | undefined;
@@ -166,6 +195,13 @@ export class SqliteHouseholdShoppingListRepository implements HouseholdShoppingL
         enableForeignKeyConstraints: true,
       });
       initializeDatabase(database);
+      if (inventoryDatabaseFilePath !== undefined) {
+        this.#hasInventoryDatabase = true;
+        if (path.resolve(databaseFilePath) !== path.resolve(inventoryDatabaseFilePath)) {
+          database.prepare('ATTACH DATABASE ? AS inventory').run(inventoryDatabaseFilePath);
+          this.#inventorySchema = 'inventory';
+        }
+      }
     } catch (error) {
       if (database?.isOpen) {
         try {
@@ -241,6 +277,76 @@ export class SqliteHouseholdShoppingListRepository implements HouseholdShoppingL
         WHERE household_id = ? AND id = ?
       `).run(householdId, itemId);
       return Number(result.changes) > 0;
+    });
+  }
+
+  purchaseItem(
+    householdId: HouseholdId,
+    itemId: string,
+    updatedAt: number,
+  ): HouseholdShoppingListPurchaseTransactionResult {
+    this.#assertOpen();
+    return databaseCall(() => {
+      if (!this.#hasInventoryDatabase || !Number.isFinite(updatedAt)) {
+        throw publicError(OPERATION_FAILURE);
+      }
+
+      let transactionStarted = false;
+      try {
+        this.#database.exec('BEGIN IMMEDIATE');
+        transactionStarted = true;
+
+        const row = this.#database.prepare(`
+          SELECT id, household_id, source_inventory_item_id, item_name,
+                 requested_quantity, created_at, updated_at
+          FROM ${HOUSEHOLD_SHOPPING_LIST_TABLE_NAME}
+          WHERE household_id = ? AND id = ?
+          LIMIT 1
+        `).get(householdId, itemId);
+        if (row === undefined) {
+          this.#database.exec('ROLLBACK');
+          transactionStarted = false;
+          return { status: 'shopping_list_item_not_found' };
+        }
+
+        const shoppingItem = decodeItem(row);
+        const inventoryItem = restockHouseholdInventoryItem(
+          this.#database,
+          householdId,
+          shoppingItem.sourceInventoryItemId,
+          shoppingItem.requestedQuantity,
+          updatedAt,
+          this.#inventorySchema,
+        );
+        if (inventoryItem === undefined) {
+          this.#database.exec('ROLLBACK');
+          transactionStarted = false;
+          return { status: 'inventory_item_not_found' };
+        }
+
+        const result = this.#database.prepare(`
+          DELETE FROM ${HOUSEHOLD_SHOPPING_LIST_TABLE_NAME}
+          WHERE household_id = ? AND id = ?
+        `).run(householdId, itemId);
+        if (Number(result.changes) !== 1) throw publicError(OPERATION_FAILURE);
+
+        this.#database.exec('COMMIT');
+        transactionStarted = false;
+        return {
+          status: 'success',
+          value: { shoppingItem, inventoryItem },
+        };
+      } catch (error) {
+        if (transactionStarted) {
+          try {
+            this.#database.exec('ROLLBACK');
+            transactionStarted = false;
+          } catch {
+            throw publicError(OPERATION_FAILURE);
+          }
+        }
+        throw error;
+      }
     });
   }
 

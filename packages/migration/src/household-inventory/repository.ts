@@ -83,6 +83,60 @@ const decodeItem = (rawRow: unknown): HouseholdInventoryItemRecord => {
   };
 };
 
+export type HouseholdInventoryDatabaseSchema = 'main' | 'inventory';
+
+const inventoryTableReference = (schema: HouseholdInventoryDatabaseSchema): string =>
+  schema === 'inventory'
+    ? `inventory.${HOUSEHOLD_INVENTORY_TABLE_NAME}`
+    : HOUSEHOLD_INVENTORY_TABLE_NAME;
+
+/**
+ * Restock one Inventory item using the caller's SQLite connection and transaction.
+ * The Shopping List purchase coordinator uses this to keep both bounded contexts
+ * inside one transaction after attaching the Inventory database.
+ */
+export const restockHouseholdInventoryItem = (
+  database: DatabaseSync,
+  householdId: HouseholdId,
+  itemId: string,
+  quantity: number,
+  updatedAt: number,
+  schema: HouseholdInventoryDatabaseSchema = 'main',
+): HouseholdInventoryItemRecord | undefined => {
+  if (!Number.isFinite(quantity) || quantity <= 0 || !Number.isFinite(updatedAt)) {
+    throw publicError(OPERATION_FAILURE);
+  }
+
+  return databaseCall(() => {
+    const table = inventoryTableReference(schema);
+    const row = database.prepare(`
+      SELECT id, household_id, name, location, quantity, minimum_quantity,
+             expires_on, created_at, updated_at
+      FROM ${table}
+      WHERE household_id = ? AND id = ?
+      LIMIT 1
+    `).get(householdId, itemId);
+    if (row === undefined) return undefined;
+
+    const existing = decodeItem(row);
+    const nextQuantity = existing.quantity + quantity;
+    if (!Number.isFinite(nextQuantity)) throw publicError(OPERATION_FAILURE);
+
+    const result = database.prepare(`
+      UPDATE ${table}
+      SET quantity = ?, updated_at = ?
+      WHERE household_id = ? AND id = ?
+    `).run(nextQuantity, updatedAt, householdId, itemId);
+    if (Number(result.changes) !== 1) throw publicError(OPERATION_FAILURE);
+
+    return {
+      ...existing,
+      quantity: nextQuantity,
+      updatedAt,
+    };
+  });
+};
+
 const assertCompatibleSchema = (database: DatabaseSync): void => {
   const tables = database.prepare(
     "SELECT name FROM sqlite_schema WHERE type = 'table' AND name = ?",
