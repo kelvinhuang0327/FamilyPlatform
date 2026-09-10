@@ -28,6 +28,6 @@
     "jspdf-autotable": "5.0.2",
     "jszip": "3.10.1",
     "pdfjs-dist": "6.2.108",
-    "xlsx": "0.18.5"
+    "xlsx": "file:vendor/xlsx-0.20.3.tgz"
   }
 }

@@ -4,6 +4,7 @@ import { readFileSync } from 'node:fs';
 import { test } from 'node:test';
 import { deflateSync } from 'node:zlib';
 import { jsPDF } from 'jspdf';
+import JSZip from 'jszip';
 import * as XLSX from 'xlsx';
 import {
   createAccountingTrustedSessionResolver,
@@ -36,6 +37,46 @@ const xlsxBytes = (sheets: readonly { name: string; rows: readonly unknown[][] }
     XLSX.utils.book_append_sheet(workbook, XLSX.utils.aoa_to_sheet(sheet.rows.map(row => [...row])), sheet.name);
   }
   return XLSX.write(workbook, { bookType: 'xlsx', type: 'buffer' }) as Buffer;
+};
+
+const generatedWorkbookZip = async () => {
+  const workbook = XLSX.utils.book_new();
+  XLSX.utils.book_append_sheet(workbook, XLSX.utils.aoa_to_sheet([
+    ['Header'],
+    ['Value'],
+  ]), 'Sheet1');
+  return JSZip.loadAsync(XLSX.write(workbook, { bookType: 'xlsx', type: 'buffer' }));
+};
+
+const prototypePollutionWorkbook = async (): Promise<Buffer> => {
+  const zip = await generatedWorkbookZip();
+  const contentTypesEntry = zip.file('[Content_Types].xml');
+  if (contentTypesEntry === null) throw new Error('Generated workbook is missing content types.');
+  const contentTypes = await contentTypesEntry.async('string');
+  zip.file('[Content_Types].xml', contentTypes.replace(
+    '</Types>',
+    '<Override PartName="/xl/threadedComments/threadedComment1.xml" ContentType="application/vnd.ms-excel.threadedcomments+xml"/></Types>',
+  ));
+  zip.file('xl/worksheets/_rels/sheet1.xml.rels', '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+    + '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
+    + '<Relationship Id="rId5" Type="http://schemas.microsoft.com/office/2017/10/relationships/threadedComment" Target="../threadedComments/threadedComment1.xml"/>'
+    + '</Relationships>');
+  zip.file('xl/threadedComments/threadedComment1.xml', '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+    + '<ThreadedComments xmlns="http://schemas.microsoft.com/office/spreadsheetml/2018/threadedcomments">'
+    + '<threadedComment ref="__proto__" dT="2026-01-01T00:00:00Z" personId="{00000000-0000-0000-0000-000000000001}" id="{00000000-0000-0000-0000-000000000002}">'
+    + '<text>adversarial comment</text>'
+    + '</threadedComment>'
+    + '</ThreadedComments>');
+  return zip.generateAsync({ type: 'nodebuffer' });
+};
+
+const unclosedXmlCommentWorkbook = async (): Promise<Buffer> => {
+  const zip = await generatedWorkbookZip();
+  const stylesEntry = zip.file('xl/styles.xml');
+  if (stylesEntry === null) throw new Error('Generated workbook is missing styles.');
+  const styles = await stylesEntry.async('string');
+  zip.file('xl/styles.xml', `${styles}${'<!--'.repeat(16_384)}`);
+  return zip.generateAsync({ type: 'nodebuffer' });
 };
 
 const utf16Hex = (value: string): string => {
@@ -628,6 +669,39 @@ test('falls back to the first XLSX worksheet only when Transactions is absent', 
   assert.equal(result.worksheetName, 'Ledger');
   assert.equal(result.acceptedRows[0]?.description, '午餐');
   assert.equal(result.acceptedRows[0]?.type, 'expense');
+});
+
+test('does not allow a malicious threaded comment reference to pollute Object.prototype', async () => {
+  const pollutionSentinelKey = 'c';
+  const originalPollutionSentinel = Object.getOwnPropertyDescriptor(Object.prototype, pollutionSentinelKey);
+
+  try {
+    if (originalPollutionSentinel !== undefined) {
+      delete (Object.prototype as Record<string, unknown>)[pollutionSentinelKey];
+    }
+    XLSX.read(await prototypePollutionWorkbook(), {
+      type: 'buffer',
+      cellHTML: false,
+      cellFormula: false,
+    });
+    assert.equal(Object.getOwnPropertyDescriptor(Object.prototype, pollutionSentinelKey), undefined);
+    assert.equal(({} as Record<string, unknown>)[pollutionSentinelKey], undefined);
+  } finally {
+    if (originalPollutionSentinel === undefined) {
+      delete (Object.prototype as Record<string, unknown>)[pollutionSentinelKey];
+    } else {
+      Object.defineProperty(Object.prototype, pollutionSentinelKey, originalPollutionSentinel);
+    }
+  }
+});
+
+test('keeps adversarial XML comment parsing bounded', { timeout: 5000 }, async () => {
+  const workbook = XLSX.read(await unclosedXmlCommentWorkbook(), {
+    type: 'buffer',
+    cellHTML: false,
+    cellFormula: false,
+  });
+  assert.deepEqual(workbook.SheetNames, ['Sheet1']);
 });
 
 test('rejects unsafe statement shapes without accepted rows or destination control', async () => {
