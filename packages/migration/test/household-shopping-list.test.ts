@@ -8,6 +8,7 @@ import type {
   AccountingRequestContext,
   Clock,
   HouseholdInventoryItemInput,
+  HouseholdInventoryItemRecord,
 } from '@family-platform/domain';
 import {
   createHouseholdInventoryService,
@@ -81,6 +82,133 @@ const tableSnapshot = (database: DatabaseSync, tableName: string): string =>
 
 const jsonResponse = async (response: Response): Promise<Record<string, any>> =>
   await response.json() as Record<string, any>;
+
+type LegacyShoppingListRow = {
+  readonly id: string;
+  readonly householdId: string;
+  readonly sourceInventoryItemId: string;
+  readonly itemName: string;
+  readonly requestedQuantity: number;
+  readonly createdAt: number;
+  readonly updatedAt: number;
+};
+
+const testRecord = (value: unknown): Record<string, unknown> => {
+  assert.ok(value !== null && typeof value === 'object' && !Array.isArray(value));
+  return value as Record<string, unknown>;
+};
+
+const openDefensiveDatabase = (databasePath: string): DatabaseSync => new DatabaseSync(databasePath, {
+  allowExtension: false,
+  defensive: true,
+  enableForeignKeyConstraints: true,
+});
+
+const persistedShoppingRows = (database: DatabaseSync): Record<string, unknown>[] =>
+  database.prepare(`
+    SELECT id, household_id, source_inventory_item_id, item_name,
+           requested_quantity, created_at, updated_at
+    FROM ${HOUSEHOLD_SHOPPING_LIST_TABLE_NAME}
+    ORDER BY household_id, id
+  `).all().map(testRecord);
+
+const shoppingSchemaSnapshot = (database: DatabaseSync): {
+  readonly table: Record<string, unknown>;
+  readonly tableInfo: Record<string, unknown>[];
+  readonly tableList: Record<string, unknown>[];
+  readonly indexObjects: Record<string, unknown>[];
+  readonly indexList: Record<string, unknown>[];
+  readonly indexInfo: Record<string, Record<string, unknown>[]>;
+  readonly triggers: Record<string, unknown>[];
+} => {
+  const table = testRecord(database.prepare(
+    "SELECT type, name, tbl_name, rootpage, sql FROM sqlite_schema WHERE type = 'table' AND name = ?",
+  ).get(HOUSEHOLD_SHOPPING_LIST_TABLE_NAME));
+  const tableInfo = database.prepare(`PRAGMA table_info(${HOUSEHOLD_SHOPPING_LIST_TABLE_NAME})`)
+    .all().map(testRecord);
+  const tableList = database.prepare('PRAGMA table_list').all().map(testRecord)
+    .filter(row => row.schema === 'main' && row.name === HOUSEHOLD_SHOPPING_LIST_TABLE_NAME);
+  const indexObjects = database.prepare(
+    "SELECT type, name, tbl_name, rootpage, sql FROM sqlite_schema WHERE type = 'index' AND tbl_name = ? ORDER BY name",
+  ).all(HOUSEHOLD_SHOPPING_LIST_TABLE_NAME).map(testRecord);
+  const indexList = database.prepare(`PRAGMA index_list(${HOUSEHOLD_SHOPPING_LIST_TABLE_NAME})`)
+    .all().map(testRecord);
+  const primaryKeyIndex = indexList.find(index => index.origin === 'pk');
+  assert.ok(primaryKeyIndex && typeof primaryKeyIndex.name === 'string');
+  const indexInfo = {
+    source: database.prepare('PRAGMA index_info(household_shopping_list_household_source)').all()
+      .map(testRecord),
+    household: database.prepare('PRAGMA index_info(household_shopping_list_household)').all()
+      .map(testRecord),
+    primary: database.prepare(`PRAGMA index_info(${primaryKeyIndex.name})`).all().map(testRecord),
+  };
+  const triggers = database.prepare(
+    "SELECT name FROM sqlite_schema WHERE type = 'trigger' AND tbl_name = ? ORDER BY name",
+  ).all(HOUSEHOLD_SHOPPING_LIST_TABLE_NAME).map(testRecord);
+  return { table, tableInfo, tableList, indexObjects, indexList, indexInfo, triggers };
+};
+
+const comparableShoppingColumns = (columns: readonly Record<string, unknown>[]) =>
+  columns.map(column => ({
+    cid: column.cid,
+    name: column.name,
+    type: column.type,
+    notnull: column.name === 'source_inventory_item_id' ? 0 : column.notnull,
+    dflt_value: column.dflt_value,
+    pk: column.pk,
+  }));
+
+const createLegacyShoppingListDatabase = (
+  shoppingPath: string,
+  rows: readonly LegacyShoppingListRow[],
+): {
+  readonly rows: Record<string, unknown>[];
+  readonly schema: ReturnType<typeof shoppingSchemaSnapshot>;
+} => {
+  const legacy = openDefensiveDatabase(shoppingPath);
+  try {
+    legacy.exec(`
+      CREATE TABLE ${HOUSEHOLD_SHOPPING_LIST_TABLE_NAME} (
+        id TEXT NOT NULL,
+        household_id TEXT NOT NULL,
+        source_inventory_item_id TEXT NOT NULL,
+        item_name TEXT NOT NULL,
+        requested_quantity REAL NOT NULL CHECK (requested_quantity > 0),
+        created_at INTEGER NOT NULL,
+        updated_at INTEGER NOT NULL,
+        PRIMARY KEY (household_id, id)
+      ) STRICT;
+      CREATE UNIQUE INDEX household_shopping_list_household_source
+        ON ${HOUSEHOLD_SHOPPING_LIST_TABLE_NAME} (household_id, source_inventory_item_id);
+      CREATE INDEX household_shopping_list_household
+        ON ${HOUSEHOLD_SHOPPING_LIST_TABLE_NAME} (household_id, created_at, id);
+    `);
+    const insert = legacy.prepare(`
+      INSERT INTO ${HOUSEHOLD_SHOPPING_LIST_TABLE_NAME}
+        (id, household_id, source_inventory_item_id, item_name,
+         requested_quantity, created_at, updated_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?)
+    `);
+    for (const row of rows) {
+      insert.run(
+        row.id,
+        row.householdId,
+        row.sourceInventoryItemId,
+        row.itemName,
+        row.requestedQuantity,
+        row.createdAt,
+        row.updatedAt,
+      );
+    }
+    legacy.exec('PRAGMA user_version = 1');
+    return {
+      rows: persistedShoppingRows(legacy),
+      schema: shoppingSchemaSnapshot(legacy),
+    };
+  } finally {
+    legacy.close();
+  }
+};
 
 describe('Household Shopping List missing quantity and deduplicated persistence', () => {
   test('creates missing quantities and performs zero writes at equal/above-minimum boundaries', () => {
@@ -642,96 +770,213 @@ describe('FP2-B102 Manual Household Shopping List items', () => {
     }
   });
 
-  test('upgrades a version 1 Shopping List without losing Inventory-derived rows', () => {
+  test('migrates a real on-disk v1 database with exact data and schema preservation', () => {
     const directory = createDirectory();
     const shoppingPath = path.join(directory, 'shopping.sqlite');
-    const legacy = new DatabaseSync(shoppingPath);
-    let legacyRootPage: number | undefined;
-    try {
-      legacy.exec(`
-        CREATE TABLE ${HOUSEHOLD_SHOPPING_LIST_TABLE_NAME} (
-          id TEXT NOT NULL,
-          household_id TEXT NOT NULL,
-          source_inventory_item_id TEXT NOT NULL,
-          item_name TEXT NOT NULL,
-          requested_quantity REAL NOT NULL CHECK (requested_quantity > 0),
-          created_at INTEGER NOT NULL,
-          updated_at INTEGER NOT NULL,
-          PRIMARY KEY (household_id, id)
-        ) STRICT;
-        CREATE UNIQUE INDEX household_shopping_list_household_source
-          ON ${HOUSEHOLD_SHOPPING_LIST_TABLE_NAME} (household_id, source_inventory_item_id);
-        CREATE INDEX household_shopping_list_household
-          ON ${HOUSEHOLD_SHOPPING_LIST_TABLE_NAME} (household_id, created_at, id);
-        PRAGMA user_version = 1;
-      `);
-      legacyRootPage = legacy.prepare(
-        `SELECT rootpage FROM sqlite_schema WHERE type = 'table' AND name = ?`,
-      ).get(HOUSEHOLD_SHOPPING_LIST_TABLE_NAME)?.rootpage as number | undefined;
-      legacy.prepare(`
-        INSERT INTO ${HOUSEHOLD_SHOPPING_LIST_TABLE_NAME}
-          (id, household_id, source_inventory_item_id, item_name,
-           requested_quantity, created_at, updated_at)
-        VALUES (?, ?, ?, ?, ?, ?, ?)
-      `).run('legacy-row', 'household-legacy', 'inventory-legacy', 'Rice', 3, 100, 100);
-    } finally {
-      legacy.close();
-    }
+    const inventoryPath = path.join(directory, 'inventory.sqlite');
+    const legacyRows: LegacyShoppingListRow[] = [
+      {
+        id: 'legacy-rice',
+        householdId: 'household-a',
+        sourceInventoryItemId: 'inventory-a-rice',
+        itemName: 'Rice',
+        requestedQuantity: 3,
+        createdAt: 100,
+        updatedAt: 101,
+      },
+      {
+        id: 'legacy-soap',
+        householdId: 'household-a',
+        sourceInventoryItemId: 'inventory-a-soap',
+        itemName: 'Dish soap',
+        requestedQuantity: 2,
+        createdAt: 110,
+        updatedAt: 111,
+      },
+      {
+        id: 'legacy-flour',
+        householdId: 'household-b',
+        sourceInventoryItemId: 'inventory-b-flour',
+        itemName: 'Flour',
+        requestedQuantity: 1,
+        createdAt: 120,
+        updatedAt: 121,
+      },
+    ];
+    const legacy = createLegacyShoppingListDatabase(shoppingPath, legacyRows);
+    const inventoryRepository = new SqliteHouseholdInventoryRepository(inventoryPath);
+    inventoryRepository.insertItem({
+      id: 'inventory-a-rice',
+      householdId: 'household-a',
+      name: 'Rice',
+      location: 'Pantry',
+      quantity: 1,
+      minimumQuantity: 4,
+      createdAt: 50,
+      updatedAt: 50,
+    } satisfies HouseholdInventoryItemRecord);
+    inventoryRepository.insertItem({
+      id: 'inventory-b-flour',
+      householdId: 'household-b',
+      name: 'Flour',
+      location: 'Pantry',
+      quantity: 1,
+      minimumQuantity: 2,
+      createdAt: 51,
+      updatedAt: 51,
+    } satisfies HouseholdInventoryItemRecord);
+    inventoryRepository.close();
 
-    const repository = new SqliteHouseholdShoppingListRepository(shoppingPath);
+    const inventoryObserver = openDefensiveDatabase(inventoryPath);
+    const inventoryRowsBefore = tableSnapshot(inventoryObserver, HOUSEHOLD_INVENTORY_TABLE_NAME);
+    const inventoryVersionBefore = dataVersion(inventoryObserver);
+    let repository: SqliteHouseholdShoppingListRepository | undefined;
     try {
-      const observer = new DatabaseSync(shoppingPath);
+      repository = new SqliteHouseholdShoppingListRepository(shoppingPath, inventoryPath);
+      const observer = openDefensiveDatabase(shoppingPath);
       try {
+        const migrated = shoppingSchemaSnapshot(observer);
         assert.equal(observer.prepare('PRAGMA user_version').get()?.user_version, 2);
-        assert.equal(
-          observer.prepare(`
-            SELECT rootpage FROM sqlite_schema WHERE type = 'table' AND name = ?
-          `).get(HOUSEHOLD_SHOPPING_LIST_TABLE_NAME)?.rootpage,
-          legacyRootPage,
+        assert.equal(migrated.table.rootpage, legacy.schema.table.rootpage);
+        assert.deepEqual(migrated.indexObjects, legacy.schema.indexObjects);
+        assert.deepEqual(migrated.indexList, legacy.schema.indexList);
+        assert.deepEqual(migrated.indexInfo, legacy.schema.indexInfo);
+        assert.deepEqual(migrated.tableList, legacy.schema.tableList);
+        assert.deepEqual(
+          comparableShoppingColumns(migrated.tableInfo),
+          comparableShoppingColumns(legacy.schema.tableInfo),
         );
-        assert.deepEqual(observer.prepare(`
-          SELECT name FROM sqlite_schema
-          WHERE type = 'table' AND name NOT LIKE 'sqlite_%'
-          ORDER BY name
-        `).all().map(row => row.name), [HOUSEHOLD_SHOPPING_LIST_TABLE_NAME]);
-        const sourceColumn = observer.prepare(
-          `PRAGMA table_info(${HOUSEHOLD_SHOPPING_LIST_TABLE_NAME})`,
-        ).all()[2];
-        assert.equal(sourceColumn?.name, 'source_inventory_item_id');
-        assert.equal(sourceColumn?.notnull, 0);
+        assert.deepEqual(migrated.triggers, []);
+        assert.equal(migrated.table.name, HOUSEHOLD_SHOPPING_LIST_TABLE_NAME);
+        assert.equal(migrated.table.tbl_name, HOUSEHOLD_SHOPPING_LIST_TABLE_NAME);
+        assert.match(String(migrated.table.sql), /source_inventory_item_id TEXT,\n/);
+        assert.doesNotMatch(String(migrated.table.sql), /source_inventory_item_id TEXT NOT NULL/);
+        assert.match(String(migrated.table.sql), /CHECK \(requested_quantity > 0\)/);
+        assert.match(String(migrated.table.sql), /PRIMARY KEY \(household_id, id\)/);
+        assert.match(String(migrated.table.sql), /\) STRICT$/);
+        assert.equal(migrated.tableInfo[2]?.notnull, 0);
+        assert.equal(persistedShoppingRows(observer).length, legacyRows.length);
+        assert.deepEqual(persistedShoppingRows(observer), legacy.rows);
       } finally {
         observer.close();
       }
 
-      assert.deepEqual(repository.listItems('household-legacy'), [{
-        id: 'legacy-row',
-        householdId: 'household-legacy',
-        sourceInventoryItemId: 'inventory-legacy',
-        itemName: 'Rice',
-        requestedQuantity: 3,
-        createdAt: 100,
-        updatedAt: 100,
-      }]);
+      assert.deepEqual(repository.listItems('household-a'), [
+        {
+          id: 'legacy-rice',
+          householdId: 'household-a',
+          sourceInventoryItemId: 'inventory-a-rice',
+          itemName: 'Rice',
+          requestedQuantity: 3,
+          createdAt: 100,
+          updatedAt: 101,
+        },
+        {
+          id: 'legacy-soap',
+          householdId: 'household-a',
+          sourceInventoryItemId: 'inventory-a-soap',
+          itemName: 'Dish soap',
+          requestedQuantity: 2,
+          createdAt: 110,
+          updatedAt: 111,
+        },
+      ]);
+      assert.deepEqual(repository.listItems('household-b').map(item => item.sourceInventoryItemId), [
+        'inventory-b-flour',
+      ]);
+
       const manual = repository.upsertItem({
         id: 'manual-row',
-        householdId: 'household-legacy',
+        householdId: 'household-a',
         sourceInventoryItemId: null,
         itemName: 'Garbage bags',
         requestedQuantity: 2,
         createdAt: 200,
-        updatedAt: 200,
+        updatedAt: 201,
       });
       assert.equal(manual.sourceInventoryItemId, null);
-    } finally {
-      repository.close();
-    }
+      const afterManual = openDefensiveDatabase(shoppingPath);
+      try {
+        const rowsAfterManual = persistedShoppingRows(afterManual);
+        assert.equal(rowsAfterManual.length, legacyRows.length + 1);
+        assert.deepEqual(rowsAfterManual.filter(row => row.id !== 'manual-row'), legacy.rows);
+        assert.equal(afterManual.prepare('PRAGMA user_version').get()?.user_version, 2);
+      } finally {
+        afterManual.close();
+      }
 
-    const reopened = new SqliteHouseholdShoppingListRepository(shoppingPath);
+      repository.close();
+      repository = undefined;
+      const reopened = new SqliteHouseholdShoppingListRepository(shoppingPath, inventoryPath);
+      try {
+        assert.deepEqual(reopened.listItems('household-a').map(item => item.sourceInventoryItemId), [
+          'inventory-a-rice',
+          'inventory-a-soap',
+          null,
+        ]);
+        assert.deepEqual(reopened.listItems('household-b').map(item => item.sourceInventoryItemId), [
+          'inventory-b-flour',
+        ]);
+      } finally {
+        reopened.close();
+      }
+      assert.equal(tableSnapshot(inventoryObserver, HOUSEHOLD_INVENTORY_TABLE_NAME), inventoryRowsBefore);
+      assert.equal(dataVersion(inventoryObserver), inventoryVersionBefore);
+    } finally {
+      repository?.close();
+      inventoryObserver.close();
+    }
+  });
+
+  test('rolls back a late migration failure without leaving partial v2 state', () => {
+    const directory = createDirectory();
+    const shoppingPath = path.join(directory, 'shopping.sqlite');
+    const legacy = createLegacyShoppingListDatabase(shoppingPath, [{
+      id: 'legacy-row',
+      householdId: 'household-rollback',
+      sourceInventoryItemId: 'inventory-rollback',
+      itemName: 'Rice',
+      requestedQuantity: 3,
+      createdAt: 100,
+      updatedAt: 101,
+    }]);
+    const originalExec = DatabaseSync.prototype.exec;
+    let ddlCompleted = false;
+    DatabaseSync.prototype.exec = function (this: DatabaseSync, sql: string): void {
+      if (sql.includes('ALTER TABLE household_shopping_list_items')
+        && sql.includes('ALTER COLUMN source_inventory_item_id DROP NOT NULL')) {
+        originalExec.call(this, sql);
+        ddlCompleted = true;
+        return;
+      }
+      if (ddlCompleted && sql === 'PRAGMA user_version = 2') {
+        throw new Error('forced late migration failure');
+      }
+      originalExec.call(this, sql);
+    };
+
     try {
-      assert.deepEqual(reopened.listItems('household-legacy').map(item => item.sourceInventoryItemId), [
-        'inventory-legacy',
-        null,
-      ]);
+      assert.throws(
+        () => new SqliteHouseholdShoppingListRepository(shoppingPath),
+        /Failed to initialize Household Shopping List SQLite repository/,
+      );
+    } finally {
+      DatabaseSync.prototype.exec = originalExec;
+    }
+    assert.equal(ddlCompleted, true);
+
+    const reopened = openDefensiveDatabase(shoppingPath);
+    try {
+      assert.equal(reopened.prepare('PRAGMA user_version').get()?.user_version, 1);
+      assert.deepEqual(shoppingSchemaSnapshot(reopened), legacy.schema);
+      assert.deepEqual(persistedShoppingRows(reopened), legacy.rows);
+      assert.equal(shoppingSchemaSnapshot(reopened).tableInfo[2]?.notnull, 1);
+      assert.throws(() => reopened.prepare(`
+        INSERT INTO ${HOUSEHOLD_SHOPPING_LIST_TABLE_NAME}
+          (id, household_id, source_inventory_item_id, item_name,
+           requested_quantity, created_at, updated_at)
+        VALUES ('manual-row', 'household-rollback', NULL, 'Garbage bags', 2, 200, 201)
+      `).run(), /NOT NULL/);
     } finally {
       reopened.close();
     }
