@@ -123,23 +123,61 @@ const isPlainObject = (value: unknown): value is Record<string, unknown> => {
   return prototype === Object.prototype || prototype === null;
 };
 
-const parseSourceInventoryItemId = (body: string, contentType: string): string | undefined => {
+type ShoppingListAddRequest =
+  | { readonly kind: 'inventory'; readonly sourceInventoryItemId: string }
+  | { readonly kind: 'manual'; readonly itemName: string; readonly requestedQuantity: number };
+
+const parseFormKeys = (
+  params: URLSearchParams,
+  expectedKeys: readonly string[],
+): boolean => {
+  const entries = [...params.entries()];
+  const keys = entries.map(([key]) => key);
+  return keys.length === expectedKeys.length
+    && new Set(keys).size === expectedKeys.length
+    && keys.every(key => expectedKeys.includes(key));
+};
+
+const formNumber = (params: URLSearchParams, key: string): number => {
+  const value = params.get(key) ?? '';
+  return value.trim().length === 0 ? Number.NaN : Number(value);
+};
+
+const parseAddRequest = (body: string, contentType: string): ShoppingListAddRequest | undefined => {
   if (contentType.toLowerCase().includes('application/json')) {
     try {
       const parsed: unknown = JSON.parse(body);
-      if (!isPlainObject(parsed)
-        || Object.keys(parsed).length !== 1
-        || typeof parsed.sourceInventoryItemId !== 'string') return undefined;
-      return parsed.sourceInventoryItemId;
+      if (!isPlainObject(parsed)) return undefined;
+      if (Object.keys(parsed).length === 1 && typeof parsed.sourceInventoryItemId === 'string') {
+        return { kind: 'inventory', sourceInventoryItemId: parsed.sourceInventoryItemId };
+      }
+      if (Object.keys(parsed).length === 2
+        && typeof parsed.itemName === 'string'
+        && typeof parsed.requestedQuantity === 'number') {
+        return {
+          kind: 'manual',
+          itemName: parsed.itemName,
+          requestedQuantity: parsed.requestedQuantity,
+        };
+      }
+      return undefined;
     } catch {
       return undefined;
     }
   }
 
   const params = new URLSearchParams(body);
-  const entries = [...params.entries()];
-  if (entries.length !== 1 || entries[0]?.[0] !== 'sourceInventoryItemId') return undefined;
-  return entries[0][1];
+  if (parseFormKeys(params, ['sourceInventoryItemId'])) {
+    return { kind: 'inventory', sourceInventoryItemId: params.get('sourceInventoryItemId') ?? '' };
+  }
+  if (parseFormKeys(params, ['itemName', 'requestedQuantity'])) {
+    return {
+      kind: 'manual',
+      itemName: params.get('itemName') ?? '',
+      requestedQuantity: formNumber(params, 'requestedQuantity'),
+    };
+  }
+  return undefined;
 };
 
 const decodeItemId = (encoded: string): string | undefined => {
@@ -176,6 +214,9 @@ const statusForError = (code: string): number => {
 };
 
 const errorMessage = (code: string): string => {
+  if (code === 'invalid_shopping_list_item') {
+    return 'Enter a non-empty item name and a positive quantity.';
+  }
   if (code === 'inventory_item_not_found') return 'Household inventory item not found.';
   if (code === 'inventory_item_not_low_stock') {
     return 'Only a low-stock inventory item can be added to the Shopping List.';
@@ -190,7 +231,7 @@ const noticeFromUrl = (url: URL): PageNotice | undefined => {
     return { kind: 'success', message: 'Shopping request added or refreshed.' };
   }
   if (url.searchParams.get('purchased') === '1') {
-    return { kind: 'success', message: 'Shopping request purchased and Inventory restocked.' };
+    return { kind: 'success', message: 'Shopping request purchased.' };
   }
   if (url.searchParams.get('deleted') === '1') {
     return { kind: 'success', message: 'Shopping request removed.' };
@@ -199,13 +240,13 @@ const noticeFromUrl = (url: URL): PageNotice | undefined => {
 };
 
 const renderItem = (item: HouseholdShoppingListItem): string => `
-        <article class="shopping-item" data-testid="household-shopping-list-item" data-item-id="${escapeHtml(item.id)}" data-source-inventory-item-id="${escapeHtml(item.sourceInventoryItemId)}">
+        <article class="shopping-item" data-testid="household-shopping-list-item" data-item-id="${escapeHtml(item.id)}" data-source-type="${item.sourceInventoryItemId === null ? 'manual' : 'inventory'}" data-source-inventory-item-id="${escapeHtml(item.sourceInventoryItemId ?? '')}">
           <div>
-            <p class="item-meta">Replenishment request</p>
+            <p class="item-meta">${item.sourceInventoryItemId === null ? 'Manual shopping item' : 'Inventory replenishment'}</p>
             <h2 data-testid="household-shopping-list-item-name">${escapeHtml(item.itemName)}</h2>
           </div>
           <div class="item-actions">
-            <p class="quantity"><span>Quantity needed</span><strong data-testid="household-shopping-list-requested-quantity">${escapeHtml(String(item.requestedQuantity))}</strong></p>
+            <p class="quantity"><span>${item.sourceInventoryItemId === null ? 'Quantity requested' : 'Quantity needed'}</span><strong data-testid="household-shopping-list-requested-quantity">${escapeHtml(String(item.requestedQuantity))}</strong></p>
             <div class="item-buttons">
               <form method="post" action="${HOUSEHOLD_SHOPPING_LIST_ITEMS_PATH}/${encodeURIComponent(item.id)}/purchase" data-testid="household-shopping-list-purchase-form">
                 <button class="purchase-button" type="submit" data-testid="household-shopping-list-purchase">Mark Purchased</button>
@@ -253,6 +294,18 @@ export function renderHouseholdShoppingListPage(
       .notice.success { color: #1d6b52; background: #dff5e9; }
       .notice.error { color: #a33737; background: #ffe0e0; }
       .empty-state { color: #60738a; background: rgba(255, 255, 255, .9); border: 1px solid #d3e1e8; }
+      .panel { padding: clamp(1rem, 3vw, 1.5rem); border: 1px solid #d3e1e8; border-radius: 1.15rem; background: rgba(255, 255, 255, .9); box-shadow: 0 .65rem 1.4rem rgba(41, 76, 99, .06); }
+      .create-panel { margin-bottom: 1.25rem; }
+      .panel-heading { display: flex; align-items: baseline; justify-content: space-between; gap: 1rem; margin-bottom: 1rem; }
+      .panel-heading h2 { margin: 0; font-size: 1.35rem; }
+      .record-meta { color: #71859a; font-size: .85rem; }
+      .form-grid { display: grid; grid-template-columns: minmax(0, 2fr) minmax(8rem, 1fr); gap: .8rem; }
+      label { display: grid; gap: .35rem; color: #52677d; font-size: .82rem; font-weight: 800; }
+      input { width: 100%; min-height: 2.65rem; padding: .6rem .7rem; border: 1px solid #c6d7e0; border-radius: .7rem; color: #243247; background: #fff; font: inherit; }
+      input:focus-visible, button:focus-visible, a:focus-visible { outline: 3px solid rgba(62, 141, 173, .35); outline-offset: 2px; }
+      .form-actions { display: flex; justify-content: flex-end; margin-top: 1rem; }
+      .add-button { border: 0; color: #fff; background: #3e8dad; }
+      .add-button:hover { background: #2e708d; }
       .shopping-items { display: grid; gap: 1rem; }
       .shopping-item { display: flex; align-items: center; justify-content: space-between; gap: 1rem; min-width: 0; padding: 1.15rem; border: 1px solid #d3e1e8; border-radius: 1.15rem; background: rgba(255, 255, 255, .94); box-shadow: 0 .65rem 1.4rem rgba(41, 76, 99, .07); }
       .item-meta { margin-bottom: .35rem; }
@@ -266,6 +319,7 @@ export function renderHouseholdShoppingListPage(
       .purchase-button:hover { background: #dff5e9; }
       button:focus-visible, a:focus-visible { outline: 3px solid rgba(62, 141, 173, .35); outline-offset: 2px; }
       @media (max-width: 600px) { .page { width: min(calc(100% - 1rem), 64rem); } .topbar, .shopping-item { align-items: flex-start; flex-direction: column; } .item-actions { justify-content: space-between; width: 100%; } .item-buttons { justify-content: flex-start; width: 100%; } .quantity { text-align: left; } }
+      @media (max-width: 430px) { .form-grid { grid-template-columns: 1fr; } .panel-heading { align-items: flex-start; flex-direction: column; gap: .35rem; } }
     </style>
   </head>
   <body>
@@ -273,10 +327,20 @@ export function renderHouseholdShoppingListPage(
       <div class="topbar"><a class="back-link" href="/">← Family Platform home</a><a class="back-link" href="/inventory" data-testid="household-shopping-list-inventory-link">Inventory →</a></div>
       <header>
         <p class="eyebrow">HOUSEHOLD SHOPPING LIST</p>
-        <h1>Restock what is running low.</h1>
-        <p class="lede">Each request reflects the current quantity missing from one low-stock Inventory item.</p>
+        <h1>Keep a clear list of things to buy.</h1>
+        <p class="lede">Add everyday items directly, or bring in a replenishment request when household Inventory is running low.</p>
       </header>
       ${noticeMarkup}
+      <section class="panel create-panel" aria-labelledby="household-shopping-list-create-title">
+        <div class="panel-heading"><h2 id="household-shopping-list-create-title">Add a shopping item</h2><span class="record-meta">Saved to this household</span></div>
+        <form method="post" action="${HOUSEHOLD_SHOPPING_LIST_ITEMS_PATH}" data-testid="household-shopping-list-manual-create-form">
+          <div class="form-grid">
+            <label>Item name<input name="itemName" type="text" required placeholder="e.g. Garbage bags"></label>
+            <label>Quantity<input name="requestedQuantity" type="number" min="0" step="any" value="1" required></label>
+          </div>
+          <div class="form-actions"><button class="add-button" type="submit" data-testid="household-shopping-list-manual-create-submit">Add item</button></div>
+        </form>
+      </section>
       <section aria-label="Current household shopping requests">
         ${itemsMarkup}
       </section>
@@ -363,13 +427,14 @@ export function createHouseholdShoppingListUserSurface(
     } catch {
       return undefined;
     }
-    const sourceInventoryItemId = parseSourceInventoryItemId(
+    const addRequest = parseAddRequest(
       body,
       String(req.headers['content-type'] ?? ''),
     );
-    return sourceInventoryItemId === undefined
-      ? undefined
-      : service.addInventoryItem(actor, sourceInventoryItemId);
+    if (addRequest === undefined) return undefined;
+    return addRequest.kind === 'inventory'
+      ? service.addInventoryItem(actor, addRequest.sourceInventoryItemId)
+      : service.addManualItem(actor, addRequest.itemName, addRequest.requestedQuantity);
   };
 
   return {
@@ -429,7 +494,7 @@ export function createHouseholdShoppingListUserSurface(
         }
         const result = await addFromRequest(req, context.actor);
         if (result === undefined) {
-          sendJsonError(res, 400, 'invalid_request', 'A source Inventory item is required.');
+          sendJsonError(res, 400, 'invalid_request', 'A valid Shopping List item is required.');
           return;
         }
         if (resultError(result)) {
@@ -486,7 +551,7 @@ export function createHouseholdShoppingListUserSurface(
         if (result === undefined) {
           renderCurrentPage(context.actor, res, 400, {
             kind: 'error',
-            message: 'Choose a low-stock Inventory item before adding it.',
+            message: 'Provide an item name and positive quantity, or choose a low-stock Inventory item.',
           });
           return;
         }

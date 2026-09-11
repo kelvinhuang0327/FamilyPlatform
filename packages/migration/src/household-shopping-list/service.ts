@@ -15,6 +15,7 @@ import type {
 
 export type HouseholdShoppingListServiceErrorCode =
   | 'invalid_actor_context'
+  | 'invalid_shopping_list_item'
   | 'inventory_item_not_found'
   | 'inventory_item_not_low_stock'
   | 'shopping_list_item_not_found'
@@ -37,9 +38,9 @@ export interface HouseholdShoppingListDeleteResult {
 export interface HouseholdShoppingListPurchaseResult {
   readonly id: HouseholdShoppingListItemId;
   readonly purchased: true;
-  readonly sourceInventoryItemId: HouseholdInventoryItemId;
+  readonly sourceInventoryItemId: HouseholdInventoryItemId | null;
   readonly requestedQuantity: number;
-  readonly inventoryQuantity: number;
+  readonly inventoryQuantity: number | null;
 }
 
 export interface HouseholdShoppingListIdGenerator {
@@ -54,6 +55,11 @@ export interface HouseholdShoppingListServiceDependencies {
 }
 
 export interface HouseholdShoppingListService {
+  addManualItem(
+    actor: AccountingActorContext,
+    itemName: string,
+    requestedQuantity: number,
+  ): HouseholdShoppingListServiceResult<HouseholdShoppingListItem>;
   addInventoryItem(
     actor: AccountingActorContext,
     sourceInventoryItemId: HouseholdInventoryItemId,
@@ -99,6 +105,14 @@ const isValidActor = (actor: AccountingActorContext): boolean =>
 const validItemId = (itemId: string): boolean =>
   typeof itemId === 'string' && itemId.trim().length > 0 && !itemId.includes('/');
 
+const validManualItemName = (itemName: string): boolean =>
+  typeof itemName === 'string' && itemName.trim().length > 0;
+
+const validRequestedQuantity = (requestedQuantity: number): boolean =>
+  typeof requestedQuantity === 'number'
+  && Number.isFinite(requestedQuantity)
+  && requestedQuantity > 0;
+
 const readNow = (clock: Clock): number => {
   const now = clock.now();
   if (!Number.isFinite(now)) throw new Error('Invalid Household Shopping List clock.');
@@ -127,6 +141,34 @@ export function createHouseholdShoppingListService({
   }
 
   return {
+    addManualItem(actor, itemName, requestedQuantity) {
+      if (!isValidActor(actor)) return failure('invalid_actor_context', 'A valid household context is required.');
+      if (!validManualItemName(itemName) || !validRequestedQuantity(requestedQuantity)) {
+        return failure(
+          'invalid_shopping_list_item',
+          'A non-empty item name and a positive quantity are required.',
+        );
+      }
+
+      try {
+        const id = idGenerator.generate();
+        if (!validItemId(id)) throw new Error('Invalid generated Shopping List item ID.');
+        const now = readNow(clock);
+        const request: HouseholdShoppingListItemRecord = {
+          id,
+          householdId: actor.householdId,
+          sourceInventoryItemId: null,
+          itemName: itemName.trim(),
+          requestedQuantity,
+          createdAt: now,
+          updatedAt: now,
+        };
+        return success(repository.upsertItem(request));
+      } catch {
+        return failure('shopping_list_operation_failed', 'Household Shopping List is temporarily unavailable.');
+      }
+    },
+
     addInventoryItem(actor, sourceInventoryItemId) {
       if (!isValidActor(actor)) return failure('invalid_actor_context', 'A valid household context is required.');
       if (!validItemId(sourceInventoryItemId)) {
@@ -222,7 +264,7 @@ export function createHouseholdShoppingListService({
           purchased: true,
           sourceInventoryItemId: transactionResult.value.shoppingItem.sourceInventoryItemId,
           requestedQuantity: transactionResult.value.shoppingItem.requestedQuantity,
-          inventoryQuantity: transactionResult.value.inventoryItem.quantity,
+          inventoryQuantity: transactionResult.value.inventoryItem?.quantity ?? null,
         });
       } catch {
         return failure('shopping_list_operation_failed', 'Household Shopping List is temporarily unavailable.');

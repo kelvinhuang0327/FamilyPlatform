@@ -348,6 +348,117 @@ describe('FP2-B098 Purchased to Inventory restock', () => {
   });
 });
 
+describe('FP2-B102 Manual Shopping List purchase and isolation', () => {
+  test('purchases exactly one manual row, performs zero Inventory writes, and is terminal', () => {
+    const fixture = createFixture();
+    const household = actor('household-manual-purchase');
+    const first = fixture.shoppingService.addManualItem(household, '  Garbage bags  ', 2);
+    const second = fixture.shoppingService.addManualItem(household, 'Garbage bags', 3);
+    assert.equal(first.status, 'success');
+    assert.equal(second.status, 'success');
+    if (first.status !== 'success' || second.status !== 'success') return;
+    const inventory = fixture.inventoryService.createItem(household, inventoryInput({
+      name: 'Garbage bags',
+      quantity: 1,
+      minimumQuantity: 4,
+    }));
+    assert.equal(inventory.status, 'success');
+    if (inventory.status !== 'success') return;
+
+    const inventoryObserver = new DatabaseSync(fixture.inventoryPath);
+    const shoppingObserver = new DatabaseSync(fixture.shoppingPath);
+    try {
+      const inventoryBefore = tableSnapshot(inventoryObserver, HOUSEHOLD_INVENTORY_TABLE_NAME);
+      const inventoryVersionBefore = dataVersion(inventoryObserver);
+      const shoppingVersionBefore = dataVersion(shoppingObserver);
+      const purchased = fixture.shoppingService.purchaseItem(household, first.value.id);
+      assert.deepEqual(purchased, {
+        status: 'success',
+        value: {
+          id: first.value.id,
+          purchased: true,
+          sourceInventoryItemId: null,
+          requestedQuantity: 2,
+          inventoryQuantity: null,
+        },
+      });
+      assert.equal(tableSnapshot(inventoryObserver, HOUSEHOLD_INVENTORY_TABLE_NAME), inventoryBefore);
+      assert.equal(dataVersion(inventoryObserver), inventoryVersionBefore);
+      assert.notEqual(dataVersion(shoppingObserver), shoppingVersionBefore);
+      assert.deepEqual(fixture.shoppingService.listItems(household), {
+        status: 'success',
+        value: [second.value],
+      });
+
+      assert.deepEqual(fixture.shoppingService.purchaseItem(household, first.value.id), {
+        status: 'error',
+        error: {
+          code: 'shopping_list_item_not_found',
+          message: 'Household Shopping List item not found.',
+        },
+      });
+      assert.equal(tableSnapshot(inventoryObserver, HOUSEHOLD_INVENTORY_TABLE_NAME), inventoryBefore);
+      assert.equal(dataVersion(inventoryObserver), inventoryVersionBefore);
+
+      const inventoryVersionBeforeDelete = dataVersion(inventoryObserver);
+      assert.deepEqual(fixture.shoppingService.deleteItem(household, second.value.id), {
+        status: 'success',
+        value: { id: second.value.id, deleted: true },
+      });
+      assert.equal(dataVersion(inventoryObserver), inventoryVersionBeforeDelete);
+      assert.deepEqual(fixture.shoppingService.listItems(household), { status: 'success', value: [] });
+    } finally {
+      shoppingObserver.close();
+      inventoryObserver.close();
+      fixture.close();
+    }
+  });
+
+  test('denies cross-household manual purchase and delete with zero writes', () => {
+    const fixture = createFixture();
+    const owner = actor('household-manual-owner');
+    const attacker = actor('household-manual-attacker');
+    const manual = fixture.shoppingService.addManualItem(owner, 'Garbage bags', 2);
+    assert.equal(manual.status, 'success');
+    if (manual.status !== 'success') return;
+
+    const inventoryObserver = new DatabaseSync(fixture.inventoryPath);
+    const shoppingObserver = new DatabaseSync(fixture.shoppingPath);
+    try {
+      const inventoryBefore = tableSnapshot(inventoryObserver, HOUSEHOLD_INVENTORY_TABLE_NAME);
+      const shoppingBefore = tableSnapshot(shoppingObserver, HOUSEHOLD_SHOPPING_LIST_TABLE_NAME);
+      const inventoryVersionBefore = dataVersion(inventoryObserver);
+      const shoppingVersionBefore = dataVersion(shoppingObserver);
+      assert.deepEqual(fixture.shoppingService.purchaseItem(attacker, manual.value.id), {
+        status: 'error',
+        error: {
+          code: 'shopping_list_item_not_found',
+          message: 'Household Shopping List item not found.',
+        },
+      });
+      assert.deepEqual(fixture.shoppingService.deleteItem(attacker, manual.value.id), {
+        status: 'error',
+        error: {
+          code: 'shopping_list_item_not_found',
+          message: 'Household Shopping List item not found.',
+        },
+      });
+      assert.equal(tableSnapshot(inventoryObserver, HOUSEHOLD_INVENTORY_TABLE_NAME), inventoryBefore);
+      assert.equal(tableSnapshot(shoppingObserver, HOUSEHOLD_SHOPPING_LIST_TABLE_NAME), shoppingBefore);
+      assert.equal(dataVersion(inventoryObserver), inventoryVersionBefore);
+      assert.equal(dataVersion(shoppingObserver), shoppingVersionBefore);
+      assert.deepEqual(fixture.shoppingService.listItems(owner), {
+        status: 'success',
+        value: [manual.value],
+      });
+    } finally {
+      shoppingObserver.close();
+      inventoryObserver.close();
+      fixture.close();
+    }
+  });
+});
+
 describe('FP2-B098 Purchased user surface', () => {
   test('marks a request Purchased, restocks exact quantity, survives restart, and prevents repeats', async () => {
     const directory = createDirectory();

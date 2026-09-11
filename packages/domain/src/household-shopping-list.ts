@@ -3,11 +3,11 @@ import type { HouseholdInventoryItemId } from './household-inventory.js';
 
 export type HouseholdShoppingListItemId = string;
 
-/** One persisted replenishment request owned by a household. */
+/** One persisted shopping request owned by a household. */
 export interface HouseholdShoppingListItemRecord {
   readonly id: HouseholdShoppingListItemId;
   readonly householdId: HouseholdId;
-  readonly sourceInventoryItemId: HouseholdInventoryItemId;
+  readonly sourceInventoryItemId: HouseholdInventoryItemId | null;
   readonly itemName: string;
   readonly requestedQuantity: number;
   readonly createdAt: number;

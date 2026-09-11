@@ -12,7 +12,8 @@ import {
 
 export const HOUSEHOLD_SHOPPING_LIST_TABLE_NAME = 'household_shopping_list_items';
 const HOUSEHOLD_SOURCE_UNIQUE_INDEX = 'household_shopping_list_household_source';
-const SCHEMA_VERSION = 1;
+const SCHEMA_VERSION = 2;
+const LEGACY_SCHEMA_VERSION = 1;
 const OPERATION_FAILURE = 'Household Shopping List SQLite repository operation failed.';
 const INCOMPATIBLE_SCHEMA = 'The Household Shopping List SQLite schema is incompatible.';
 const MALFORMED_RECORD = 'Stored Household Shopping List data is malformed.';
@@ -50,6 +51,13 @@ const readRequiredString = (row: Record<string, unknown>, key: string): string =
   return value;
 };
 
+const readNullableString = (row: Record<string, unknown>, key: string): string | null => {
+  const value = row[key];
+  if (value === null) return null;
+  if (typeof value !== 'string' || value.trim().length === 0) throw publicError(MALFORMED_RECORD);
+  return value;
+};
+
 const readPositiveNumber = (row: Record<string, unknown>, key: string): number => {
   const value = row[key];
   if (typeof value !== 'number' || !Number.isFinite(value) || value <= 0) {
@@ -69,7 +77,7 @@ const decodeItem = (rawRow: unknown): HouseholdShoppingListItemRecord => {
   return {
     id: readRequiredString(row, 'id'),
     householdId: readRequiredString(row, 'household_id'),
-    sourceInventoryItemId: readRequiredString(row, 'source_inventory_item_id'),
+    sourceInventoryItemId: readNullableString(row, 'source_inventory_item_id'),
     itemName: readRequiredString(row, 'item_name'),
     requestedQuantity: readPositiveNumber(row, 'requested_quantity'),
     createdAt: readTimestamp(row, 'created_at'),
@@ -77,7 +85,7 @@ const decodeItem = (rawRow: unknown): HouseholdShoppingListItemRecord => {
   };
 };
 
-const assertCompatibleSchema = (database: DatabaseSync): void => {
+const assertCompatibleSchema = (database: DatabaseSync, sourceNullable: boolean): void => {
   const tables = database.prepare(
     "SELECT name FROM sqlite_schema WHERE type = 'table' AND name = ?",
   ).all(HOUSEHOLD_SHOPPING_LIST_TABLE_NAME);
@@ -97,6 +105,10 @@ const assertCompatibleSchema = (database: DatabaseSync): void => {
     || columns.some((column, index) => asRecord(column).name !== expected[index])) {
     throw publicError(INCOMPATIBLE_SCHEMA);
   }
+  const sourceColumn = asRecord(columns[2]);
+  if (sourceColumn.type !== 'TEXT' || sourceColumn.notnull !== (sourceNullable ? 0 : 1)) {
+    throw publicError(INCOMPATIBLE_SCHEMA);
+  }
 
   const uniqueIndex = database.prepare(
     "SELECT name FROM sqlite_schema WHERE type = 'index' AND name = ?",
@@ -110,13 +122,62 @@ const assertCompatibleSchema = (database: DatabaseSync): void => {
   }
 };
 
+const migrateLegacySchema = (database: DatabaseSync): void => {
+  let transactionStarted = false;
+  let writableSchemaEnabled = false;
+  try {
+    const schemaVersionRow = asRecord(database.prepare('PRAGMA schema_version').get());
+    const schemaVersion = schemaVersionRow.schema_version;
+    if (typeof schemaVersion !== 'number'
+      || !Number.isInteger(schemaVersion)
+      || schemaVersion < 0
+      || schemaVersion >= 0x7fffffff) {
+      throw publicError(INCOMPATIBLE_SCHEMA);
+    }
+    database.exec('BEGIN IMMEDIATE');
+    transactionStarted = true;
+    database.exec('PRAGMA writable_schema = ON');
+    writableSchemaEnabled = true;
+    const result = database.prepare(`
+      UPDATE sqlite_schema
+      SET sql = replace(sql, 'source_inventory_item_id TEXT NOT NULL', 'source_inventory_item_id TEXT')
+      WHERE type = 'table'
+        AND name = ?
+        AND instr(sql, 'source_inventory_item_id TEXT NOT NULL') > 0
+    `).run(HOUSEHOLD_SHOPPING_LIST_TABLE_NAME);
+    if (Number(result.changes) !== 1) throw publicError(INCOMPATIBLE_SCHEMA);
+    database.exec('PRAGMA writable_schema = OFF');
+    writableSchemaEnabled = false;
+    database.exec(`PRAGMA schema_version = ${schemaVersion + 1}`);
+    database.exec(`PRAGMA user_version = ${SCHEMA_VERSION}`);
+    database.exec('COMMIT');
+    transactionStarted = false;
+  } catch (error) {
+    if (writableSchemaEnabled) {
+      try {
+        database.exec('PRAGMA writable_schema = OFF');
+      } catch {
+        // Preserve the original migration failure.
+      }
+    }
+    if (transactionStarted) {
+      try {
+        database.exec('ROLLBACK');
+      } catch {
+        // Preserve the original migration failure.
+      }
+    }
+    throw error;
+  }
+};
+
 const initializeDatabase = (database: DatabaseSync): void => {
   const versionRow = asRecord(database.prepare('PRAGMA user_version').get());
   const version = versionRow.user_version;
   if (typeof version !== 'number' || !Number.isInteger(version)) {
     throw publicError(INCOMPATIBLE_SCHEMA);
   }
-  if (version !== 0 && version !== SCHEMA_VERSION) {
+  if (version !== 0 && version !== LEGACY_SCHEMA_VERSION && version !== SCHEMA_VERSION) {
     throw publicError(INCOMPATIBLE_SCHEMA);
   }
 
@@ -126,7 +187,7 @@ const initializeDatabase = (database: DatabaseSync): void => {
       CREATE TABLE IF NOT EXISTS ${HOUSEHOLD_SHOPPING_LIST_TABLE_NAME} (
         id TEXT NOT NULL,
         household_id TEXT NOT NULL,
-        source_inventory_item_id TEXT NOT NULL,
+        source_inventory_item_id TEXT,
         item_name TEXT NOT NULL,
         requested_quantity REAL NOT NULL CHECK (requested_quantity > 0),
         created_at INTEGER NOT NULL,
@@ -140,9 +201,12 @@ const initializeDatabase = (database: DatabaseSync): void => {
       PRAGMA user_version = ${SCHEMA_VERSION};
       COMMIT;
     `);
+  } else if (version === LEGACY_SCHEMA_VERSION) {
+    assertCompatibleSchema(database, false);
+    migrateLegacySchema(database);
   }
 
-  assertCompatibleSchema(database);
+  assertCompatibleSchema(database, true);
 };
 
 export interface HouseholdShoppingListRepository {
@@ -160,7 +224,7 @@ export interface HouseholdShoppingListRepository {
 
 export interface HouseholdShoppingListPurchase {
   readonly shoppingItem: HouseholdShoppingListItemRecord;
-  readonly inventoryItem: HouseholdInventoryItemRecord;
+  readonly inventoryItem: HouseholdInventoryItemRecord | null;
 }
 
 export type HouseholdShoppingListPurchaseTransactionResult =
@@ -287,7 +351,7 @@ export class SqliteHouseholdShoppingListRepository implements HouseholdShoppingL
   ): HouseholdShoppingListPurchaseTransactionResult {
     this.#assertOpen();
     return databaseCall(() => {
-      if (!this.#hasInventoryDatabase || !Number.isFinite(updatedAt)) {
+      if (!Number.isFinite(updatedAt)) {
         throw publicError(OPERATION_FAILURE);
       }
 
@@ -310,6 +374,22 @@ export class SqliteHouseholdShoppingListRepository implements HouseholdShoppingL
         }
 
         const shoppingItem = decodeItem(row);
+        if (shoppingItem.sourceInventoryItemId === null) {
+          const result = this.#database.prepare(`
+            DELETE FROM ${HOUSEHOLD_SHOPPING_LIST_TABLE_NAME}
+            WHERE household_id = ? AND id = ?
+          `).run(householdId, itemId);
+          if (Number(result.changes) !== 1) throw publicError(OPERATION_FAILURE);
+
+          this.#database.exec('COMMIT');
+          transactionStarted = false;
+          return {
+            status: 'success',
+            value: { shoppingItem, inventoryItem: null },
+          };
+        }
+        if (!this.#hasInventoryDatabase) throw publicError(OPERATION_FAILURE);
+
         const inventoryItem = restockHouseholdInventoryItem(
           this.#database,
           householdId,

@@ -154,7 +154,7 @@ describe('Household Shopping List missing quantity and deduplicated persistence'
           .some(index => index.name === 'household_shopping_list_household_source'
             && index.unique === 1),
       );
-      const inventoryVersionBefore = dataVersion(inventoryObserver);
+      const inventoryVersionBeforeInvalid = dataVersion(inventoryObserver);
       const inventoryBefore = tableSnapshot(inventoryObserver, HOUSEHOLD_INVENTORY_TABLE_NAME);
 
       const first = shoppingService.addInventoryItem(household, below.value.id);
@@ -191,7 +191,7 @@ describe('Household Shopping List missing quantity and deduplicated persistence'
       const listed = shoppingService.listItems(household);
       assert.equal(listed.status, 'success');
       if (listed.status === 'success') assert.deepEqual(listed.value.map(item => item.requestedQuantity), [3, 1]);
-      assert.equal(dataVersion(inventoryObserver), inventoryVersionBefore);
+      assert.equal(dataVersion(inventoryObserver), inventoryVersionBeforeInvalid);
       assert.equal(tableSnapshot(inventoryObserver, HOUSEHOLD_INVENTORY_TABLE_NAME), inventoryBefore);
     } finally {
       shoppingObserver.close();
@@ -525,6 +525,278 @@ describe('Household Shopping List user surface and launcher route', () => {
       );
       assert.equal(inventoryAfterDelete.item.quantity, 2);
       assert.equal(inventoryAfterDelete.item.minimumQuantity, 4);
+    } finally {
+      await server.stop();
+    }
+  });
+});
+
+describe('FP2-B102 Manual Household Shopping List items', () => {
+  test('validates manual inputs, keeps same-name rows distinct, and survives restart', () => {
+    const directory = createDirectory();
+    const inventoryPath = path.join(directory, 'inventory.sqlite');
+    const shoppingPath = path.join(directory, 'shopping.sqlite');
+    const household = actor('household-manual');
+    const inventoryRepository = new SqliteHouseholdInventoryRepository(inventoryPath);
+    const inventoryService = createHouseholdInventoryService({
+      repository: inventoryRepository,
+      clock: { now: () => 100 },
+      idGenerator: deterministicInventoryIds('manual-inventory'),
+    });
+    let shoppingRepository = new SqliteHouseholdShoppingListRepository(shoppingPath, inventoryPath);
+    let shoppingService = createHouseholdShoppingListService({
+      repository: shoppingRepository,
+      inventoryService,
+      clock: { now: () => 200 },
+      idGenerator: deterministicShoppingIds('manual-shopping'),
+    });
+    const inventoryObserver = new DatabaseSync(inventoryPath);
+    const shoppingObserver = new DatabaseSync(shoppingPath);
+
+    try {
+      const inventoryBefore = tableSnapshot(inventoryObserver, HOUSEHOLD_INVENTORY_TABLE_NAME);
+      const inventoryVersionBefore = dataVersion(inventoryObserver);
+      const shoppingVersionBeforeInvalid = dataVersion(shoppingObserver);
+      for (const [itemName, requestedQuantity] of [
+        ['', 1],
+        ['   ', 1],
+        ['Garbage bags', 0],
+        ['Garbage bags', -1],
+        ['Garbage bags', Number.NaN],
+        ['Garbage bags', Number.POSITIVE_INFINITY],
+      ] as const) {
+        assert.deepEqual(shoppingService.addManualItem(household, itemName, requestedQuantity), {
+          status: 'error',
+          error: {
+            code: 'invalid_shopping_list_item',
+            message: 'A non-empty item name and a positive quantity are required.',
+          },
+        });
+      }
+      assert.equal(dataVersion(shoppingObserver), shoppingVersionBeforeInvalid);
+      assert.equal(dataVersion(inventoryObserver), inventoryVersionBefore);
+
+      const first = shoppingService.addManualItem(household, '  Garbage bags  ', 2);
+      const second = shoppingService.addManualItem(household, 'Garbage bags', 3);
+      assert.equal(first.status, 'success');
+      assert.equal(second.status, 'success');
+      if (first.status !== 'success' || second.status !== 'success') return;
+      assert.equal(first.value.itemName, 'Garbage bags');
+      assert.equal(first.value.requestedQuantity, 2);
+      assert.equal(first.value.sourceInventoryItemId, null);
+      assert.equal(second.value.sourceInventoryItemId, null);
+      assert.notEqual(first.value.id, second.value.id);
+
+      const inventory = inventoryService.createItem(household, inventoryInput({
+        name: 'Garbage bags',
+        quantity: 1,
+        minimumQuantity: 4,
+      }));
+      assert.equal(inventory.status, 'success');
+      if (inventory.status !== 'success') return;
+      const inventoryVersionBeforeShopping = dataVersion(inventoryObserver);
+      const replenishment = shoppingService.addInventoryItem(household, inventory.value.id);
+      assert.equal(replenishment.status, 'success');
+      if (replenishment.status !== 'success') return;
+
+      const listed = shoppingService.listItems(household);
+      assert.equal(listed.status, 'success');
+      if (listed.status !== 'success') return;
+      assert.equal(listed.value.length, 3);
+      assert.deepEqual(listed.value.slice(0, 2).map(item => ({
+        id: item.id,
+        itemName: item.itemName,
+        requestedQuantity: item.requestedQuantity,
+        sourceInventoryItemId: item.sourceInventoryItemId,
+      })), [
+        { id: first.value.id, itemName: 'Garbage bags', requestedQuantity: 2, sourceInventoryItemId: null },
+        { id: second.value.id, itemName: 'Garbage bags', requestedQuantity: 3, sourceInventoryItemId: null },
+      ]);
+      assert.equal(listed.value[2]?.sourceInventoryItemId, inventory.value.id);
+      assert.equal(dataVersion(inventoryObserver), inventoryVersionBeforeShopping);
+
+      shoppingRepository.close();
+      shoppingRepository = new SqliteHouseholdShoppingListRepository(shoppingPath, inventoryPath);
+      shoppingService = createHouseholdShoppingListService({
+        repository: shoppingRepository,
+        inventoryService,
+        clock: { now: () => 300 },
+      });
+      const afterRestart = shoppingService.listItems(household);
+      assert.equal(afterRestart.status, 'success');
+      if (afterRestart.status !== 'success') return;
+      assert.deepEqual(afterRestart.value.map(item => item.sourceInventoryItemId), [null, null, inventory.value.id]);
+
+      const inventoryVersionBeforeDelete = dataVersion(inventoryObserver);
+      assert.deepEqual(shoppingService.deleteItem(household, first.value.id), {
+        status: 'success',
+        value: { id: first.value.id, deleted: true },
+      });
+      assert.equal(dataVersion(inventoryObserver), inventoryVersionBeforeDelete);
+      assert.equal(shoppingService.listItems(household).status, 'success');
+    } finally {
+      shoppingObserver.close();
+      inventoryObserver.close();
+      shoppingRepository.close();
+      inventoryRepository.close();
+    }
+  });
+
+  test('upgrades a version 1 Shopping List without losing Inventory-derived rows', () => {
+    const directory = createDirectory();
+    const shoppingPath = path.join(directory, 'shopping.sqlite');
+    const legacy = new DatabaseSync(shoppingPath);
+    let legacyRootPage: number | undefined;
+    try {
+      legacy.exec(`
+        CREATE TABLE ${HOUSEHOLD_SHOPPING_LIST_TABLE_NAME} (
+          id TEXT NOT NULL,
+          household_id TEXT NOT NULL,
+          source_inventory_item_id TEXT NOT NULL,
+          item_name TEXT NOT NULL,
+          requested_quantity REAL NOT NULL CHECK (requested_quantity > 0),
+          created_at INTEGER NOT NULL,
+          updated_at INTEGER NOT NULL,
+          PRIMARY KEY (household_id, id)
+        ) STRICT;
+        CREATE UNIQUE INDEX household_shopping_list_household_source
+          ON ${HOUSEHOLD_SHOPPING_LIST_TABLE_NAME} (household_id, source_inventory_item_id);
+        CREATE INDEX household_shopping_list_household
+          ON ${HOUSEHOLD_SHOPPING_LIST_TABLE_NAME} (household_id, created_at, id);
+        PRAGMA user_version = 1;
+      `);
+      legacyRootPage = legacy.prepare(
+        `SELECT rootpage FROM sqlite_schema WHERE type = 'table' AND name = ?`,
+      ).get(HOUSEHOLD_SHOPPING_LIST_TABLE_NAME)?.rootpage as number | undefined;
+      legacy.prepare(`
+        INSERT INTO ${HOUSEHOLD_SHOPPING_LIST_TABLE_NAME}
+          (id, household_id, source_inventory_item_id, item_name,
+           requested_quantity, created_at, updated_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?)
+      `).run('legacy-row', 'household-legacy', 'inventory-legacy', 'Rice', 3, 100, 100);
+    } finally {
+      legacy.close();
+    }
+
+    const repository = new SqliteHouseholdShoppingListRepository(shoppingPath);
+    try {
+      const observer = new DatabaseSync(shoppingPath);
+      try {
+        assert.equal(observer.prepare('PRAGMA user_version').get()?.user_version, 2);
+        assert.equal(
+          observer.prepare(`
+            SELECT rootpage FROM sqlite_schema WHERE type = 'table' AND name = ?
+          `).get(HOUSEHOLD_SHOPPING_LIST_TABLE_NAME)?.rootpage,
+          legacyRootPage,
+        );
+        assert.deepEqual(observer.prepare(`
+          SELECT name FROM sqlite_schema
+          WHERE type = 'table' AND name NOT LIKE 'sqlite_%'
+          ORDER BY name
+        `).all().map(row => row.name), [HOUSEHOLD_SHOPPING_LIST_TABLE_NAME]);
+        const sourceColumn = observer.prepare(
+          `PRAGMA table_info(${HOUSEHOLD_SHOPPING_LIST_TABLE_NAME})`,
+        ).all()[2];
+        assert.equal(sourceColumn?.name, 'source_inventory_item_id');
+        assert.equal(sourceColumn?.notnull, 0);
+      } finally {
+        observer.close();
+      }
+
+      assert.deepEqual(repository.listItems('household-legacy'), [{
+        id: 'legacy-row',
+        householdId: 'household-legacy',
+        sourceInventoryItemId: 'inventory-legacy',
+        itemName: 'Rice',
+        requestedQuantity: 3,
+        createdAt: 100,
+        updatedAt: 100,
+      }]);
+      const manual = repository.upsertItem({
+        id: 'manual-row',
+        householdId: 'household-legacy',
+        sourceInventoryItemId: null,
+        itemName: 'Garbage bags',
+        requestedQuantity: 2,
+        createdAt: 200,
+        updatedAt: 200,
+      });
+      assert.equal(manual.sourceInventoryItemId, null);
+    } finally {
+      repository.close();
+    }
+
+    const reopened = new SqliteHouseholdShoppingListRepository(shoppingPath);
+    try {
+      assert.deepEqual(reopened.listItems('household-legacy').map(item => item.sourceInventoryItemId), [
+        'inventory-legacy',
+        null,
+      ]);
+    } finally {
+      reopened.close();
+    }
+  });
+});
+
+describe('FP2-B102 Manual Shopping List HTTP surface', () => {
+  test('adds manual items through API and form while keeping source labels visible', async () => {
+    const directory = createDirectory();
+    const contextActor = actor('household-manual-surface');
+    const server = createOutcomeLabServer({
+      port: 0,
+      housekeepingDatabaseFilePath: path.join(directory, 'housekeeping.sqlite'),
+      householdInventoryDatabaseFilePath: path.join(directory, 'inventory.sqlite'),
+      householdShoppingListDatabaseFilePath: path.join(directory, 'shopping.sqlite'),
+      galleryDatabaseFilePath: path.join(directory, 'gallery.sqlite'),
+      galleryObjectRootPath: path.join(directory, 'gallery-objects'),
+      resolveHouseholdInventoryTrustedContext: resolverFor(contextActor),
+      householdInventoryClock: { now: () => 1_000 },
+    });
+    await server.start();
+
+    try {
+      const initialPage = await (await fetch(`${server.baseUrl}/shopping-list`)).text();
+      assert.match(initialPage, /data-testid="household-shopping-list-manual-create-form"/);
+      assert.match(initialPage, /name="itemName"/);
+      assert.match(initialPage, /name="requestedQuantity"/);
+
+      const invalid = await fetch(`${server.baseUrl}/shopping-list/api/items`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ itemName: '  ', requestedQuantity: 0 }),
+      });
+      assert.equal(invalid.status, 400);
+      assert.equal((await jsonResponse(invalid)).error.code, 'invalid_shopping_list_item');
+
+      const created = await fetch(`${server.baseUrl}/shopping-list/api/items`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ itemName: '  Garbage bags  ', requestedQuantity: 2 }),
+      });
+      assert.equal(created.status, 200);
+      const createdBody = await jsonResponse(created);
+      assert.equal(createdBody.item.itemName, 'Garbage bags');
+      assert.equal(createdBody.item.requestedQuantity, 2);
+      assert.equal(createdBody.item.sourceInventoryItemId, null);
+
+      const formCreated = await fetch(`${server.baseUrl}/shopping-list/items`, {
+        method: 'POST',
+        redirect: 'manual',
+        headers: { 'content-type': 'application/x-www-form-urlencoded' },
+        body: new URLSearchParams({ itemName: 'Dish soap', requestedQuantity: '1' }),
+      });
+      assert.equal(formCreated.status, 303);
+      assert.equal(formCreated.headers.get('location'), '/shopping-list?added=1');
+
+      const listed = await jsonResponse(await fetch(`${server.baseUrl}/shopping-list/api/items`));
+      assert.equal(listed.items.length, 2);
+      assert.deepEqual(listed.items.map((item: Record<string, any>) => item.sourceInventoryItemId), [null, null]);
+
+      const page = await (await fetch(`${server.baseUrl}/shopping-list`)).text();
+      assert.match(page, /data-source-type="manual"/);
+      assert.match(page, /Manual shopping item/);
+      assert.match(page, /data-testid="household-shopping-list-item-name">Garbage bags</);
+      assert.match(page, /data-testid="household-shopping-list-requested-quantity">2</);
     } finally {
       await server.stop();
     }
