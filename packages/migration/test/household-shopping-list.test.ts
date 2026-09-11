@@ -451,6 +451,14 @@ describe('Household Shopping List authorization and zero-write denial', () => {
         upsertCalls += 1;
         return actualShoppingRepository.upsertItem(item);
       },
+      updateManualItem: (householdId, itemId, itemName, requestedQuantity, updatedAt) =>
+        actualShoppingRepository.updateManualItem(
+          householdId,
+          itemId,
+          itemName,
+          requestedQuantity,
+          updatedAt,
+        ),
       deleteItem: (householdId, itemId) => {
         deleteCalls += 1;
         return actualShoppingRepository.deleteItem(householdId, itemId);
@@ -979,6 +987,293 @@ describe('FP2-B102 Manual Household Shopping List items', () => {
       `).run(), /NOT NULL/);
     } finally {
       reopened.close();
+    }
+  });
+});
+
+describe('FP2-B103 Manual Shopping List edits', () => {
+  test('edits manual fields with validation, isolation, and durable metadata', () => {
+    const directory = createDirectory();
+    const inventoryPath = path.join(directory, 'inventory.sqlite');
+    const shoppingPath = path.join(directory, 'shopping.sqlite');
+    let now = 100;
+    const household = actor('household-edit-owner');
+    const attacker = actor('household-edit-attacker');
+    const inventoryRepository = new SqliteHouseholdInventoryRepository(inventoryPath);
+    const inventoryService = createHouseholdInventoryService({
+      repository: inventoryRepository,
+      clock: { now: () => now },
+      idGenerator: deterministicInventoryIds('edit-inventory'),
+    });
+    let shoppingRepository = new SqliteHouseholdShoppingListRepository(shoppingPath, inventoryPath);
+    let shoppingService = createHouseholdShoppingListService({
+      repository: shoppingRepository,
+      inventoryService,
+      clock: { now: () => now },
+      idGenerator: deterministicShoppingIds('edit-shopping'),
+    });
+    const manual = shoppingService.addManualItem(household, '  Garbage bags  ', 2);
+    assert.equal(manual.status, 'success');
+    if (manual.status !== 'success') return;
+    const inventory = inventoryService.createItem(household, inventoryInput({
+      name: 'Rice',
+      quantity: 1,
+      minimumQuantity: 4,
+    }));
+    assert.equal(inventory.status, 'success');
+    if (inventory.status !== 'success') return;
+    const replenishment = shoppingService.addInventoryItem(household, inventory.value.id);
+    assert.equal(replenishment.status, 'success');
+    if (replenishment.status !== 'success') return;
+
+    const inventoryObserver = new DatabaseSync(inventoryPath);
+    const shoppingObserver = new DatabaseSync(shoppingPath);
+    try {
+      const inventoryBefore = tableSnapshot(inventoryObserver, HOUSEHOLD_INVENTORY_TABLE_NAME);
+      const inventoryVersionBefore = dataVersion(inventoryObserver);
+      const shoppingVersionBeforeEdit = dataVersion(shoppingObserver);
+      now = 300;
+      const edited = shoppingService.updateManualItem(
+        household,
+        manual.value.id,
+        '  Large garbage bags  ',
+        3,
+      );
+      assert.equal(edited.status, 'success');
+      if (edited.status !== 'success') return;
+      assert.deepEqual(edited.value, {
+        id: manual.value.id,
+        householdId: household.householdId,
+        sourceInventoryItemId: null,
+        itemName: 'Large garbage bags',
+        requestedQuantity: 3,
+        createdAt: manual.value.createdAt,
+        updatedAt: 300,
+      });
+      assert.notEqual(dataVersion(shoppingObserver), shoppingVersionBeforeEdit);
+      assert.equal(tableSnapshot(inventoryObserver, HOUSEHOLD_INVENTORY_TABLE_NAME), inventoryBefore);
+      assert.equal(dataVersion(inventoryObserver), inventoryVersionBefore);
+
+      const shoppingBeforeInvalid = tableSnapshot(shoppingObserver, HOUSEHOLD_SHOPPING_LIST_TABLE_NAME);
+      const shoppingVersionBeforeInvalid = dataVersion(shoppingObserver);
+      for (const [itemName, requestedQuantity] of [
+        ['', 3],
+        ['   ', 3],
+        ['Still valid', 0],
+        ['Still valid', -1],
+        ['Still valid', Number.NaN],
+        ['Still valid', Number.POSITIVE_INFINITY],
+      ] as const) {
+        assert.deepEqual(shoppingService.updateManualItem(
+          household,
+          manual.value.id,
+          itemName,
+          requestedQuantity,
+        ), {
+          status: 'error',
+          error: {
+            code: 'invalid_shopping_list_item',
+            message: 'A non-empty item name and a positive quantity are required.',
+          },
+        });
+      }
+      assert.equal(tableSnapshot(shoppingObserver, HOUSEHOLD_SHOPPING_LIST_TABLE_NAME), shoppingBeforeInvalid);
+      assert.equal(dataVersion(shoppingObserver), shoppingVersionBeforeInvalid);
+      assert.equal(tableSnapshot(inventoryObserver, HOUSEHOLD_INVENTORY_TABLE_NAME), inventoryBefore);
+      assert.equal(dataVersion(inventoryObserver), inventoryVersionBefore);
+
+      const shoppingBeforeDenied = tableSnapshot(shoppingObserver, HOUSEHOLD_SHOPPING_LIST_TABLE_NAME);
+      const shoppingVersionBeforeDenied = dataVersion(shoppingObserver);
+      assert.deepEqual(shoppingService.updateManualItem(
+        attacker,
+        manual.value.id,
+        'Attacker edit',
+        99,
+      ), {
+        status: 'error',
+        error: {
+          code: 'shopping_list_item_not_found',
+          message: 'Household Shopping List item not found.',
+        },
+      });
+      assert.equal(tableSnapshot(shoppingObserver, HOUSEHOLD_SHOPPING_LIST_TABLE_NAME), shoppingBeforeDenied);
+      assert.equal(dataVersion(shoppingObserver), shoppingVersionBeforeDenied);
+      assert.equal(tableSnapshot(inventoryObserver, HOUSEHOLD_INVENTORY_TABLE_NAME), inventoryBefore);
+      assert.equal(dataVersion(inventoryObserver), inventoryVersionBefore);
+
+      const derivedBefore = shoppingService.listItems(household);
+      assert.equal(derivedBefore.status, 'success');
+      if (derivedBefore.status !== 'success') return;
+      const derived = derivedBefore.value.find(item => item.id === replenishment.value.id);
+      assert.ok(derived);
+      const shoppingBeforeDerived = tableSnapshot(shoppingObserver, HOUSEHOLD_SHOPPING_LIST_TABLE_NAME);
+      const shoppingVersionBeforeDerived = dataVersion(shoppingObserver);
+      assert.deepEqual(shoppingService.updateManualItem(
+        household,
+        replenishment.value.id,
+        'Do not edit replenishment',
+        99,
+      ), {
+        status: 'error',
+        error: {
+          code: 'shopping_list_item_not_found',
+          message: 'Household Shopping List item not found.',
+        },
+      });
+      assert.equal(tableSnapshot(shoppingObserver, HOUSEHOLD_SHOPPING_LIST_TABLE_NAME), shoppingBeforeDerived);
+      assert.equal(dataVersion(shoppingObserver), shoppingVersionBeforeDerived);
+      assert.equal(tableSnapshot(inventoryObserver, HOUSEHOLD_INVENTORY_TABLE_NAME), inventoryBefore);
+      assert.equal(dataVersion(inventoryObserver), inventoryVersionBefore);
+
+      shoppingRepository.close();
+      shoppingRepository = new SqliteHouseholdShoppingListRepository(shoppingPath, inventoryPath);
+      shoppingService = createHouseholdShoppingListService({
+        repository: shoppingRepository,
+        inventoryService,
+        clock: { now: () => now },
+      });
+      const afterRestart = shoppingService.listItems(household);
+      assert.equal(afterRestart.status, 'success');
+      if (afterRestart.status !== 'success') return;
+      assert.deepEqual(afterRestart.value.find(item => item.id === manual.value.id), {
+        id: manual.value.id,
+        householdId: household.householdId,
+        sourceInventoryItemId: null,
+        itemName: 'Large garbage bags',
+        requestedQuantity: 3,
+        createdAt: manual.value.createdAt,
+        updatedAt: 300,
+      });
+      assert.deepEqual(afterRestart.value.find(item => item.id === replenishment.value.id), derived);
+    } finally {
+      shoppingObserver.close();
+      inventoryObserver.close();
+      shoppingRepository.close();
+      inventoryRepository.close();
+    }
+  });
+
+  test('exposes edit controls only for manual rows and persists API/form updates', async () => {
+    const directory = createDirectory();
+    const inventoryPath = path.join(directory, 'inventory.sqlite');
+    const shoppingPath = path.join(directory, 'shopping.sqlite');
+    const contextActor = actor('household-edit-surface');
+    const server = createOutcomeLabServer({
+      port: 0,
+      housekeepingDatabaseFilePath: path.join(directory, 'housekeeping.sqlite'),
+      householdInventoryDatabaseFilePath: inventoryPath,
+      householdShoppingListDatabaseFilePath: shoppingPath,
+      galleryDatabaseFilePath: path.join(directory, 'gallery.sqlite'),
+      galleryObjectRootPath: path.join(directory, 'gallery-objects'),
+      resolveHouseholdInventoryTrustedContext: resolverFor(contextActor),
+      householdInventoryClock: { now: () => 1_000 },
+    });
+    await server.start();
+    const inventoryObserver = new DatabaseSync(inventoryPath);
+    const shoppingObserver = new DatabaseSync(shoppingPath);
+
+    try {
+      const created = await fetch(`${server.baseUrl}/shopping-list/api/items`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ itemName: '  Garbage bags  ', requestedQuantity: 2 }),
+      });
+      assert.equal(created.status, 200);
+      const createdBody = await jsonResponse(created);
+      const manualId = String(createdBody.item.id);
+
+      const inventoryCreated = await fetch(`${server.baseUrl}/inventory/api/items`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ name: 'Rice', quantity: 1, minimumQuantity: 4 }),
+      });
+      assert.equal(inventoryCreated.status, 201);
+      const inventoryBody = await jsonResponse(inventoryCreated);
+      const inventoryId = String(inventoryBody.item.id);
+      const replenishment = await fetch(`${server.baseUrl}/shopping-list/api/items`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ sourceInventoryItemId: inventoryId }),
+      });
+      assert.equal(replenishment.status, 200);
+      const replenishmentBody = await jsonResponse(replenishment);
+      const replenishmentId = String(replenishmentBody.item.id);
+
+      const initialPage = await (await fetch(`${server.baseUrl}/shopping-list`)).text();
+      assert.match(initialPage, /data-testid="household-shopping-list-edit-form"/);
+      assert.match(initialPage, /data-testid="household-shopping-list-edit-cancel"/);
+      const inventoryCard = initialPage.match(
+        /<article[^>]*data-source-type="inventory"[\s\S]*?<\/article>/,
+      )?.[0];
+      assert.ok(inventoryCard);
+      assert.doesNotMatch(inventoryCard, /household-shopping-list-edit/);
+
+      const formEdit = await fetch(`${server.baseUrl}/shopping-list/items/${manualId}/edit`, {
+        method: 'POST',
+        redirect: 'manual',
+        headers: { 'content-type': 'application/x-www-form-urlencoded' },
+        body: new URLSearchParams({ itemName: '  Large garbage bags  ', requestedQuantity: '3' }),
+      });
+      assert.equal(formEdit.status, 303);
+      assert.equal(formEdit.headers.get('location'), '/shopping-list?updated=1');
+
+      const listedAfterEdit = await jsonResponse(
+        await fetch(`${server.baseUrl}/shopping-list/api/items`),
+      );
+      const editedItem = listedAfterEdit.items.find((item: Record<string, any>) => item.id === manualId);
+      assert.deepEqual({
+        itemName: editedItem.itemName,
+        requestedQuantity: editedItem.requestedQuantity,
+        sourceInventoryItemId: editedItem.sourceInventoryItemId,
+      }, {
+        itemName: 'Large garbage bags',
+        requestedQuantity: 3,
+        sourceInventoryItemId: null,
+      });
+
+      const shoppingBeforeInvalid = tableSnapshot(shoppingObserver, HOUSEHOLD_SHOPPING_LIST_TABLE_NAME);
+      const shoppingVersionBeforeInvalid = dataVersion(shoppingObserver);
+      const invalidForm = await fetch(`${server.baseUrl}/shopping-list/items/${manualId}/edit`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/x-www-form-urlencoded' },
+        body: new URLSearchParams({ itemName: '   ', requestedQuantity: '0' }),
+      });
+      assert.equal(invalidForm.status, 400);
+      assert.match(await invalidForm.text(), /data-testid="household-shopping-list-error"/);
+      assert.equal(tableSnapshot(shoppingObserver, HOUSEHOLD_SHOPPING_LIST_TABLE_NAME), shoppingBeforeInvalid);
+      assert.equal(dataVersion(shoppingObserver), shoppingVersionBeforeInvalid);
+
+      const invalidJson = await fetch(`${server.baseUrl}/shopping-list/api/items/${manualId}`, {
+        method: 'PATCH',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ itemName: 'Still valid', requestedQuantity: -1 }),
+      });
+      assert.equal(invalidJson.status, 400);
+      assert.equal((await jsonResponse(invalidJson)).error.code, 'invalid_shopping_list_item');
+
+      const inventoryBeforeDenied = tableSnapshot(inventoryObserver, HOUSEHOLD_INVENTORY_TABLE_NAME);
+      const inventoryVersionBeforeDenied = dataVersion(inventoryObserver);
+      const shoppingBeforeDerived = tableSnapshot(shoppingObserver, HOUSEHOLD_SHOPPING_LIST_TABLE_NAME);
+      const derivedEdit = await fetch(`${server.baseUrl}/shopping-list/api/items/${replenishmentId}`, {
+        method: 'PATCH',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ itemName: 'Do not edit replenishment', requestedQuantity: 99 }),
+      });
+      assert.equal(derivedEdit.status, 404);
+      assert.equal((await jsonResponse(derivedEdit)).error.code, 'shopping_list_item_not_found');
+      assert.equal(tableSnapshot(shoppingObserver, HOUSEHOLD_SHOPPING_LIST_TABLE_NAME), shoppingBeforeDerived);
+      assert.equal(tableSnapshot(inventoryObserver, HOUSEHOLD_INVENTORY_TABLE_NAME), inventoryBeforeDenied);
+      assert.equal(dataVersion(inventoryObserver), inventoryVersionBeforeDenied);
+
+      const finalPage = await (await fetch(`${server.baseUrl}/shopping-list`)).text();
+      assert.match(finalPage, /Large garbage bags/);
+      assert.match(finalPage, /data-source-type="inventory"/);
+      assert.ok(finalPage.includes(`data-item-id="${replenishmentId}"`));
+      assert.equal((finalPage.match(/data-testid="household-shopping-list-edit-form"/g) ?? []).length, 1);
+    } finally {
+      shoppingObserver.close();
+      inventoryObserver.close();
+      await server.stop();
     }
   });
 });

@@ -127,6 +127,11 @@ type ShoppingListAddRequest =
   | { readonly kind: 'inventory'; readonly sourceInventoryItemId: string }
   | { readonly kind: 'manual'; readonly itemName: string; readonly requestedQuantity: number };
 
+type ShoppingListEditRequest = {
+  readonly itemName: string;
+  readonly requestedQuantity: number;
+};
+
 const parseFormKeys = (
   params: URLSearchParams,
   expectedKeys: readonly string[],
@@ -180,6 +185,33 @@ const parseAddRequest = (body: string, contentType: string): ShoppingListAddRequ
   return undefined;
 };
 
+const parseEditRequest = (body: string, contentType: string): ShoppingListEditRequest | undefined => {
+  if (contentType.toLowerCase().includes('application/json')) {
+    try {
+      const parsed: unknown = JSON.parse(body);
+      if (!isPlainObject(parsed)
+        || Object.keys(parsed).length !== 2
+        || typeof parsed.itemName !== 'string'
+        || typeof parsed.requestedQuantity !== 'number') {
+        return undefined;
+      }
+      return {
+        itemName: parsed.itemName,
+        requestedQuantity: parsed.requestedQuantity,
+      };
+    } catch {
+      return undefined;
+    }
+  }
+
+  const params = new URLSearchParams(body);
+  if (!parseFormKeys(params, ['itemName', 'requestedQuantity'])) return undefined;
+  return {
+    itemName: params.get('itemName') ?? '',
+    requestedQuantity: formNumber(params, 'requestedQuantity'),
+  };
+};
+
 const decodeItemId = (encoded: string): string | undefined => {
   try {
     const itemId = decodeURIComponent(encoded);
@@ -191,7 +223,7 @@ const decodeItemId = (encoded: string): string | undefined => {
 
 const itemIdFromRelativePath = (
   relativePath: string,
-  suffix: '' | '/delete' | '/purchase' = '',
+  suffix: '' | '/delete' | '/purchase' | '/edit' = '',
 ): string | undefined => {
   const prefix = 'items/';
   if (!relativePath.startsWith(prefix) || !relativePath.endsWith(suffix)) return undefined;
@@ -236,27 +268,51 @@ const noticeFromUrl = (url: URL): PageNotice | undefined => {
   if (url.searchParams.get('deleted') === '1') {
     return { kind: 'success', message: 'Shopping request removed.' };
   }
+  if (url.searchParams.get('updated') === '1') {
+    return { kind: 'success', message: 'Shopping request updated.' };
+  }
   return undefined;
 };
 
-const renderItem = (item: HouseholdShoppingListItem): string => `
+const renderItem = (item: HouseholdShoppingListItem): string => {
+  const isManual = item.sourceInventoryItemId === null;
+  const encodedItemId = encodeURIComponent(item.id);
+  const editMarkup = isManual
+    ? `<details class="edit-panel" data-testid="household-shopping-list-edit">
+              <summary>Edit</summary>
+              <form method="post" action="${HOUSEHOLD_SHOPPING_LIST_ITEMS_PATH}/${encodedItemId}/edit" data-testid="household-shopping-list-edit-form">
+                <div class="form-grid">
+                  <label>Item name<input name="itemName" type="text" value="${escapeHtml(item.itemName)}" required data-testid="household-shopping-list-edit-name"></label>
+                  <label>Quantity<input name="requestedQuantity" type="number" min="0" step="any" value="${escapeHtml(String(item.requestedQuantity))}" required data-testid="household-shopping-list-edit-quantity"></label>
+                </div>
+                <div class="edit-actions">
+                  <button class="add-button" type="submit" data-testid="household-shopping-list-edit-save">Save</button>
+                  <button class="secondary-button" type="button" data-testid="household-shopping-list-edit-cancel" onclick="this.form.reset(); this.closest('details').open = false">Cancel</button>
+                </div>
+              </form>
+            </details>`
+    : '';
+
+  return `
         <article class="shopping-item" data-testid="household-shopping-list-item" data-item-id="${escapeHtml(item.id)}" data-source-type="${item.sourceInventoryItemId === null ? 'manual' : 'inventory'}" data-source-inventory-item-id="${escapeHtml(item.sourceInventoryItemId ?? '')}">
-          <div>
+          <div class="item-copy">
             <p class="item-meta">${item.sourceInventoryItemId === null ? 'Manual shopping item' : 'Inventory replenishment'}</p>
             <h2 data-testid="household-shopping-list-item-name">${escapeHtml(item.itemName)}</h2>
+            ${editMarkup}
           </div>
           <div class="item-actions">
             <p class="quantity"><span>${item.sourceInventoryItemId === null ? 'Quantity requested' : 'Quantity needed'}</span><strong data-testid="household-shopping-list-requested-quantity">${escapeHtml(String(item.requestedQuantity))}</strong></p>
             <div class="item-buttons">
-              <form method="post" action="${HOUSEHOLD_SHOPPING_LIST_ITEMS_PATH}/${encodeURIComponent(item.id)}/purchase" data-testid="household-shopping-list-purchase-form">
+              <form method="post" action="${HOUSEHOLD_SHOPPING_LIST_ITEMS_PATH}/${encodedItemId}/purchase" data-testid="household-shopping-list-purchase-form">
                 <button class="purchase-button" type="submit" data-testid="household-shopping-list-purchase">Mark Purchased</button>
               </form>
-              <form method="post" action="${HOUSEHOLD_SHOPPING_LIST_ITEMS_PATH}/${encodeURIComponent(item.id)}/delete" data-testid="household-shopping-list-delete-form" onsubmit="return window.confirm('Remove this shopping request?');">
+              <form method="post" action="${HOUSEHOLD_SHOPPING_LIST_ITEMS_PATH}/${encodedItemId}/delete" data-testid="household-shopping-list-delete-form" onsubmit="return window.confirm('Remove this shopping request?');">
                 <button class="danger-button" type="submit" data-testid="household-shopping-list-delete">Remove</button>
               </form>
             </div>
           </div>
         </article>`;
+};
 
 export function renderHouseholdShoppingListPage(
   items: readonly HouseholdShoppingListItem[] = [],
@@ -308,9 +364,17 @@ export function renderHouseholdShoppingListPage(
       .add-button:hover { background: #2e708d; }
       .shopping-items { display: grid; gap: 1rem; }
       .shopping-item { display: flex; align-items: center; justify-content: space-between; gap: 1rem; min-width: 0; padding: 1.15rem; border: 1px solid #d3e1e8; border-radius: 1.15rem; background: rgba(255, 255, 255, .94); box-shadow: 0 .65rem 1.4rem rgba(41, 76, 99, .07); }
+      .item-copy { flex: 1; min-width: 0; }
       .item-meta { margin-bottom: .35rem; }
       .item-actions { display: flex; align-items: center; gap: 1rem; min-width: 0; }
       .item-buttons { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: .6rem; }
+      .edit-panel { margin-top: 1rem; }
+      .edit-panel summary { width: fit-content; padding: .45rem .75rem; border: 1px solid #c6d7e0; border-radius: .65rem; color: #3e8dad; background: #f7fbfd; font-weight: 900; cursor: pointer; }
+      .edit-panel summary:hover { background: #eaf3f7; }
+      .edit-panel form { margin-top: .8rem; padding: .9rem; border: 1px solid #d3e1e8; border-radius: .85rem; background: #f7fbfd; }
+      .edit-actions { display: flex; justify-content: flex-end; gap: .6rem; margin-top: 1rem; }
+      .secondary-button { border-color: #c6d7e0; color: #52677d; background: #fff; }
+      .secondary-button:hover { background: #eaf3f7; }
       .quantity { display: grid; gap: .2rem; margin-bottom: 0; color: #71859a; font-size: .8rem; text-align: right; white-space: nowrap; }
       .quantity strong { color: #243247; font-size: 1.45rem; }
       button { min-height: 2.65rem; padding: .6rem 1rem; border: 1px solid #efb8b8; border-radius: .7rem; color: #a33737; background: transparent; font: inherit; font-weight: 900; cursor: pointer; }
@@ -437,6 +501,30 @@ export function createHouseholdShoppingListUserSurface(
       : service.addManualItem(actor, addRequest.itemName, addRequest.requestedQuantity);
   };
 
+  const updateFromRequest = async (
+    req: http.IncomingMessage,
+    actor: AccountingActorContext,
+    itemId: string,
+  ): Promise<HouseholdShoppingListServiceResult<HouseholdShoppingListItem> | undefined> => {
+    let body: string;
+    try {
+      body = await readRequestBody(req);
+    } catch {
+      return undefined;
+    }
+    const updateRequest = parseEditRequest(
+      body,
+      String(req.headers['content-type'] ?? ''),
+    );
+    if (updateRequest === undefined) return undefined;
+    return service.updateManualItem(
+      actor,
+      itemId,
+      updateRequest.itemName,
+      updateRequest.requestedQuantity,
+    );
+  };
+
   return {
     async handleRequest(req, res) {
       const url = new URL(req.url ?? '/', `http://${req.headers.host ?? 'localhost'}`);
@@ -529,8 +617,21 @@ export function createHouseholdShoppingListUserSurface(
           sendJsonError(res, 404, 'not_found', 'Shopping List route not found.');
           return;
         }
+        if (req.method === 'PATCH') {
+          const result = await updateFromRequest(req, context.actor, itemId);
+          if (result === undefined) {
+            sendJsonError(res, 400, 'invalid_request', 'A valid manual Shopping List update is required.');
+            return;
+          }
+          if (resultError(result)) {
+            sendServiceError(res, result);
+            return;
+          }
+          sendJson(res, 200, { ok: true, item: result.value });
+          return;
+        }
         if (req.method !== 'DELETE') {
-          sendMethodNotAllowed(res, 'DELETE');
+          sendMethodNotAllowed(res, 'PATCH, DELETE');
           return;
         }
         const result = service.deleteItem(context.actor, itemId);
@@ -563,6 +664,31 @@ export function createHouseholdShoppingListUserSurface(
           return;
         }
         sendRedirect(res, `${HOUSEHOLD_SHOPPING_LIST_USER_SURFACE_PATH}?added=1`);
+        return;
+      }
+
+      const editItemId = itemIdFromRelativePath(relativePath, '/edit');
+      if (editItemId !== undefined) {
+        if (req.method !== 'POST') {
+          sendMethodNotAllowed(res, 'POST');
+          return;
+        }
+        const result = await updateFromRequest(req, context.actor, editItemId);
+        if (result === undefined) {
+          renderCurrentPage(context.actor, res, 400, {
+            kind: 'error',
+            message: 'Provide an item name and positive quantity.',
+          });
+          return;
+        }
+        if (resultError(result)) {
+          renderCurrentPage(context.actor, res, statusForError(result.error.code), {
+            kind: 'error',
+            message: errorMessage(result.error.code),
+          });
+          return;
+        }
+        sendRedirect(res, `${HOUSEHOLD_SHOPPING_LIST_USER_SURFACE_PATH}?updated=1`);
         return;
       }
 

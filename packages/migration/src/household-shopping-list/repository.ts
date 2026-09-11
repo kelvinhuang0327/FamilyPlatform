@@ -360,6 +360,13 @@ export interface HouseholdShoppingListRepository {
   findItem(householdId: HouseholdId, itemId: string): HouseholdShoppingListItemRecord | undefined;
   listItems(householdId: HouseholdId): HouseholdShoppingListItemRecord[];
   upsertItem(item: HouseholdShoppingListItemRecord): HouseholdShoppingListItemRecord;
+  updateManualItem(
+    householdId: HouseholdId,
+    itemId: string,
+    itemName: string,
+    requestedQuantity: number,
+    updatedAt: number,
+  ): HouseholdShoppingListItemRecord | undefined;
   deleteItem(householdId: HouseholdId, itemId: string): boolean;
   purchaseItem?(
     householdId: HouseholdId,
@@ -477,6 +484,40 @@ export class SqliteHouseholdShoppingListRepository implements HouseholdShoppingL
       );
       if (row === undefined) throw publicError(OPERATION_FAILURE);
       return decodeItem(row);
+    });
+  }
+
+  updateManualItem(
+    householdId: HouseholdId,
+    itemId: string,
+    itemName: string,
+    requestedQuantity: number,
+    updatedAt: number,
+  ): HouseholdShoppingListItemRecord | undefined {
+    this.#assertOpen();
+    return databaseCall(() => {
+      if (typeof itemName !== 'string'
+        || itemName.trim().length === 0
+        || !Number.isFinite(requestedQuantity)
+        || requestedQuantity <= 0
+        || !Number.isFinite(updatedAt)) {
+        throw publicError(OPERATION_FAILURE);
+      }
+
+      const row = this.#database.prepare(`
+        UPDATE ${HOUSEHOLD_SHOPPING_LIST_TABLE_NAME}
+        SET item_name = ?, requested_quantity = ?, updated_at = ?
+        WHERE household_id = ? AND id = ? AND source_inventory_item_id IS NULL
+        RETURNING id, household_id, source_inventory_item_id, item_name,
+                  requested_quantity, created_at, updated_at
+      `).get(
+        itemName,
+        requestedQuantity,
+        updatedAt,
+        householdId,
+        itemId,
+      );
+      return row === undefined ? undefined : decodeItem(row);
     });
   }
 

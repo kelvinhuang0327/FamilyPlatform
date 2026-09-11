@@ -60,6 +60,12 @@ export interface HouseholdShoppingListService {
     itemName: string,
     requestedQuantity: number,
   ): HouseholdShoppingListServiceResult<HouseholdShoppingListItem>;
+  updateManualItem(
+    actor: AccountingActorContext,
+    itemId: HouseholdShoppingListItemId,
+    itemName: string,
+    requestedQuantity: number,
+  ): HouseholdShoppingListServiceResult<HouseholdShoppingListItem>;
   addInventoryItem(
     actor: AccountingActorContext,
     sourceInventoryItemId: HouseholdInventoryItemId,
@@ -164,6 +170,38 @@ export function createHouseholdShoppingListService({
           updatedAt: now,
         };
         return success(repository.upsertItem(request));
+      } catch {
+        return failure('shopping_list_operation_failed', 'Household Shopping List is temporarily unavailable.');
+      }
+    },
+
+    updateManualItem(actor, itemId, itemName, requestedQuantity) {
+      if (!isValidActor(actor)) return failure('invalid_actor_context', 'A valid household context is required.');
+      if (!validItemId(itemId)) {
+        return failure('shopping_list_item_not_found', 'Household Shopping List item not found.');
+      }
+      if (!validManualItemName(itemName) || !validRequestedQuantity(requestedQuantity)) {
+        return failure(
+          'invalid_shopping_list_item',
+          'A non-empty item name and a positive quantity are required.',
+        );
+      }
+
+      try {
+        const existing = repository.findItem(actor.householdId, itemId);
+        if (existing === undefined || existing.sourceInventoryItemId !== null) {
+          return failure('shopping_list_item_not_found', 'Household Shopping List item not found.');
+        }
+        const updated = repository.updateManualItem(
+          actor.householdId,
+          itemId,
+          itemName.trim(),
+          requestedQuantity,
+          readNow(clock),
+        );
+        return updated === undefined
+          ? failure('shopping_list_item_not_found', 'Household Shopping List item not found.')
+          : success(updated);
       } catch {
         return failure('shopping_list_operation_failed', 'Household Shopping List is temporarily unavailable.');
       }
