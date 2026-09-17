@@ -274,6 +274,8 @@ const noticeFromUrl = (url: URL): PageNotice | undefined => {
   return undefined;
 };
 
+const normalizeSearchQuery = (query: string | null | undefined): string => query?.trim() ?? '';
+
 const renderItem = (item: HouseholdShoppingListItem): string => {
   const isManual = item.sourceInventoryItemId === null;
   const encodedItemId = encodeURIComponent(item.id);
@@ -317,13 +319,32 @@ const renderItem = (item: HouseholdShoppingListItem): string => {
 export function renderHouseholdShoppingListPage(
   items: readonly HouseholdShoppingListItem[] = [],
   notice?: PageNotice,
+  searchQuery?: string | null,
 ): string {
+  const normalizedSearchQuery = normalizeSearchQuery(searchQuery);
+  const normalizedSearchQueryLower = normalizedSearchQuery.toLowerCase();
+  const visibleItems = normalizedSearchQueryLower.length === 0
+    ? items
+    : items.filter(item => item.itemName.toLowerCase().includes(normalizedSearchQueryLower));
   const noticeMarkup = notice === undefined
     ? ''
     : `<p class="notice ${notice.kind}" data-testid="household-shopping-list-${notice.kind}">${escapeHtml(notice.message)}</p>`;
-  const itemsMarkup = items.length === 0
-    ? '<p class="empty-state" data-testid="household-shopping-list-empty">Your household shopping list is empty.</p>'
-    : `<div class="shopping-items" data-testid="household-shopping-list-items">${items.map(renderItem).join('')}</div>`;
+  const searchMarkup = `
+      <section class="panel search-panel" aria-labelledby="household-shopping-list-search-title">
+        <div class="panel-heading"><h2 id="household-shopping-list-search-title">Find an item</h2><span class="record-meta">Search active requests by name</span></div>
+        <form class="search-form" method="get" action="${HOUSEHOLD_SHOPPING_LIST_USER_SURFACE_PATH}" data-testid="household-shopping-list-search-form">
+          <label for="household-shopping-list-search-input">Search by item name<input id="household-shopping-list-search-input" name="q" type="search" value="${escapeHtml(normalizedSearchQuery)}" placeholder="e.g. Garbage bags" data-testid="household-shopping-list-search-input"></label>
+          <div class="search-actions">
+            <button class="add-button" type="submit" data-testid="household-shopping-list-search-submit">Search</button>
+            ${normalizedSearchQuery.length === 0 ? '' : `<a class="clear-link" href="${HOUSEHOLD_SHOPPING_LIST_USER_SURFACE_PATH}" data-testid="household-shopping-list-search-clear">Clear</a>`}
+          </div>
+        </form>
+      </section>`;
+  const itemsMarkup = visibleItems.length > 0
+    ? `<div class="shopping-items" data-testid="household-shopping-list-items">${visibleItems.map(renderItem).join('')}</div>`
+    : normalizedSearchQuery.length > 0 && items.length > 0
+      ? `<p class="empty-state" data-testid="household-shopping-list-no-match">No active shopping requests match &quot;${escapeHtml(normalizedSearchQuery)}&quot;.</p>`
+      : '<p class="empty-state" data-testid="household-shopping-list-empty">Your household shopping list is empty.</p>';
 
   return `<!doctype html>
 <html lang="en">
@@ -351,11 +372,15 @@ export function renderHouseholdShoppingListPage(
       .notice.error { color: #a33737; background: #ffe0e0; }
       .empty-state { color: #60738a; background: rgba(255, 255, 255, .9); border: 1px solid #d3e1e8; }
       .panel { padding: clamp(1rem, 3vw, 1.5rem); border: 1px solid #d3e1e8; border-radius: 1.15rem; background: rgba(255, 255, 255, .9); box-shadow: 0 .65rem 1.4rem rgba(41, 76, 99, .06); }
-      .create-panel { margin-bottom: 1.25rem; }
+      .create-panel, .search-panel { margin-bottom: 1.25rem; }
       .panel-heading { display: flex; align-items: baseline; justify-content: space-between; gap: 1rem; margin-bottom: 1rem; }
       .panel-heading h2 { margin: 0; font-size: 1.35rem; }
       .record-meta { color: #71859a; font-size: .85rem; }
       .form-grid { display: grid; grid-template-columns: minmax(0, 2fr) minmax(8rem, 1fr); gap: .8rem; }
+      .search-form { display: flex; align-items: flex-end; gap: .8rem; }
+      .search-form label { flex: 1; }
+      .search-actions { display: flex; align-items: center; gap: .6rem; }
+      .clear-link { color: #3e8dad; font-weight: 900; text-decoration: none; }
       label { display: grid; gap: .35rem; color: #52677d; font-size: .82rem; font-weight: 800; }
       input { width: 100%; min-height: 2.65rem; padding: .6rem .7rem; border: 1px solid #c6d7e0; border-radius: .7rem; color: #243247; background: #fff; font: inherit; }
       input:focus-visible, button:focus-visible, a:focus-visible { outline: 3px solid rgba(62, 141, 173, .35); outline-offset: 2px; }
@@ -382,7 +407,7 @@ export function renderHouseholdShoppingListPage(
       .purchase-button { border-color: #a7d8b9; color: #1d6b52; background: #f4fff8; }
       .purchase-button:hover { background: #dff5e9; }
       button:focus-visible, a:focus-visible { outline: 3px solid rgba(62, 141, 173, .35); outline-offset: 2px; }
-      @media (max-width: 600px) { .page { width: min(calc(100% - 1rem), 64rem); } .topbar, .shopping-item { align-items: flex-start; flex-direction: column; } .item-actions { justify-content: space-between; width: 100%; } .item-buttons { justify-content: flex-start; width: 100%; } .quantity { text-align: left; } }
+      @media (max-width: 600px) { .page { width: min(calc(100% - 1rem), 64rem); } .topbar, .shopping-item, .search-form { align-items: flex-start; flex-direction: column; } .search-form label { width: 100%; } .search-actions { justify-content: flex-start; } .item-actions { justify-content: space-between; width: 100%; } .item-buttons { justify-content: flex-start; width: 100%; } .quantity { text-align: left; } }
       @media (max-width: 430px) { .form-grid { grid-template-columns: 1fr; } .panel-heading { align-items: flex-start; flex-direction: column; gap: .35rem; } }
     </style>
   </head>
@@ -395,6 +420,7 @@ export function renderHouseholdShoppingListPage(
         <p class="lede">Add everyday items directly, or bring in a replenishment request when household Inventory is running low.</p>
       </header>
       ${noticeMarkup}
+      ${searchMarkup}
       <section class="panel create-panel" aria-labelledby="household-shopping-list-create-title">
         <div class="panel-heading"><h2 id="household-shopping-list-create-title">Add a shopping item</h2><span class="record-meta">Saved to this household</span></div>
         <form method="post" action="${HOUSEHOLD_SHOPPING_LIST_ITEMS_PATH}" data-testid="household-shopping-list-manual-create-form">
@@ -558,7 +584,8 @@ export function createHouseholdShoppingListUserSurface(
           }));
           return;
         }
-        sendHtml(res, 200, renderHouseholdShoppingListPage(result.value, noticeFromUrl(url)));
+        const searchQuery = url.searchParams.get('q')?.trim() ?? '';
+        sendHtml(res, 200, renderHouseholdShoppingListPage(result.value, noticeFromUrl(url), searchQuery));
         return;
       }
       if (relativePath === '') {

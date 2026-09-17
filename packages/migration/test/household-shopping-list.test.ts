@@ -83,6 +83,10 @@ const tableSnapshot = (database: DatabaseSync, tableName: string): string =>
 const jsonResponse = async (response: Response): Promise<Record<string, any>> =>
   await response.json() as Record<string, any>;
 
+const shoppingListItemNames = (page: string): string[] => [...page.matchAll(
+  /data-testid="household-shopping-list-item-name">([^<]*)<\/h2>/g,
+)].map(match => match[1] ?? '');
+
 type LegacyShoppingListRow = {
   readonly id: string;
   readonly householdId: string;
@@ -1337,6 +1341,126 @@ describe('FP2-B102 Manual Shopping List HTTP surface', () => {
       assert.match(page, /Manual shopping item/);
       assert.match(page, /data-testid="household-shopping-list-item-name">Garbage bags</);
       assert.match(page, /data-testid="household-shopping-list-requested-quantity">2</);
+    } finally {
+      await server.stop();
+    }
+  });
+});
+
+describe('FP2-B104 Shopping List name search', () => {
+  test('filters active rows by normalized name without changing row semantics or API behavior', async () => {
+    const directory = createDirectory();
+    const inventoryPath = path.join(directory, 'inventory.sqlite');
+    const shoppingPath = path.join(directory, 'shopping.sqlite');
+    const contextActor = actor('household-search-surface');
+    const server = createOutcomeLabServer({
+      port: 0,
+      housekeepingDatabaseFilePath: path.join(directory, 'housekeeping.sqlite'),
+      householdInventoryDatabaseFilePath: inventoryPath,
+      householdShoppingListDatabaseFilePath: shoppingPath,
+      galleryDatabaseFilePath: path.join(directory, 'gallery.sqlite'),
+      galleryObjectRootPath: path.join(directory, 'gallery-objects'),
+      resolveHouseholdInventoryTrustedContext: resolverFor(contextActor),
+      householdInventoryClock: { now: () => 1_000 },
+    });
+    await server.start();
+
+    const fetchPage = async (query = ''): Promise<{ readonly response: Response; readonly html: string }> => {
+      const response = await fetch(`${server.baseUrl}/shopping-list${query}`);
+      return { response, html: await response.text() };
+    };
+
+    try {
+      const emptySearch = await fetchPage('?q=anything');
+      assert.equal(emptySearch.response.status, 200);
+      assert.match(emptySearch.html, /data-testid="household-shopping-list-search-form"/);
+      assert.match(emptySearch.html, /data-testid="household-shopping-list-search-input"/);
+      assert.match(emptySearch.html, /data-testid="household-shopping-list-empty"/);
+      assert.doesNotMatch(emptySearch.html, /data-testid="household-shopping-list-no-match"/);
+
+      for (const itemName of ['Manual Rice', 'Rice cereal']) {
+        const created = await fetch(`${server.baseUrl}/shopping-list/api/items`, {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ itemName, requestedQuantity: 2 }),
+        });
+        assert.equal(created.status, 200);
+      }
+
+      const inventoryCreated = await fetch(`${server.baseUrl}/inventory/api/items`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ name: 'Inventory Flour', quantity: 1, minimumQuantity: 4 }),
+      });
+      assert.equal(inventoryCreated.status, 201);
+      const inventoryBody = await jsonResponse(inventoryCreated);
+      const replenishment = await fetch(`${server.baseUrl}/shopping-list/api/items`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ sourceInventoryItemId: String(inventoryBody.item.id) }),
+      });
+      assert.equal(replenishment.status, 200);
+
+      const fullPage = await fetchPage();
+      assert.equal(fullPage.response.status, 200);
+      const fullNames = shoppingListItemNames(fullPage.html);
+      assert.equal(fullNames.length, 3);
+      assert.deepEqual(new Set(fullNames), new Set(['Manual Rice', 'Rice cereal', 'Inventory Flour']));
+      assert.match(fullPage.html, /Manual shopping item/);
+      assert.match(fullPage.html, /Inventory replenishment/);
+      assert.match(fullPage.html, /Quantity requested/);
+      assert.match(fullPage.html, /Quantity needed/);
+
+      for (const query of ['?q=', '?q=%20%20']) {
+        const blankSearch = await fetchPage(query);
+        assert.deepEqual(shoppingListItemNames(blankSearch.html), fullNames);
+        assert.match(blankSearch.html, /name="q" type="search" value=""/);
+        assert.doesNotMatch(blankSearch.html, /data-testid="household-shopping-list-no-match"/);
+      }
+
+      const manualSearch = await fetchPage(`?q=${encodeURIComponent('  Manual Rice  ')}`);
+      assert.deepEqual(shoppingListItemNames(manualSearch.html), ['Manual Rice']);
+      assert.match(manualSearch.html, /name="q" type="search" value="Manual Rice"/);
+      assert.match(manualSearch.html, /data-source-type="manual"/);
+      assert.match(manualSearch.html, /data-testid="household-shopping-list-edit-form"/);
+      assert.match(manualSearch.html, /data-testid="household-shopping-list-purchase-form"/);
+      assert.match(manualSearch.html, /data-testid="household-shopping-list-delete-form"/);
+      assert.doesNotMatch(manualSearch.html, /Inventory Flour/);
+
+      const inventorySearch = await fetchPage(`?q=${encodeURIComponent('  inVEnTory  ')}`);
+      assert.deepEqual(shoppingListItemNames(inventorySearch.html), ['Inventory Flour']);
+      assert.match(inventorySearch.html, /name="q" type="search" value="inVEnTory"/);
+      assert.match(inventorySearch.html, /data-source-type="inventory"/);
+      assert.match(inventorySearch.html, /Inventory replenishment/);
+      assert.match(inventorySearch.html, /data-testid="household-shopping-list-purchase-form"/);
+      assert.match(inventorySearch.html, /data-testid="household-shopping-list-delete-form"/);
+      assert.doesNotMatch(inventorySearch.html, /data-testid="household-shopping-list-edit-form"/);
+      assert.doesNotMatch(inventorySearch.html, /Manual Rice|Rice cereal/);
+
+      const substringSearch = await fetchPage('?q=rice');
+      assert.deepEqual(
+        shoppingListItemNames(substringSearch.html),
+        fullNames.filter(itemName => itemName.toLowerCase().includes('rice')),
+      );
+      assert.doesNotMatch(substringSearch.html, /Inventory Flour/);
+
+      const noMatchSearch = await fetchPage(`?q=${encodeURIComponent('  Oat milk  ')}`);
+      assert.match(noMatchSearch.html, /data-testid="household-shopping-list-no-match"/);
+      assert.doesNotMatch(noMatchSearch.html, /data-testid="household-shopping-list-items"/);
+      assert.doesNotMatch(noMatchSearch.html, /data-testid="household-shopping-list-empty"/);
+      assert.match(noMatchSearch.html, /No active shopping requests match &quot;Oat milk&quot;\./);
+      assert.match(noMatchSearch.html, /data-testid="household-shopping-list-search-clear"/);
+
+      const sensitiveQuery = '"><script>alert(1)</script>&';
+      const escapedSensitiveQuery = '&quot;&gt;&lt;script&gt;alert(1)&lt;/script&gt;&amp;';
+      const escapedSearch = await fetchPage(`?q=${encodeURIComponent(sensitiveQuery)}`);
+      assert.ok(escapedSearch.html.includes(`value="${escapedSensitiveQuery}"`));
+      assert.doesNotMatch(escapedSearch.html, /<script>alert\(1\)<\/script>/);
+
+      const apiResponse = await fetch(`${server.baseUrl}/shopping-list/api/items?q=inventory`);
+      assert.equal(apiResponse.status, 200);
+      const apiBody = await jsonResponse(apiResponse);
+      assert.deepEqual(apiBody.items.map((item: Record<string, any>) => item.itemName), fullNames);
     } finally {
       await server.stop();
     }
