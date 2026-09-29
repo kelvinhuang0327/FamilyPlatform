@@ -6,6 +6,10 @@ import type {
   AccountingSessionIdGenerator,
   Clock,
 } from '@family-platform/domain';
+import {
+  createInventoryShoppingHttpServer,
+  INVENTORY_SHOPPING_PATH,
+} from '@family-platform/inventory-shopping';
 import type { AccountingTrustedContextResolver } from '../accounting/node-http-server.js';
 import {
   createAccountingTrustedSessionResolver,
@@ -235,6 +239,7 @@ export interface OutcomeLabServerOptions {
   readonly householdInventoryClock?: Clock | undefined;
   readonly householdShoppingListUserSurface?: HouseholdShoppingListUserSurface | undefined;
   readonly householdShoppingListDatabaseFilePath?: string | undefined;
+  readonly inventoryShoppingDatabaseFilePath?: string | undefined;
   readonly galleryDatabaseFilePath?: string | undefined;
   readonly galleryObjectRootPath?: string | undefined;
   readonly galleryScopeId?: string | undefined;
@@ -260,6 +265,7 @@ export function createOutcomeLabServer(
   let accountingSurface: AccountingUserSurface | null = null;
   let householdInventorySurface: HouseholdInventoryUserSurface | null = null;
   let householdShoppingListSurface: HouseholdShoppingListUserSurface | null = null;
+  let inventoryShoppingSurface: ReturnType<typeof createInventoryShoppingHttpServer> | null = null;
   let gallerySurface: GalleryUserSurface | null = null;
 
   const createDefaultAccountingUserSurface = (): AccountingUserSurface => {
@@ -371,6 +377,11 @@ export function createOutcomeLabServer(
         objectRootPath: options.galleryObjectRootPath ?? DEFAULT_GALLERY_OBJECT_ROOT_PATH,
         scopeId: options.galleryScopeId,
       });
+      inventoryShoppingSurface = createInventoryShoppingHttpServer({
+        ...(options.inventoryShoppingDatabaseFilePath === undefined
+          ? {}
+          : { databaseFilePath: options.inventoryShoppingDatabaseFilePath }),
+      });
 
       const sendHtml = (res: http.ServerResponse, body: string) => {
         res.writeHead(200, {
@@ -425,6 +436,12 @@ export function createOutcomeLabServer(
         if (url.pathname === HOUSEHOLD_SHOPPING_LIST_USER_SURFACE_PATH
           || url.pathname.startsWith(HOUSEHOLD_SHOPPING_LIST_USER_SURFACE_PATH + '/')) {
           void householdShoppingListSurface?.handleRequest(req, res);
+          return;
+        }
+
+        if (url.pathname === INVENTORY_SHOPPING_PATH
+          || url.pathname.startsWith(INVENTORY_SHOPPING_PATH + '/')) {
+          inventoryShoppingSurface?.handleRequest(req, res);
           return;
         }
 
@@ -575,6 +592,10 @@ export function createOutcomeLabServer(
       if (gallerySurface) {
         gallerySurface.close();
         gallerySurface = null;
+      }
+      if (inventoryShoppingSurface) {
+        inventoryShoppingSurface.close();
+        inventoryShoppingSurface = null;
       }
     },
   };

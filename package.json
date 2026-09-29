@@ -11,6 +11,7 @@
   ],
   "scripts": {
     "test": "npm run test --workspace @family-platform/migration",
+    "demo:inventory-shopping": "PORT=4174 npm run demo:accounting-outcomes --workspace @family-platform/migration",
     "migration:readiness": "npm run migration:readiness --workspace @family-platform/migration --",
     "migration:rehearse": "npm run migration:rehearse --workspace @family-platform/migration --",
     "demo:accounting-outcomes": "npm run demo:accounting-outcomes --workspace @family-platform/migration",
