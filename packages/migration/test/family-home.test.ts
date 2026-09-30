@@ -23,6 +23,11 @@ test('Family Home exposes the current product areas and every entry reaches an e
   const server = createOutcomeLabServer({
     port: 0,
     housekeepingDatabaseFilePath: path.join(directory, 'housekeeping.sqlite'),
+    householdInventoryDatabaseFilePath: path.join(directory, 'household-inventory.sqlite'),
+    householdShoppingListDatabaseFilePath: path.join(directory, 'shopping-list.sqlite'),
+    inventoryShoppingDatabaseFilePath: path.join(directory, 'inventory-shopping.sqlite'),
+    galleryDatabaseFilePath: path.join(directory, 'gallery.sqlite'),
+    galleryObjectRootPath: path.join(directory, 'gallery-objects'),
   });
   const started = await server.start();
 
@@ -38,10 +43,20 @@ test('Family Home exposes the current product areas and every entry reaches an e
     assert.match(home, /Mission Flow/);
     assert.match(home, /Accounting/);
     assert.match(home, /Gallery/);
+    assert.match(home, /Inventory &amp; Shopping/);
 
-    const homeLinks = [...home.matchAll(/href="([^"]+)" data-testid="(?:housekeeping|kids-zone|mission|accounting)-entry"/g)]
+    const homeLinks = [...home.matchAll(/href="([^"]+)" data-testid="[^"]+-entry"/g)]
       .map(match => match[1]!);
-    assert.deepEqual(homeLinks, ['/housekeeping', '/kids-zone', '/mission', '/accounting']);
+    assert.deepEqual(homeLinks, [
+      '/housekeeping',
+      '/kids-zone',
+      '/mission',
+      '/accounting',
+      '/gallery',
+      '/inventory',
+      '/shopping-list',
+      '/inventory-shopping',
+    ]);
 
     for (const route of [
       ...homeLinks,
@@ -63,6 +78,9 @@ test('Family Home exposes the current product areas and every entry reaches an e
     const accounting = await fetch(`${server.baseUrl}/accounting`);
     assert.equal(accounting.status, 200);
     assert.match(await accounting.text(), /data-testid="accounting-page"/);
+    const inventoryShopping = await fetch(`${server.baseUrl}/inventory-shopping`);
+    assert.equal(inventoryShopping.status, 200);
+    assert.match(await inventoryShopping.text(), /data-testid="inventory-create-form"/);
 
     const unknown = await fetch(`${server.baseUrl}/not-a-family-route`);
     assert.equal(unknown.status, 404);
@@ -79,5 +97,6 @@ test('Family Home renderer keeps the navigation contract independent of the serv
   assert.match(page, /href="\/kids-zone"/);
   assert.match(page, /href="\/mission"/);
   assert.match(page, /href="\/accounting"/);
+  assert.match(page, /href="\/inventory-shopping"/);
   assert.doesNotMatch(page, /rewards|history|pdf|parental/i);
 });
