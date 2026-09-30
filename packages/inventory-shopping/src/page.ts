@@ -22,6 +22,9 @@ const escapeHtml = (value: string): string => value
   .replaceAll('"', '&quot;')
   .replaceAll("'", '&#39;');
 
+const renderQueryString = (parameters: Readonly<Record<string, string>>): string =>
+  `?${escapeHtml(new URLSearchParams(parameters).toString())}`;
+
 const formatQuantity = (value: number): string => String(Number(value.toFixed(3)));
 
 const noticeText = (notice: string | undefined): string => {
@@ -126,16 +129,26 @@ const renderManualItemForm = (): string => `<form method="post" action="/invento
   <button type="submit">Add to shopping list</button>
 </form>`;
 
-const renderInventorySearch = (query: string): string => `<form method="get" action="/inventory-shopping" class="search-form" role="search" data-testid="inventory-search-form">
+const renderInventorySearch = (
+  inventoryQuery: string,
+  query: string,
+  status: ShoppingListFilterStatus,
+): string => `<form method="get" action="/inventory-shopping" class="search-form" role="search" data-testid="inventory-search-form">
   <label for="inventory-search">Search inventory</label>
   <div class="search-controls">
-    <input id="inventory-search" name="inventory_q" type="search" value="${escapeHtml(query)}" placeholder="Search item or unit" data-testid="inventory-search">
+    <input id="inventory-search" name="inventory_q" type="search" value="${escapeHtml(inventoryQuery)}" placeholder="Search item or unit" data-testid="inventory-search">
     <button type="submit">Search</button>
-    <a class="button button-secondary" href="/inventory-shopping">Clear</a>
+    <a class="button button-secondary" href="/inventory-shopping${renderQueryString({ q: query, status })}">Clear</a>
   </div>
+  <input type="hidden" name="q" value="${escapeHtml(query)}">
+  <input type="hidden" name="status" value="${escapeHtml(status)}">
 </form>`;
 
-const renderSearch = (query: string, status: ShoppingListFilterStatus): string => `<form method="get" action="/inventory-shopping" class="search-form" role="search" data-testid="shopping-list-search-form">
+const renderSearch = (
+  query: string,
+  status: ShoppingListFilterStatus,
+  inventoryQuery: string,
+): string => `<form method="get" action="/inventory-shopping" class="search-form" role="search" data-testid="shopping-list-search-form">
   <label for="shopping-search">Search shopping list</label>
   <div class="search-controls">
     <input id="shopping-search" name="q" type="search" value="${escapeHtml(query)}" placeholder="Search item or unit" data-testid="shopping-list-search">
@@ -146,8 +159,9 @@ const renderSearch = (query: string, status: ShoppingListFilterStatus): string =
       <option value="purchased" ${status === 'purchased' ? 'selected' : ''}>Purchased</option>
     </select>
     <button type="submit">Search</button>
-    <a class="button button-secondary" href="/inventory-shopping">Clear</a>
+    <a class="button button-secondary" href="/inventory-shopping${renderQueryString({ inventory_q: inventoryQuery })}">Clear</a>
   </div>
+  <input type="hidden" name="inventory_q" value="${escapeHtml(inventoryQuery)}">
 </form>`;
 
 export function renderInventoryShoppingPage({
@@ -200,7 +214,7 @@ export function renderInventoryShoppingPage({
     ${notification}
     <section class="section" aria-labelledby="inventory-title" data-testid="inventory-section">
       <div class="section-header"><div><h2 id="inventory-title">Inventory</h2><p>Items at or below their threshold are added to the shopping list automatically.</p></div><span class="count">${workspace.inventory.length} ${inventoryQuery.trim().length > 0 ? 'results' : 'tracked'}</span></div>
-      ${renderInventorySearch(inventoryQuery)}
+      ${renderInventorySearch(inventoryQuery, query, status)}
       <div class="two-column">
         <div><ul class="inventory-list">${inventoryItems}</ul></div>
         <div><h3 class="list-heading" style="margin-top:0">Track an item</h3>${renderInventoryForm()}<p class="footer-note">Set a restock target above the low-stock threshold. A purchase raises on-hand stock to that target.</p></div>
@@ -208,7 +222,7 @@ export function renderInventoryShoppingPage({
     </section>
     <section class="section" aria-labelledby="shopping-title" data-testid="shopping-list-section">
       <div class="section-header"><div><h2 id="shopping-title">Shopping List</h2><p>Search, edit, purchase, or remove items. Inventory-linked purchases update stock.</p></div><span class="count" data-testid="needed-count">${workspace.neededCount} needed</span></div>
-      ${renderSearch(query, status)}
+      ${renderSearch(query, status, inventoryQuery)}
       <div class="manual-entry"><h3>Add a manual shopping item</h3><p>Use this for anything that is not tracked in inventory.</p>${renderManualItemForm()}</div>
       <p class="list-heading">${workspace.shoppingList.length} ${workspace.shoppingList.length === 1 ? 'result' : 'results'}</p>
       <ul class="shopping-list">${shoppingItems}</ul>

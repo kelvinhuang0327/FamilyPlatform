@@ -35,6 +35,18 @@ const getPage = async (app: StartedInventoryShoppingServer, query = ''): Promise
   return response.text();
 };
 
+const getSearchForm = (page: string, testId: string): string => {
+  const form = page.match(new RegExp(`<form[^>]*data-testid="${testId}"[^>]*>[\\s\\S]*?<\\/form>`))?.[0];
+  assert.ok(form, `expected ${testId} form`);
+  return form;
+};
+
+const getClearUrl = (form: string): URL => {
+  const href = form.match(/<a\b[^>]*href="([^"]+)"[^>]*>Clear<\/a>/)?.[1];
+  assert.ok(href, 'expected Clear link');
+  return new URL(href.replaceAll('&amp;', '&'), 'http://family-platform.test');
+};
+
 const postForm = async (
   app: StartedInventoryShoppingServer,
   route: string,
@@ -123,6 +135,79 @@ test('inventory_q filters inventory independently from the shopping query and st
     assert.doesNotMatch(swappedInventorySection, /<h3>Rice<\/h3>/);
     assert.match(swappedShoppingSection, /<h3>Dish soap<\/h3>/);
     assert.doesNotMatch(swappedShoppingSection, /<h3>Oat milk<\/h3>/);
+  } finally {
+    await app.close();
+  }
+});
+
+test('search forms and Clear links preserve only the other section filters', async () => {
+  const { app } = await startTestServer();
+  try {
+    const inventoryQuery = 'fruit & <fresh> "+?/#';
+    const shoppingQuery = 'tea & <milk> "+?/#';
+    const params = new URLSearchParams({ inventory_q: inventoryQuery, q: shoppingQuery, status: 'purchased' });
+    const page = await getPage(app, `?${params}`);
+    const inventoryForm = getSearchForm(page, 'inventory-search-form');
+    const shoppingForm = getSearchForm(page, 'shopping-list-search-form');
+
+    assert.ok(inventoryForm.includes('name="inventory_q" type="search" value="fruit &amp; &lt;fresh&gt; &quot;+?/#"'));
+    assert.ok(inventoryForm.includes('type="hidden" name="q" value="tea &amp; &lt;milk&gt; &quot;+?/#"'));
+    assert.ok(inventoryForm.includes('type="hidden" name="status" value="purchased"'));
+    assert.ok(shoppingForm.includes('name="q" type="search" value="tea &amp; &lt;milk&gt; &quot;+?/#"'));
+    assert.ok(shoppingForm.includes('type="hidden" name="inventory_q" value="fruit &amp; &lt;fresh&gt; &quot;+?/#"'));
+    assert.match(shoppingForm, /<option value="purchased" selected>/);
+
+    const inventoryClearUrl = getClearUrl(inventoryForm);
+    assert.equal(inventoryClearUrl.pathname, '/inventory-shopping');
+    assert.equal(inventoryClearUrl.searchParams.get('q'), shoppingQuery);
+    assert.equal(inventoryClearUrl.searchParams.get('status'), 'purchased');
+    assert.equal(inventoryClearUrl.searchParams.has('inventory_q'), false);
+    const afterInventoryClear = await getPage(app, inventoryClearUrl.search);
+    const clearedInventoryForm = getSearchForm(afterInventoryClear, 'inventory-search-form');
+    const retainedShoppingForm = getSearchForm(afterInventoryClear, 'shopping-list-search-form');
+    assert.ok(clearedInventoryForm.includes('name="inventory_q" type="search" value=""'));
+    assert.ok(retainedShoppingForm.includes('name="q" type="search" value="tea &amp; &lt;milk&gt; &quot;+?/#"'));
+    assert.match(retainedShoppingForm, /<option value="purchased" selected>/);
+
+    const shoppingClearUrl = getClearUrl(shoppingForm);
+    assert.equal(shoppingClearUrl.pathname, '/inventory-shopping');
+    assert.equal(shoppingClearUrl.searchParams.has('q'), false);
+    assert.equal(shoppingClearUrl.searchParams.has('status'), false);
+    assert.equal(shoppingClearUrl.searchParams.get('inventory_q'), inventoryQuery);
+    const afterShoppingClear = await getPage(app, shoppingClearUrl.search);
+    const retainedInventoryForm = getSearchForm(afterShoppingClear, 'inventory-search-form');
+    const clearedShoppingForm = getSearchForm(afterShoppingClear, 'shopping-list-search-form');
+    assert.ok(retainedInventoryForm.includes('name="inventory_q" type="search" value="fruit &amp; &lt;fresh&gt; &quot;+?/#"'));
+    assert.ok(clearedShoppingForm.includes('name="q" type="search" value=""'));
+    assert.match(clearedShoppingForm, /<option value="all" selected>/);
+  } finally {
+    await app.close();
+  }
+});
+
+test('blank inventory and shopping search values remain unfiltered', async () => {
+  const { app } = await startTestServer();
+  try {
+    const inventory = await postForm(app, '/inventory-shopping/inventory', {
+      name: 'Rice',
+      unit: 'bags',
+      onHand: '5',
+      lowStockAt: '1',
+      restockTo: '3',
+    });
+    assert.equal(inventory.status, 303);
+    const shoppingItem = await postForm(app, '/inventory-shopping/items', {
+      name: 'Dish soap',
+      quantity: '1',
+      unit: 'bottles',
+    });
+    assert.equal(shoppingItem.status, 303);
+
+    const page = await getPage(app, '?inventory_q=&q=&status=all');
+    const inventorySection = page.split('data-testid="inventory-section">')[1]?.split('</section>')[0] ?? '';
+    const shoppingSection = page.split('data-testid="shopping-list-section">')[1]?.split('</section>')[0] ?? '';
+    assert.match(inventorySection, /<h3>Rice<\/h3>/);
+    assert.match(shoppingSection, /<h3>Dish soap<\/h3>/);
   } finally {
     await app.close();
   }
