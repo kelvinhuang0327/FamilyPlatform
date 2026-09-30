@@ -30,6 +30,7 @@ export type ShoppingListFilterStatus = ShoppingListStatus | 'all';
 export interface GetInventoryShoppingWorkspaceInput {
   readonly householdId: string;
   readonly query?: string;
+  readonly inventoryQuery?: string;
   readonly status?: ShoppingListFilterStatus;
 }
 
@@ -174,23 +175,29 @@ export function createInventoryShoppingService({
   };
 
   return {
-    getWorkspace({ householdId: householdIdInput, query = '', status = 'all' }) {
+    getWorkspace({ householdId: householdIdInput, query = '', inventoryQuery = '', status = 'all' }) {
       const householdId = normalizeHouseholdId(householdIdInput);
-      const search = query.trim().toLocaleLowerCase();
+      const shoppingSearch = query.trim().toLocaleLowerCase();
+      const inventorySearch = inventoryQuery.trim().toLocaleLowerCase();
       const workspace = repository.transaction(transaction => {
         synchronizeLowStockItems(transaction, householdId, clock.now());
         const inventory = transaction.listInventoryItems(householdId);
         const shoppingList = transaction.listShoppingItems(householdId);
         return { inventory, shoppingList };
       });
+      const filteredInventory = workspace.inventory.filter(item => (
+        inventorySearch.length === 0
+        || item.name.toLocaleLowerCase().includes(inventorySearch)
+        || item.unit.toLocaleLowerCase().includes(inventorySearch)
+      ));
       const filteredItems = workspace.shoppingList.filter(item => (
         (status === 'all' || item.status === status)
-        && (search.length === 0
-          || item.name.toLocaleLowerCase().includes(search)
-          || item.unit.toLocaleLowerCase().includes(search))
+        && (shoppingSearch.length === 0
+          || item.name.toLocaleLowerCase().includes(shoppingSearch)
+          || item.unit.toLocaleLowerCase().includes(shoppingSearch))
       ));
       return {
-        inventory: workspace.inventory,
+        inventory: filteredInventory,
         shoppingList: filteredItems,
         lowStockCount: workspace.inventory.filter(item => item.onHand <= item.lowStockAt).length,
         neededCount: workspace.shoppingList.filter(item => item.status === 'needed').length,

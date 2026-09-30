@@ -80,6 +80,54 @@ test('low-stock inventory appears in search and purchase restocks to its target'
   }
 });
 
+test('inventory_q filters inventory independently from the shopping query and status', async () => {
+  const { app } = await startTestServer();
+  try {
+    const lowStockInventory = await postForm(app, '/inventory-shopping/inventory', {
+      name: 'Oat milk',
+      unit: 'cartons',
+      onHand: '0',
+      lowStockAt: '1',
+      restockTo: '4',
+    });
+    assert.equal(lowStockInventory.status, 303);
+    const otherInventory = await postForm(app, '/inventory-shopping/inventory', {
+      name: 'Rice',
+      unit: 'bags',
+      onHand: '5',
+      lowStockAt: '1',
+      restockTo: '3',
+    });
+    assert.equal(otherInventory.status, 303);
+    const manualItem = await postForm(app, '/inventory-shopping/items', {
+      name: 'Dish soap',
+      quantity: '1',
+      unit: 'bottles',
+    });
+    assert.equal(manualItem.status, 303);
+
+    const page = await getPage(app, '?inventory_q=%20RICE%20&q=oat&status=needed');
+    const inventorySection = page.split('data-testid="inventory-section">')[1]?.split('</section>')[0] ?? '';
+    const shoppingSection = page.split('data-testid="shopping-list-section">')[1]?.split('</section>')[0] ?? '';
+    assert.match(inventorySection, /name="inventory_q" type="search" value=" RICE "/);
+    assert.match(inventorySection, /<h3>Rice<\/h3>/);
+    assert.doesNotMatch(inventorySection, /<h3>Oat milk<\/h3>/);
+    assert.match(shoppingSection, /name="q" type="search" value="oat"/);
+    assert.match(shoppingSection, /<h3>Oat milk<\/h3>/);
+    assert.doesNotMatch(shoppingSection, /<h3>Dish soap<\/h3>/);
+
+    const swappedQueries = await getPage(app, '?inventory_q=oat&q=dish&status=needed');
+    const swappedInventorySection = swappedQueries.split('data-testid="inventory-section">')[1]?.split('</section>')[0] ?? '';
+    const swappedShoppingSection = swappedQueries.split('data-testid="shopping-list-section">')[1]?.split('</section>')[0] ?? '';
+    assert.match(swappedInventorySection, /<h3>Oat milk<\/h3>/);
+    assert.doesNotMatch(swappedInventorySection, /<h3>Rice<\/h3>/);
+    assert.match(swappedShoppingSection, /<h3>Dish soap<\/h3>/);
+    assert.doesNotMatch(swappedShoppingSection, /<h3>Oat milk<\/h3>/);
+  } finally {
+    await app.close();
+  }
+});
+
 test('manual items can be created, searched, edited, purchased, and removed', async () => {
   const { app } = await startTestServer();
   try {

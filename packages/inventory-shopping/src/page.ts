@@ -8,6 +8,7 @@ import type { ShoppingListFilterStatus } from './service.js';
 export interface InventoryShoppingPageInput {
   readonly workspace: InventoryShoppingWorkspace;
   readonly query: string;
+  readonly inventoryQuery: string;
   readonly status: ShoppingListFilterStatus;
   readonly editItemId?: string;
   readonly notice?: string;
@@ -125,6 +126,15 @@ const renderManualItemForm = (): string => `<form method="post" action="/invento
   <button type="submit">Add to shopping list</button>
 </form>`;
 
+const renderInventorySearch = (query: string): string => `<form method="get" action="/inventory-shopping" class="search-form" role="search" data-testid="inventory-search-form">
+  <label for="inventory-search">Search inventory</label>
+  <div class="search-controls">
+    <input id="inventory-search" name="inventory_q" type="search" value="${escapeHtml(query)}" placeholder="Search item or unit" data-testid="inventory-search">
+    <button type="submit">Search</button>
+    <a class="button button-secondary" href="/inventory-shopping">Clear</a>
+  </div>
+</form>`;
+
 const renderSearch = (query: string, status: ShoppingListFilterStatus): string => `<form method="get" action="/inventory-shopping" class="search-form" role="search" data-testid="shopping-list-search-form">
   <label for="shopping-search">Search shopping list</label>
   <div class="search-controls">
@@ -143,6 +153,7 @@ const renderSearch = (query: string, status: ShoppingListFilterStatus): string =
 export function renderInventoryShoppingPage({
   workspace,
   query,
+  inventoryQuery,
   status,
   editItemId,
   notice,
@@ -157,7 +168,7 @@ export function renderInventoryShoppingPage({
       ? ''
       : `<p class="notice" role="status" data-testid="operation-notice">${escapeHtml(noticeText(notice))}</p>`;
   const inventoryItems = workspace.inventory.length === 0
-    ? '<li class="empty-state" data-testid="inventory-empty">No inventory items yet. Add one to track its stock.</li>'
+    ? `<li class="empty-state" data-testid="inventory-empty">${inventoryQuery.trim().length > 0 ? 'No inventory items match your search.' : 'No inventory items yet. Add one to track its stock.'}</li>`
     : workspace.inventory.map(renderInventoryItem).join('');
   const shoppingItems = workspace.shoppingList.length === 0
     ? `<li class="empty-state" data-testid="shopping-list-empty">${query.length > 0 ? 'No shopping items match your search.' : 'No shopping items match this filter yet.'}</li>`
@@ -188,7 +199,8 @@ export function renderInventoryShoppingPage({
     </header>
     ${notification}
     <section class="section" aria-labelledby="inventory-title" data-testid="inventory-section">
-      <div class="section-header"><div><h2 id="inventory-title">Inventory</h2><p>Items at or below their threshold are added to the shopping list automatically.</p></div><span class="count">${workspace.inventory.length} tracked</span></div>
+      <div class="section-header"><div><h2 id="inventory-title">Inventory</h2><p>Items at or below their threshold are added to the shopping list automatically.</p></div><span class="count">${workspace.inventory.length} ${inventoryQuery.trim().length > 0 ? 'results' : 'tracked'}</span></div>
+      ${renderInventorySearch(inventoryQuery)}
       <div class="two-column">
         <div><ul class="inventory-list">${inventoryItems}</ul></div>
         <div><h3 class="list-heading" style="margin-top:0">Track an item</h3>${renderInventoryForm()}<p class="footer-note">Set a restock target above the low-stock threshold. A purchase raises on-hand stock to that target.</p></div>

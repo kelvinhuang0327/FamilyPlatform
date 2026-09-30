@@ -156,11 +156,13 @@ export function createInventoryShoppingUserSurface(
   const renderPage = (response: http.ServerResponse, url: URL, error?: string): void => {
     const status = validStatus(url.searchParams.get('status'));
     const query = url.searchParams.get('q') ?? '';
+    const inventoryQuery = url.searchParams.get('inventory_q') ?? '';
     const editItemId = url.searchParams.get('edit') ?? undefined;
-    const workspace = service.getWorkspace({ householdId, query, status });
+    const workspace = service.getWorkspace({ householdId, query, inventoryQuery, status });
     writeHtml(response, error === undefined ? 200 : 400, renderInventoryShoppingPage({
       workspace,
       query,
+      inventoryQuery,
       status,
       ...(editItemId === undefined ? {} : { editItemId }),
       ...(url.searchParams.get('notice') === null ? {} : { notice: url.searchParams.get('notice')! }),
@@ -296,6 +298,7 @@ export function createInventoryShoppingUserSurface(
             writeHtml(response, statusCode, renderInventoryShoppingPage({
               workspace: service.getWorkspace({ householdId }),
               query: '',
+              inventoryQuery: '',
               status: 'all',
               error: publicErrorMessage(error),
             }));
