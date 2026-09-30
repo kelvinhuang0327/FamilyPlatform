@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import {
@@ -134,7 +134,9 @@ test('manual items can be created, searched, edited, purchased, and removed', as
 });
 
 test('inventory and shopping changes persist when the local server restarts', async () => {
-  const runtimeDirectory = mkdtempSync(join(process.cwd(), '..', '..', '.runtime', 'inventory-shopping-test-'));
+  const runtimeRoot = join(process.cwd(), '..', '..', '.runtime');
+  mkdirSync(runtimeRoot, { recursive: true });
+  const runtimeDirectory = mkdtempSync(join(runtimeRoot, 'inventory-shopping-test-'));
   const databaseFilePath = join(runtimeDirectory, 'inventory.sqlite');
   let firstApp: StartedInventoryShoppingServer | undefined;
   let secondApp: StartedInventoryShoppingServer | undefined;
