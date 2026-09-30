@@ -1,0 +1,403 @@
+import * as http from 'node:http';
+import { fileURLToPath } from 'node:url';
+import type { Clock } from '@family-platform/domain';
+import { renderInventoryShoppingPage } from './page.js';
+import {
+  InventoryShoppingError,
+  createInventoryShoppingService,
+  type InventoryShoppingService,
+  type ShoppingListFilterStatus,
+} from './service.js';
+import {
+  SqliteInventoryShoppingRepository,
+  type InventoryShoppingRepository,
+} from './repository.js';
+
+export const INVENTORY_SHOPPING_PATH = '/inventory-shopping';
+const MAX_FORM_BODY_BYTES = 16 * 1024;
+const DEFAULT_HOUSEHOLD_ID = 'local-household';
+const DEFAULT_DATABASE_FILE_PATH = fileURLToPath(
+  new URL('../../../.runtime/inventory-shopping/inventory-shopping.sqlite', import.meta.url),
+);
+
+export interface InventoryShoppingServerOptions {
+  readonly householdId?: string;
+  readonly databaseFilePath?: string;
+  readonly repository?: InventoryShoppingRepository;
+  readonly clock?: Clock;
+  readonly idGenerator?: () => string;
+  readonly host?: string;
+  readonly port?: number;
+}
+
+export interface StartedInventoryShoppingServer {
+  readonly server: http.Server;
+  readonly baseUrl: string;
+  close(): Promise<void>;
+}
+
+export type InventoryShoppingUserSurfaceOptions = Omit<InventoryShoppingServerOptions, 'host' | 'port'>;
+
+export interface InventoryShoppingUserSurface {
+  handleRequest(request: http.IncomingMessage, response: http.ServerResponse): Promise<void>;
+  close(): void;
+}
+
+class RequestError extends Error {
+  readonly statusCode: number;
+
+  constructor(statusCode: number, message: string) {
+    super(message);
+    this.name = 'RequestError';
+    this.statusCode = statusCode;
+  }
+}
+
+const writeResponse = (
+  response: http.ServerResponse,
+  statusCode: number,
+  contentType: string,
+  body: string,
+): void => {
+  if (response.headersSent || !response.writable) return;
+  response.statusCode = statusCode;
+  response.sendDate = false;
+  response.setHeader('content-type', contentType);
+  response.setHeader('cache-control', 'no-store');
+  response.setHeader('x-content-type-options', 'nosniff');
+  response.setHeader('referrer-policy', 'no-referrer');
+  response.setHeader('content-security-policy', "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'");
+  response.setHeader('content-length', String(Buffer.byteLength(body, 'utf8')));
+  response.end(body);
+};
+
+const writeHtml = (response: http.ServerResponse, statusCode: number, body: string): void =>
+  writeResponse(response, statusCode, 'text/html; charset=utf-8', body);
+
+const writeJson = (response: http.ServerResponse, statusCode: number, body: unknown): void =>
+  writeResponse(response, statusCode, 'application/json; charset=utf-8', JSON.stringify(body));
+
+const redirect = (response: http.ServerResponse, location: string): void => {
+  if (response.headersSent || !response.writable) return;
+  response.statusCode = 303;
+  response.sendDate = false;
+  response.setHeader('location', location);
+  response.setHeader('cache-control', 'no-store');
+  response.end();
+};
+
+const readForm = (request: http.IncomingMessage): Promise<URLSearchParams> => new Promise((resolve, reject) => {
+  const chunks: Buffer[] = [];
+  let totalBytes = 0;
+  let oversized = false;
+
+  request.on('data', (chunk: Buffer) => {
+    totalBytes += chunk.length;
+    if (totalBytes > MAX_FORM_BODY_BYTES) {
+      oversized = true;
+      chunks.length = 0;
+      return;
+    }
+    if (!oversized) chunks.push(chunk);
+  });
+  request.once('aborted', () => reject(new RequestError(400, 'The request ended before the form was received.')));
+  request.once('error', () => reject(new RequestError(400, 'The form could not be read.')));
+  request.once('end', () => {
+    if (oversized) {
+      reject(new RequestError(413, 'The form is too large.'));
+      return;
+    }
+    const contentType = request.headers['content-type']?.split(';', 1)[0]?.trim().toLowerCase();
+    if (contentType !== 'application/x-www-form-urlencoded') {
+      reject(new RequestError(415, 'Submit this action using a web form.'));
+      return;
+    }
+    resolve(new URLSearchParams(Buffer.concat(chunks).toString('utf8')));
+  });
+});
+
+const textField = (form: URLSearchParams, key: string): string => form.get(key) ?? '';
+
+const numberField = (form: URLSearchParams, key: string): number => {
+  const value = form.get(key);
+  return value === null || value.trim() === '' ? Number.NaN : Number(value);
+};
+
+const validStatus = (value: string | null): ShoppingListFilterStatus =>
+  value === 'needed' || value === 'purchased' ? value : 'all';
+
+const errorStatus = (error: unknown): number => {
+  if (error instanceof RequestError) return error.statusCode;
+  if (error instanceof URIError) return 400;
+  if (error instanceof InventoryShoppingError) {
+    return error.code === 'invalid_input' ? 400 : error.code === 'not_found' ? 404 : 409;
+  }
+  return 500;
+};
+
+const publicErrorMessage = (error: unknown): string => {
+  if (error instanceof RequestError || error instanceof InventoryShoppingError) return error.message;
+  if (error instanceof URIError) return 'That item reference is invalid.';
+  return 'The inventory and shopping list could not be updated. Please try again.';
+};
+
+export function createInventoryShoppingUserSurface(
+  options: InventoryShoppingUserSurfaceOptions = {},
+): InventoryShoppingUserSurface {
+  const householdId = options.householdId ?? DEFAULT_HOUSEHOLD_ID;
+  const repository = options.repository
+    ?? new SqliteInventoryShoppingRepository(options.databaseFilePath ?? DEFAULT_DATABASE_FILE_PATH);
+  const service: InventoryShoppingService = createInventoryShoppingService({
+    repository,
+    ...(options.clock === undefined ? {} : { clock: options.clock }),
+    ...(options.idGenerator === undefined ? {} : { idGenerator: options.idGenerator }),
+  });
+
+  const renderPage = (response: http.ServerResponse, url: URL, error?: string): void => {
+    const status = validStatus(url.searchParams.get('status'));
+    const query = url.searchParams.get('q') ?? '';
+    const editItemId = url.searchParams.get('edit') ?? undefined;
+    const workspace = service.getWorkspace({ householdId, query, status });
+    writeHtml(response, error === undefined ? 200 : 400, renderInventoryShoppingPage({
+      workspace,
+      query,
+      status,
+      ...(editItemId === undefined ? {} : { editItemId }),
+      ...(url.searchParams.get('notice') === null ? {} : { notice: url.searchParams.get('notice')! }),
+      ...(error === undefined ? {} : { error }),
+    }));
+  };
+
+  const handlePost = async (request: http.IncomingMessage, response: http.ServerResponse, url: URL): Promise<void> => {
+    const form = await readForm(request);
+    const { pathname } = url;
+
+    const fetchSite = request.headers['sec-fetch-site'];
+    if (fetchSite === 'cross-site') throw new RequestError(403, 'Cross-site form submissions are not allowed.');
+    const origin = request.headers.origin;
+    const requestHost = request.headers.host;
+    if (origin !== undefined && requestHost !== undefined) {
+      let parsedOrigin: URL;
+      try {
+        parsedOrigin = new URL(origin);
+      } catch {
+        throw new RequestError(403, 'This form origin is not allowed.');
+      }
+      const expectedOrigin = `http://${requestHost}`;
+      if (parsedOrigin.origin !== expectedOrigin) {
+        throw new RequestError(403, 'This form origin is not allowed.');
+      }
+    }
+
+    if (pathname === `${INVENTORY_SHOPPING_PATH}/inventory`) {
+      service.createInventoryItem({
+        householdId,
+        name: textField(form, 'name'),
+        unit: textField(form, 'unit'),
+        onHand: numberField(form, 'onHand'),
+        lowStockAt: numberField(form, 'lowStockAt'),
+        restockTo: numberField(form, 'restockTo'),
+      });
+      redirect(response, `${INVENTORY_SHOPPING_PATH}?notice=inventory-added`);
+      return;
+    }
+
+    if (pathname === `${INVENTORY_SHOPPING_PATH}/items`) {
+      service.createManualShoppingItem({
+        householdId,
+        name: textField(form, 'name'),
+        unit: textField(form, 'unit'),
+        quantity: numberField(form, 'quantity'),
+      });
+      redirect(response, `${INVENTORY_SHOPPING_PATH}?notice=item-added`);
+      return;
+    }
+
+    const inventoryMatch = pathname.match(/^\/inventory-shopping\/inventory\/([^/]+)$/);
+    if (inventoryMatch?.[1] !== undefined) {
+      service.updateInventoryItem({
+        householdId,
+        itemId: decodeURIComponent(inventoryMatch[1]),
+        name: textField(form, 'name'),
+        unit: textField(form, 'unit'),
+        onHand: numberField(form, 'onHand'),
+        lowStockAt: numberField(form, 'lowStockAt'),
+        restockTo: numberField(form, 'restockTo'),
+      });
+      redirect(response, `${INVENTORY_SHOPPING_PATH}?notice=inventory-updated`);
+      return;
+    }
+
+    const itemMatch = pathname.match(/^\/inventory-shopping\/items\/([^/]+)(?:\/(purchase|remove))?$/);
+    if (itemMatch?.[1] !== undefined) {
+      const itemId = decodeURIComponent(itemMatch[1]);
+      const action = itemMatch[2];
+      if (action === 'purchase') {
+        const purchased = service.purchaseShoppingItem({ householdId, itemId });
+        const notice = purchased.source === 'inventory' ? 'item-restocked' : 'item-purchased';
+        redirect(response, `${INVENTORY_SHOPPING_PATH}?notice=${notice}`);
+        return;
+      }
+      if (action === 'remove') {
+        service.removeManualShoppingItem({ householdId, itemId });
+        redirect(response, `${INVENTORY_SHOPPING_PATH}?notice=item-removed`);
+        return;
+      }
+      service.updateManualShoppingItem({
+        householdId,
+        itemId,
+        name: textField(form, 'name'),
+        unit: textField(form, 'unit'),
+        quantity: numberField(form, 'quantity'),
+      });
+      redirect(response, `${INVENTORY_SHOPPING_PATH}?notice=item-updated`);
+      return;
+    }
+
+    throw new RequestError(404, 'That action is not available.');
+  };
+
+  return {
+    async handleRequest(request, response) {
+      let url: URL;
+      try {
+        url = new URL(request.url ?? '/', 'http://127.0.0.1');
+      } catch {
+        writeJson(response, 400, { ok: false, error: 'invalid_request' });
+        return;
+      }
+
+      if (request.method === 'GET' && url.pathname === '/healthz') {
+        writeJson(response, 200, { ok: true });
+        return;
+      }
+      if (request.method === 'GET' && url.pathname === '/') {
+        redirect(response, INVENTORY_SHOPPING_PATH);
+        return;
+      }
+      if (request.method === 'GET' && url.pathname === INVENTORY_SHOPPING_PATH) {
+        try {
+          renderPage(response, url);
+        } catch {
+          writeHtml(response, 500, '<!doctype html><html lang="en"><meta charset="utf-8"><title>Error</title><p>The inventory and shopping list are unavailable.</p></html>');
+        }
+        return;
+      }
+      if (request.method === 'POST') {
+        try {
+          await handlePost(request, response, url);
+        } catch (error) {
+          const statusCode = errorStatus(error);
+          if (statusCode >= 500) {
+            writeHtml(response, 500, '<!doctype html><html lang="en"><meta charset="utf-8"><title>Error</title><p>The inventory and shopping list could not be updated.</p><a href="/inventory-shopping">Return to inventory and shopping</a></html>');
+            return;
+          }
+          try {
+            writeHtml(response, statusCode, renderInventoryShoppingPage({
+              workspace: service.getWorkspace({ householdId }),
+              query: '',
+              status: 'all',
+              error: publicErrorMessage(error),
+            }));
+          } catch {
+            writeHtml(response, 500, '<!doctype html><html lang="en"><meta charset="utf-8"><title>Error</title><p>The inventory and shopping list are unavailable.</p></html>');
+          }
+        }
+        return;
+      }
+      if (request.method !== 'GET' && request.method !== 'POST') {
+        response.setHeader('allow', 'GET, POST');
+        writeJson(response, 405, { ok: false, error: 'method_not_allowed' });
+        return;
+      }
+      writeJson(response, 404, { ok: false, error: 'not_found' });
+    },
+    close: () => repository.close(),
+  };
+}
+
+export function createInventoryShoppingHttpServer(options: InventoryShoppingServerOptions = {}): {
+  readonly server: http.Server;
+  readonly close: () => void;
+} {
+  const surface = createInventoryShoppingUserSurface(options);
+  const server = http.createServer((request, response) => {
+    void surface.handleRequest(request, response);
+  });
+  return {
+    server,
+    close: surface.close,
+  };
+}
+
+export async function startInventoryShoppingServer(
+  options: InventoryShoppingServerOptions = {},
+): Promise<StartedInventoryShoppingServer> {
+  const host = options.host ?? '127.0.0.1';
+  const port = options.port ?? 4174;
+  if (!Number.isInteger(port) || port < 0 || port > 65535) {
+    throw new Error('Expected port to be an integer from 0 to 65535.');
+  }
+  const application = createInventoryShoppingHttpServer(options);
+  try {
+    await new Promise<void>((resolve, reject) => {
+      const onError = (error: Error): void => {
+        application.server.off('listening', onListening);
+        reject(error);
+      };
+      const onListening = (): void => {
+        application.server.off('error', onError);
+        resolve();
+      };
+      application.server.once('error', onError);
+      application.server.once('listening', onListening);
+      application.server.listen(port, host);
+    });
+  } catch (error) {
+    application.close();
+    throw error;
+  }
+
+  const address = application.server.address();
+  if (address === null || typeof address === 'string') {
+    await new Promise<void>(resolve => application.server.close(() => resolve()));
+    application.close();
+    throw new Error('Inventory and shopping server did not expose a TCP address.');
+  }
+
+  return {
+    server: application.server,
+    baseUrl: `http://${host}:${address.port}`,
+    close: async () => {
+      await new Promise<void>((resolve, reject) => {
+        application.server.close(error => error === undefined ? resolve() : reject(error));
+      });
+      application.close();
+    },
+  };
+}
+
+const parsePort = (args: readonly string[]): number => {
+  const portIndex = args.indexOf('--port');
+  const value = portIndex >= 0 ? args[portIndex + 1] : undefined;
+  const port = value === undefined ? 4174 : Number(value);
+  if (!Number.isInteger(port) || port < 0 || port > 65535) {
+    throw new Error('Expected --port to be an integer from 0 to 65535.');
+  }
+  return port;
+};
+
+const main = async (): Promise<void> => {
+  const port = parsePort(process.argv.slice(2));
+  const started = await startInventoryShoppingServer({ port });
+  console.log(`Inventory and Shopping List is available at ${started.baseUrl}${INVENTORY_SHOPPING_PATH}`);
+  const shutdown = (): void => {
+    void started.close().then(() => process.exit(0));
+  };
+  process.once('SIGINT', shutdown);
+  process.once('SIGTERM', shutdown);
+};
+
+if (process.argv[1] !== undefined && import.meta.url === `file://${process.argv[1]}`) {
+  void main();
+}

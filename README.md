@@ -29,3 +29,17 @@ family-platform:v2:<householdId>:<entityType>:<legacyId>
 
 Only stable identifiers and scope appear in the key. Descriptions, account
 numbers, and other source content are excluded.
+
+## Inventory and shopping list
+
+Run the local inventory and shopping workflow with:
+
+```sh
+npm run demo:inventory-shopping
+```
+
+Open `http://127.0.0.1:4174/inventory-shopping`. Inventory at or below its
+low-stock threshold is added to the shopping list automatically. Purchasing
+that entry raises stock to its restock target. Manual shopping items can be
+created, searched, edited, purchased, and removed. The local demo stores data
+in an ignored SQLite file under `.runtime/inventory-shopping/`.

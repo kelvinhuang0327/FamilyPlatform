@@ -61,6 +61,11 @@ import { renderKidsZoneLandingPage, renderStoryPage } from '../kids-zone/story-p
 import { renderMissionPage } from '../mission-flow/mission-page.js';
 import { MISSION_EXPORT_PATH, serveMissionPdfExport } from '../mission-flow/mission-server.js';
 import {
+  createInventoryShoppingUserSurface,
+  INVENTORY_SHOPPING_PATH,
+  type InventoryShoppingUserSurface,
+} from '@family-platform/inventory-shopping';
+import {
   createAccountingUserSurface,
   ACCOUNTING_USER_SURFACE_PATH,
   type AccountingUserSurface,
@@ -93,6 +98,7 @@ const DEFAULT_DEMO_HOUSEKEEPING_AUTHORIZATION_EPOCH = 'authorization-epoch-house
 const DEFAULT_DEMO_ACCOUNTING_HOUSEHOLD_ID = 'household-1';
 const DEFAULT_DEMO_ACCOUNTING_SUBJECT_ID = 'subject-housekeeping-demo';
 const DEFAULT_DEMO_ACCOUNTING_AUTHORIZATION_EPOCH = 'authorization-epoch-housekeeping-demo';
+const DEFAULT_DEMO_INVENTORY_SHOPPING_HOUSEHOLD_ID = 'household-1';
 const DEFAULT_GALLERY_DATABASE_FILE_PATH = path.join(process.cwd(), '.runtime', 'gallery-canonical.sqlite');
 const DEFAULT_GALLERY_OBJECT_ROOT_PATH = path.join(process.cwd(), '.runtime', 'gallery-canonical-objects');
 
@@ -235,6 +241,8 @@ export interface OutcomeLabServerOptions {
   readonly householdInventoryClock?: Clock | undefined;
   readonly householdShoppingListUserSurface?: HouseholdShoppingListUserSurface | undefined;
   readonly householdShoppingListDatabaseFilePath?: string | undefined;
+  readonly inventoryShoppingHouseholdId?: string | undefined;
+  readonly inventoryShoppingDatabaseFilePath?: string | undefined;
   readonly galleryDatabaseFilePath?: string | undefined;
   readonly galleryObjectRootPath?: string | undefined;
   readonly galleryScopeId?: string | undefined;
@@ -261,6 +269,7 @@ export function createOutcomeLabServer(
   let householdInventorySurface: HouseholdInventoryUserSurface | null = null;
   let householdShoppingListSurface: HouseholdShoppingListUserSurface | null = null;
   let gallerySurface: GalleryUserSurface | null = null;
+  let inventoryShoppingSurface: InventoryShoppingUserSurface | null = null;
 
   const createDefaultAccountingUserSurface = (): AccountingUserSurface => {
     const repository = new InMemoryAccountingMigrationRepository();
@@ -371,6 +380,12 @@ export function createOutcomeLabServer(
         objectRootPath: options.galleryObjectRootPath ?? DEFAULT_GALLERY_OBJECT_ROOT_PATH,
         scopeId: options.galleryScopeId,
       });
+      inventoryShoppingSurface = createInventoryShoppingUserSurface({
+        householdId: options.inventoryShoppingHouseholdId ?? DEFAULT_DEMO_INVENTORY_SHOPPING_HOUSEHOLD_ID,
+        ...(options.inventoryShoppingDatabaseFilePath === undefined
+          ? {}
+          : { databaseFilePath: options.inventoryShoppingDatabaseFilePath }),
+      });
 
       const sendHtml = (res: http.ServerResponse, body: string) => {
         res.writeHead(200, {
@@ -390,6 +405,12 @@ export function createOutcomeLabServer(
 
       server = http.createServer((req, res) => {
         const url = new URL(req.url ?? '/', `http://${req.headers.host}`);
+
+        if (url.pathname === INVENTORY_SHOPPING_PATH
+          || url.pathname.startsWith(INVENTORY_SHOPPING_PATH + '/')) {
+          void inventoryShoppingSurface?.handleRequest(req, res);
+          return;
+        }
 
         if (url.pathname === MISSION_EXPORT_PATH) {
           void serveMissionPdfExport(req, res);
@@ -575,6 +596,10 @@ export function createOutcomeLabServer(
       if (gallerySurface) {
         gallerySurface.close();
         gallerySurface = null;
+      }
+      if (inventoryShoppingSurface) {
+        inventoryShoppingSurface.close();
+        inventoryShoppingSurface = null;
       }
     },
   };

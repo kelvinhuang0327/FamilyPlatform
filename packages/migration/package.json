@@ -24,6 +24,7 @@
   },
   "dependencies": {
     "@family-platform/domain": "0.1.0",
+    "@family-platform/inventory-shopping": "0.1.0",
     "jspdf": "3.0.4",
     "jspdf-autotable": "5.0.2",
     "jszip": "3.10.1",
