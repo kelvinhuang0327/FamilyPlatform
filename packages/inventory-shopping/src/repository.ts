@@ -2,8 +2,9 @@ import { mkdirSync } from 'node:fs';
 import { dirname } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import type { PantryInventoryItem, ShoppingListItem } from '@family-platform/domain';
+import { InventoryShoppingError } from './errors.js';
 
-const SCHEMA_VERSION = 1;
+const SCHEMA_VERSION = 2;
 const OPERATION_FAILURE = 'The inventory and shopping list store could not complete the operation.';
 const INCOMPATIBLE_SCHEMA = 'The inventory and shopping list store has an incompatible schema.';
 const MALFORMED_RECORD = 'Stored inventory or shopping list data is malformed.';
@@ -58,10 +59,23 @@ const initializeDatabase = (database: DatabaseSync): void => {
   if (typeof version !== 'number' || !Number.isInteger(version)) {
     throw publicError(INCOMPATIBLE_SCHEMA);
   }
-  if (version !== 0 && version !== SCHEMA_VERSION) {
+  if (version !== 0 && version !== 1 && version !== SCHEMA_VERSION) {
     throw publicError(INCOMPATIBLE_SCHEMA);
   }
-  if (version !== 0) return;
+  if (version === SCHEMA_VERSION) return;
+
+  if (version === 1) {
+    database.exec([
+      'BEGIN IMMEDIATE;',
+      'DROP INDEX IF EXISTS shopping_list_one_open_inventory_item;',
+      'CREATE UNIQUE INDEX IF NOT EXISTS shopping_list_one_open_linked_product',
+      '  ON shopping_list_items (household_id, inventory_item_id)',
+      "  WHERE inventory_item_id IS NOT NULL AND status = 'needed';",
+      'PRAGMA user_version = 2;',
+      'COMMIT;',
+    ].join('\n'));
+    return;
+  }
 
   database.exec([
     'BEGIN IMMEDIATE;',
@@ -84,11 +98,11 @@ const initializeDatabase = (database: DatabaseSync): void => {
     ') STRICT;',
     'CREATE UNIQUE INDEX IF NOT EXISTS shopping_list_items_identity',
     '  ON shopping_list_items (household_id, item_id);',
-    'CREATE UNIQUE INDEX IF NOT EXISTS shopping_list_one_open_inventory_item',
-    "  ON shopping_list_items (household_id, inventory_item_id) WHERE source = 'inventory' AND status = 'needed';",
+    'CREATE UNIQUE INDEX IF NOT EXISTS shopping_list_one_open_linked_product',
+    "  ON shopping_list_items (household_id, inventory_item_id) WHERE inventory_item_id IS NOT NULL AND status = 'needed';",
     'CREATE INDEX IF NOT EXISTS shopping_list_household_status',
     '  ON shopping_list_items (household_id, status, entry_order);',
-    'PRAGMA user_version = 1;',
+    'PRAGMA user_version = 2;',
     'COMMIT;',
   ].join('\n'));
 };
@@ -168,7 +182,7 @@ export class SqliteInventoryShoppingRepository implements InventoryShoppingRepos
           throw publicError(OPERATION_FAILURE);
         }
       }
-      if (error instanceof InventoryShoppingRepositoryError) throw error;
+      if (error instanceof InventoryShoppingRepositoryError || error instanceof InventoryShoppingError) throw error;
       throw publicError(OPERATION_FAILURE);
     }
   }

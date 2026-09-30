@@ -10,6 +10,10 @@ import type {
   InventoryShoppingRepository,
   InventoryShoppingRepositoryTransaction,
 } from './repository.js';
+import { InventoryShoppingError } from './errors.js';
+
+export { InventoryShoppingError } from './errors.js';
+export type { InventoryShoppingErrorCode } from './errors.js';
 
 export interface InventoryItemInput {
   readonly name: string;
@@ -40,6 +44,11 @@ export interface InventoryShoppingService {
   updateInventoryItem(
     input: { readonly householdId: string; readonly itemId: string } & InventoryItemInput,
   ): PantryInventoryItem;
+  selectInventoryProduct(input: {
+    readonly householdId: string;
+    readonly inventoryItemId: string;
+    readonly quantity: number;
+  }): ShoppingListItem;
   createManualShoppingItem(
     input: { readonly householdId: string } & ManualShoppingItemInput,
   ): ShoppingListItem;
@@ -54,18 +63,6 @@ export interface InventoryShoppingService {
     readonly householdId: string;
     readonly itemId: string;
   }): { readonly itemId: string };
-}
-
-export type InventoryShoppingErrorCode = 'invalid_input' | 'not_found' | 'conflict';
-
-export class InventoryShoppingError extends Error {
-  readonly code: InventoryShoppingErrorCode;
-
-  constructor(code: InventoryShoppingErrorCode, message: string) {
-    super(message);
-    this.name = 'InventoryShoppingError';
-    this.code = code;
-  }
 }
 
 export interface InventoryShoppingServiceDependencies {
@@ -83,6 +80,14 @@ const normalizeHouseholdId = (value: string): string => {
 const normalizeItemId = (value: string): string => {
   const normalized = value.trim();
   if (normalized.length === 0) throw new InventoryShoppingError('invalid_input', 'A shopping item is required.');
+  return normalized;
+};
+
+const normalizeInventoryItemId = (value: string): string => {
+  const normalized = value.trim();
+  if (normalized.length === 0) {
+    throw new InventoryShoppingError('invalid_input', 'Choose an inventory product.');
+  }
   return normalized;
 };
 
@@ -145,14 +150,25 @@ export function createInventoryShoppingService({
   ): void => {
     const inventory = transaction.listInventoryItems(householdId);
     const shoppingItems = transaction.listShoppingItems(householdId);
-    const openInventoryItems = new Map(
+    const openLinkedItems = new Map(
       shoppingItems
-        .filter(item => item.source === 'inventory' && item.status === 'needed' && item.inventoryItemId !== undefined)
+        .filter(item => item.status === 'needed' && item.inventoryItemId !== undefined)
         .map(item => [item.inventoryItemId!, item]),
     );
 
     for (const item of inventory) {
-      const existing = openInventoryItems.get(item.itemId);
+      const existing = openLinkedItems.get(item.itemId);
+      if (existing?.source === 'manual') {
+        if (existing.name !== item.name || existing.unit !== item.unit) {
+          transaction.saveShoppingItem({
+            ...existing,
+            name: item.name,
+            unit: item.unit,
+            updatedAt: timestamp,
+          });
+        }
+        continue;
+      }
       if (item.onHand > item.lowStockAt) {
         if (existing !== undefined) transaction.deleteShoppingItem(householdId, existing.itemId);
         continue;
@@ -196,8 +212,12 @@ export function createInventoryShoppingService({
           || item.name.toLocaleLowerCase().includes(shoppingSearch)
           || item.unit.toLocaleLowerCase().includes(shoppingSearch))
       ));
+      const openProductIds = new Set(workspace.shoppingList
+        .filter(item => item.status === 'needed' && item.inventoryItemId !== undefined)
+        .map(item => item.inventoryItemId));
       return {
         inventory: filteredInventory,
+        selectableProducts: filteredInventory.filter(item => !openProductIds.has(item.itemId)),
         shoppingList: filteredItems,
         lowStockCount: workspace.inventory.filter(item => item.onHand <= item.lowStockAt).length,
         neededCount: workspace.shoppingList.filter(item => item.status === 'needed').length,
@@ -240,6 +260,37 @@ export function createInventoryShoppingService({
       });
     },
 
+    selectInventoryProduct({ householdId: householdIdInput, inventoryItemId: inventoryItemIdInput, quantity }) {
+      const householdId = normalizeHouseholdId(householdIdInput);
+      const inventoryItemId = normalizeInventoryItemId(inventoryItemIdInput);
+      assertPositiveQuantity(quantity, 'quantity');
+      return repository.transaction(transaction => {
+        const timestamp = clock.now();
+        synchronizeLowStockItems(transaction, householdId, timestamp);
+        const inventoryItem = transaction.findInventoryItem(householdId, inventoryItemId);
+        if (inventoryItem === undefined) throw notFound();
+        const alreadyRequested = transaction.listShoppingItems(householdId).some(item => (
+          item.status === 'needed' && item.inventoryItemId === inventoryItemId
+        ));
+        if (alreadyRequested) throw conflict('This product is already on the shopping list.');
+
+        const shoppingItem: ShoppingListItem = {
+          householdId,
+          itemId: idGenerator(),
+          name: inventoryItem.name,
+          unit: inventoryItem.unit,
+          quantity,
+          source: 'manual',
+          inventoryItemId: inventoryItem.itemId,
+          status: 'needed',
+          createdAt: timestamp,
+          updatedAt: timestamp,
+        };
+        transaction.saveShoppingItem(shoppingItem);
+        return shoppingItem;
+      });
+    },
+
     createManualShoppingItem(input) {
       const householdId = normalizeHouseholdId(input.householdId);
       const values = validateManualItemInput(input);
@@ -272,6 +323,10 @@ export function createInventoryShoppingService({
         if (existing.status !== 'needed') {
           throw conflict('Purchased items cannot be edited.');
         }
+        if (existing.inventoryItemId !== undefined
+          && (values.name !== existing.name || values.unit !== existing.unit)) {
+          throw conflict('Selected product name and unit cannot be changed here.');
+        }
         const updated: ShoppingListItem = {
           ...existing,
           ...values,
@@ -303,6 +358,16 @@ export function createInventoryShoppingService({
           transaction.saveInventoryItem({
             ...inventoryItem,
             onHand: inventoryItem.onHand + quantity,
+            updatedAt: timestamp,
+          });
+        } else if (item.inventoryItemId !== undefined) {
+          const inventoryItem = transaction.findInventoryItem(householdId, item.inventoryItemId);
+          if (inventoryItem === undefined) throw notFound();
+          const onHand = inventoryItem.onHand + item.quantity;
+          if (!Number.isFinite(onHand)) throw conflict('That purchase quantity is too large to add to inventory.');
+          transaction.saveInventoryItem({
+            ...inventoryItem,
+            onHand,
             updatedAt: timestamp,
           });
         }

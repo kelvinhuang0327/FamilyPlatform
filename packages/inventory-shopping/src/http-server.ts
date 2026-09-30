@@ -215,6 +215,16 @@ export function createInventoryShoppingUserSurface(
       return;
     }
 
+    if (pathname === `${INVENTORY_SHOPPING_PATH}/items/from-inventory`) {
+      service.selectInventoryProduct({
+        householdId,
+        inventoryItemId: textField(form, 'inventoryItemId'),
+        quantity: numberField(form, 'quantity'),
+      });
+      redirect(response, `${INVENTORY_SHOPPING_PATH}?notice=product-added`);
+      return;
+    }
+
     const inventoryMatch = pathname.match(/^\/inventory-shopping\/inventory\/([^/]+)$/);
     if (inventoryMatch?.[1] !== undefined) {
       service.updateInventoryItem({
@@ -236,7 +246,9 @@ export function createInventoryShoppingUserSurface(
       const action = itemMatch[2];
       if (action === 'purchase') {
         const purchased = service.purchaseShoppingItem({ householdId, itemId });
-        const notice = purchased.source === 'inventory' ? 'item-restocked' : 'item-purchased';
+        const notice = purchased.source === 'inventory'
+          ? 'item-restocked'
+          : purchased.inventoryItemId === undefined ? 'item-purchased' : 'product-purchased';
         redirect(response, `${INVENTORY_SHOPPING_PATH}?notice=${notice}`);
         return;
       }

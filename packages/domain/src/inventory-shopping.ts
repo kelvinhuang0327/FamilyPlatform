@@ -20,6 +20,7 @@ export interface ShoppingListItem {
   readonly unit: string;
   readonly quantity: number;
   readonly source: ShoppingListSource;
+  /** Links low-stock requests and user-selected inventory products to their tracked product. */
   readonly inventoryItemId?: string;
   readonly status: ShoppingListStatus;
   readonly createdAt: number;
@@ -29,6 +30,7 @@ export interface ShoppingListItem {
 
 export interface InventoryShoppingWorkspace {
   readonly inventory: readonly PantryInventoryItem[];
+  readonly selectableProducts: readonly PantryInventoryItem[];
   readonly shoppingList: readonly ShoppingListItem[];
   readonly lowStockCount: number;
   readonly neededCount: number;

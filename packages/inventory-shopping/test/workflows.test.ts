@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { mkdirSync, mkdtempSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 import { test } from 'node:test';
 import {
   startInventoryShoppingServer,
@@ -90,6 +91,245 @@ test('low-stock inventory appears in search and purchase restocks to its target'
   } finally {
     await app.close();
   }
+});
+
+test('a selected inventory product joins the list and purchase adds the requested quantity to stock', async () => {
+  const { app } = await startTestServer();
+  try {
+    const added = await postForm(app, '/inventory-shopping/inventory', {
+      name: 'Rice',
+      unit: 'bags',
+      onHand: '5',
+      lowStockAt: '1',
+      restockTo: '4',
+    });
+    assert.equal(added.status, 303);
+
+    const initialPage = await getPage(app);
+    const selectionForm = getSearchForm(initialPage, 'product-selection-form');
+    assert.ok(selectionForm.includes('name="inventoryItemId"'));
+    assert.ok(selectionForm.includes('<option value="test-item-1">Rice'));
+
+    const selected = await postForm(app, '/inventory-shopping/items/from-inventory', {
+      inventoryItemId: 'test-item-1',
+      quantity: '2',
+    });
+    assert.equal(selected.status, 303);
+    assert.equal(selected.headers.get('location'), '/inventory-shopping?notice=product-added');
+
+    const renamed = await postForm(app, '/inventory-shopping/inventory/test-item-1', {
+      name: 'Long grain rice',
+      unit: 'sacks',
+      onHand: '5',
+      lowStockAt: '1',
+      restockTo: '4',
+    });
+    assert.equal(renamed.status, 303);
+
+    const neededPage = await getPage(app, '?q=rice&status=needed');
+    assert.match(neededPage, /Selected inventory product/);
+    assert.match(neededPage, /Long grain rice/);
+    assert.match(neededPage, /2 sacks/);
+    assert.match(neededPage, /Purchase &amp; update stock/);
+    const shoppingItemId = neededPage.match(/data-shopping-id="([^"]+)"/)?.[1];
+    assert.equal(shoppingItemId, 'test-item-2');
+
+    const purchased = await postForm(app, `/inventory-shopping/items/${shoppingItemId}/purchase`, {});
+    assert.equal(purchased.status, 303);
+    assert.equal(purchased.headers.get('location'), '/inventory-shopping?notice=product-purchased');
+
+    const purchasedPage = await getPage(app, '?q=rice&status=purchased');
+    assert.match(purchasedPage, /Purchased/);
+    assert.match(purchasedPage, /data-testid="inventory-on-hand">7 sacks/);
+    const reorderForm = getSearchForm(purchasedPage, 'product-selection-form');
+    assert.ok(reorderForm.includes('<option value="test-item-1">Long grain rice'));
+  } finally {
+    await app.close();
+  }
+});
+
+test('product selection excludes open requests and does not duplicate a selected request when stock drops', async () => {
+  const { app } = await startTestServer();
+  try {
+    const lowStockProduct = await postForm(app, '/inventory-shopping/inventory', {
+      name: 'Oat milk',
+      unit: 'cartons',
+      onHand: '0',
+      lowStockAt: '1',
+      restockTo: '4',
+    });
+    assert.equal(lowStockProduct.status, 303);
+    const stockedProduct = await postForm(app, '/inventory-shopping/inventory', {
+      name: 'Rice',
+      unit: 'bags',
+      onHand: '5',
+      lowStockAt: '1',
+      restockTo: '4',
+    });
+    assert.equal(stockedProduct.status, 303);
+
+    const initialPage = await getPage(app);
+    const selectionForm = getSearchForm(initialPage, 'product-selection-form');
+    assert.ok(selectionForm.includes('<option value="test-item-3">Rice'));
+    assert.ok(!selectionForm.includes('value="test-item-1"'));
+
+    const lowStockSelection = await postForm(app, '/inventory-shopping/items/from-inventory', {
+      inventoryItemId: 'test-item-1',
+      quantity: '1',
+    });
+    assert.equal(lowStockSelection.status, 409);
+
+    const selected = await postForm(app, '/inventory-shopping/items/from-inventory', {
+      inventoryItemId: 'test-item-3',
+      quantity: '2',
+    });
+    assert.equal(selected.status, 303);
+
+    const stockDropped = await postForm(app, '/inventory-shopping/inventory/test-item-3', {
+      name: 'Rice',
+      unit: 'bags',
+      onHand: '0',
+      lowStockAt: '1',
+      restockTo: '4',
+    });
+    assert.equal(stockDropped.status, 303);
+
+    const neededPage = await getPage(app, '?status=needed');
+    assert.equal((neededPage.match(/data-testid="shopping-item"/g) ?? []).length, 2);
+    assert.equal((neededPage.match(/Selected inventory product/g) ?? []).length, 1);
+    assert.equal((neededPage.match(/From low-stock inventory/g) ?? []).length, 1);
+
+    const duplicateSelection = await postForm(app, '/inventory-shopping/items/from-inventory', {
+      inventoryItemId: 'test-item-3',
+      quantity: '1',
+    });
+    assert.equal(duplicateSelection.status, 409);
+    const afterDuplicate = await getPage(app, '?status=needed');
+    assert.equal((afterDuplicate.match(/data-testid="shopping-item"/g) ?? []).length, 2);
+  } finally {
+    await app.close();
+  }
+});
+
+test('product selection validates quantity and household-scoped inventory identity', async () => {
+  const { app } = await startTestServer();
+  try {
+    const product = await postForm(app, '/inventory-shopping/inventory', {
+      name: 'Tea',
+      unit: 'boxes',
+      onHand: '3',
+      lowStockAt: '1',
+      restockTo: '4',
+    });
+    assert.equal(product.status, 303);
+
+    const invalidQuantity = await postForm(app, '/inventory-shopping/items/from-inventory', {
+      inventoryItemId: 'test-item-1',
+      quantity: '0',
+    });
+    assert.equal(invalidQuantity.status, 400);
+
+    const otherHouseholdProduct = await postForm(app, '/inventory-shopping/items/from-inventory', {
+      inventoryItemId: 'not-in-test-household',
+      quantity: '1',
+    });
+    assert.equal(otherHouseholdProduct.status, 404);
+  } finally {
+    await app.close();
+  }
+});
+
+test('household isolation rejects a real foreign product and request without database writes', async (t) => {
+  const runtimeRoot = join(process.cwd(), '..', '..', '.runtime');
+  mkdirSync(runtimeRoot, { recursive: true });
+  const runtimeDirectory = mkdtempSync(join(runtimeRoot, 'inventory-shopping-household-isolation-'));
+  t.after(() => rmSync(runtimeDirectory, { recursive: true, force: true }));
+  const databaseFilePath = join(runtimeDirectory, 'inventory.sqlite');
+  const repository = new SqliteInventoryShoppingRepository(databaseFilePath);
+  const householdAItem = {
+    householdId: 'household-A',
+    itemId: 'a-rice',
+    name: 'Household A rice',
+    unit: 'bags',
+    onHand: 5,
+    lowStockAt: 1,
+    restockTo: 4,
+    createdAt: 1,
+    updatedAt: 1,
+  };
+  const householdBItem = {
+    householdId: 'household-B',
+    itemId: 'b-rice',
+    name: 'Household B rice',
+    unit: 'bags',
+    onHand: 5,
+    lowStockAt: 1,
+    restockTo: 4,
+    createdAt: 1,
+    updatedAt: 1,
+  };
+  const householdBRequest = {
+    householdId: 'household-B',
+    itemId: 'b-request',
+    name: 'Household B rice',
+    unit: 'bags',
+    quantity: 2,
+    source: 'manual' as const,
+    inventoryItemId: 'b-rice',
+    status: 'needed' as const,
+    createdAt: 2,
+    updatedAt: 2,
+  };
+  repository.transaction(transaction => {
+    transaction.saveInventoryItem(householdAItem);
+    transaction.saveInventoryItem(householdBItem);
+    transaction.saveShoppingItem(householdBRequest);
+  });
+  repository.close();
+
+  const readDatabaseRows = () => {
+    const database = new DatabaseSync(databaseFilePath, { readOnly: true });
+    try {
+      return {
+        inventory: database.prepare([
+          'SELECT household_id, item_id, payload FROM pantry_inventory_items',
+          'ORDER BY household_id, item_id',
+        ].join(' ')).all(),
+        shopping: database.prepare([
+          'SELECT household_id, item_id, source, inventory_item_id, status, payload FROM shopping_list_items',
+          'ORDER BY household_id, item_id',
+        ].join(' ')).all(),
+      };
+    } finally {
+      database.close();
+    }
+  };
+  const before = readDatabaseRows();
+  const app = await startInventoryShoppingServer({
+    householdId: 'household-A',
+    repository: new SqliteInventoryShoppingRepository(databaseFilePath),
+    clock: { now: () => 10 },
+    idGenerator: () => 'unexpected-request',
+    port: 0,
+  });
+  try {
+    const page = await getPage(app);
+    assert.match(page, /Household A rice/);
+    assert.doesNotMatch(page, /Household B rice|b-rice|b-request/);
+
+    const deniedSelection = await postForm(app, '/inventory-shopping/items/from-inventory', {
+      inventoryItemId: 'b-rice',
+      quantity: '1',
+    });
+    assert.equal(deniedSelection.status, 404);
+
+    const deniedPurchase = await postForm(app, '/inventory-shopping/items/b-request/purchase', {});
+    assert.equal(deniedPurchase.status, 404);
+  } finally {
+    await app.close();
+  }
+
+  assert.deepEqual(readDatabaseRows(), before);
 });
 
 test('inventory_q filters inventory independently from the shopping query and status', async () => {
@@ -299,6 +539,148 @@ test('inventory and shopping changes persist when the local server restarts', as
   } finally {
     if (firstApp !== undefined) await firstApp.close();
     if (secondApp !== undefined) await secondApp.close();
+    rmSync(runtimeDirectory, { recursive: true, force: true });
+  }
+});
+
+test('schema v1 migrates stored inventory and shopping requests to linked-product uniqueness', async () => {
+  const runtimeRoot = join(process.cwd(), '..', '..', '.runtime');
+  mkdirSync(runtimeRoot, { recursive: true });
+  const runtimeDirectory = mkdtempSync(join(runtimeRoot, 'inventory-shopping-v1-migration-'));
+  const databaseFilePath = join(runtimeDirectory, 'inventory.sqlite');
+  let app: StartedInventoryShoppingServer | undefined;
+  try {
+    const legacy = new DatabaseSync(databaseFilePath);
+    legacy.exec([
+      'CREATE TABLE pantry_inventory_items (',
+      '  entry_order INTEGER PRIMARY KEY, household_id TEXT NOT NULL, item_id TEXT NOT NULL, payload TEXT NOT NULL',
+      ') STRICT;',
+      'CREATE UNIQUE INDEX pantry_inventory_items_identity ON pantry_inventory_items (household_id, item_id);',
+      'CREATE TABLE shopping_list_items (',
+      "  entry_order INTEGER PRIMARY KEY, household_id TEXT NOT NULL, item_id TEXT NOT NULL, source TEXT NOT NULL CHECK (source IN ('inventory', 'manual')), inventory_item_id TEXT, status TEXT NOT NULL CHECK (status IN ('needed', 'purchased')), payload TEXT NOT NULL",
+      ') STRICT;',
+      'CREATE UNIQUE INDEX shopping_list_items_identity ON shopping_list_items (household_id, item_id);',
+      'CREATE UNIQUE INDEX shopping_list_one_open_inventory_item ON shopping_list_items (household_id, inventory_item_id) WHERE source = \'inventory\' AND status = \'needed\';',
+      'CREATE INDEX shopping_list_household_status ON shopping_list_items (household_id, status, entry_order);',
+      'PRAGMA user_version = 1;',
+    ].join('\n'));
+    const inventoryItem = {
+      householdId: 'test-household',
+      itemId: 'legacy-rice',
+      name: 'Rice',
+      unit: 'bags',
+      onHand: 0,
+      lowStockAt: 1,
+      restockTo: 4,
+      createdAt: 1,
+      updatedAt: 1,
+    };
+    const shoppingItem = {
+      householdId: 'test-household',
+      itemId: 'legacy-rice-request',
+      name: 'Rice',
+      unit: 'bags',
+      quantity: 4,
+      source: 'inventory',
+      inventoryItemId: 'legacy-rice',
+      status: 'needed',
+      createdAt: 2,
+      updatedAt: 2,
+    };
+    legacy.prepare('INSERT INTO pantry_inventory_items (household_id, item_id, payload) VALUES (?, ?, ?)')
+      .run(inventoryItem.householdId, inventoryItem.itemId, JSON.stringify(inventoryItem));
+    legacy.prepare('INSERT INTO shopping_list_items (household_id, item_id, source, inventory_item_id, status, payload) VALUES (?, ?, ?, ?, ?, ?)')
+      .run(shoppingItem.householdId, shoppingItem.itemId, shoppingItem.source, shoppingItem.inventoryItemId, shoppingItem.status, JSON.stringify(shoppingItem));
+    legacy.close();
+
+    app = (await startTestServer(databaseFilePath)).app;
+
+    const migratedAtStartup = new DatabaseSync(databaseFilePath, { readOnly: true });
+    try {
+      const version = migratedAtStartup.prepare('PRAGMA user_version').get() as { user_version: number };
+      assert.equal(version.user_version, 2);
+      const inventoryRows = migratedAtStartup.prepare(
+        'SELECT household_id, item_id, payload FROM pantry_inventory_items ORDER BY entry_order',
+      ).all() as Array<{ household_id: string; item_id: string; payload: string }>;
+      assert.deepEqual(
+        inventoryRows.map(row => [row.household_id, row.item_id, row.payload]),
+        [['test-household', 'legacy-rice', JSON.stringify(inventoryItem)]],
+      );
+      const shoppingRows = migratedAtStartup.prepare(
+        'SELECT household_id, item_id, source, inventory_item_id, status, payload FROM shopping_list_items ORDER BY entry_order',
+      ).all() as Array<{
+        household_id: string;
+        item_id: string;
+        source: string;
+        inventory_item_id: string;
+        status: string;
+        payload: string;
+      }>;
+      assert.deepEqual(
+        shoppingRows.map(row => [
+          row.household_id,
+          row.item_id,
+          row.source,
+          row.inventory_item_id,
+          row.status,
+          row.payload,
+        ]),
+        [[
+          'test-household',
+          'legacy-rice-request',
+          'inventory',
+          'legacy-rice',
+          'needed',
+          JSON.stringify(shoppingItem),
+        ]],
+      );
+      const indexes = migratedAtStartup.prepare('PRAGMA index_list(shopping_list_items)').all() as Array<{ name: string }>;
+      assert.ok(indexes.some(index => index.name === 'shopping_list_one_open_linked_product'));
+      assert.ok(!indexes.some(index => index.name === 'shopping_list_one_open_inventory_item'));
+    } finally {
+      migratedAtStartup.close();
+    }
+
+    const page = await getPage(app, '?status=needed');
+    assert.match(page, /Rice/);
+    assert.match(page, /4 bags/);
+    assert.match(page, /From low-stock inventory/);
+    assert.match(page, /data-testid="product-selection-empty"/);
+    assert.doesNotMatch(page, /value="legacy-rice"/);
+    await app.close();
+    app = (await startTestServer(databaseFilePath)).app;
+    const restoredPage = await getPage(app, '?status=needed');
+    assert.match(restoredPage, /Rice/);
+    assert.match(restoredPage, /4 bags/);
+    assert.match(restoredPage, /From low-stock inventory/);
+    await app.close();
+    app = undefined;
+
+    const durable = new DatabaseSync(databaseFilePath, { readOnly: true });
+    try {
+      const version = durable.prepare('PRAGMA user_version').get() as { user_version: number };
+      assert.equal(version.user_version, 2);
+      const inventoryRows = durable.prepare(
+        'SELECT payload FROM pantry_inventory_items WHERE household_id = ? AND item_id = ?',
+      ).all('test-household', 'legacy-rice') as Array<{ payload: string }>;
+      assert.equal(inventoryRows.length, 1);
+      assert.equal(JSON.parse(inventoryRows[0]!.payload).onHand, 0);
+      const shoppingRows = durable.prepare(
+        'SELECT payload FROM shopping_list_items WHERE household_id = ? AND item_id = ?',
+      ).all('test-household', 'legacy-rice-request') as Array<{ payload: string }>;
+      assert.equal(shoppingRows.length, 1);
+      const durableRequest = JSON.parse(shoppingRows[0]!.payload) as typeof shoppingItem;
+      assert.equal(durableRequest.quantity, 4);
+      assert.equal(durableRequest.inventoryItemId, 'legacy-rice');
+      assert.equal(durableRequest.status, 'needed');
+      const indexes = durable.prepare('PRAGMA index_list(shopping_list_items)').all() as Array<{ name: string }>;
+      assert.ok(indexes.some(index => index.name === 'shopping_list_one_open_linked_product'));
+      assert.ok(!indexes.some(index => index.name === 'shopping_list_one_open_inventory_item'));
+    } finally {
+      durable.close();
+    }
+  } finally {
+    if (app !== undefined) await app.close();
     rmSync(runtimeDirectory, { recursive: true, force: true });
   }
 });
