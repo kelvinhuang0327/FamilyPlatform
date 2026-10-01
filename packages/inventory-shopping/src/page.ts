@@ -68,15 +68,26 @@ const renderInventoryItem = (item: PantryInventoryItem): string => {
   </li>`;
 };
 
-const renderManualEditor = (item: ShoppingListItem): string => `
-  <form method="post" action="/inventory-shopping/items/${encodeURIComponent(item.itemId)}" class="edit-form" data-testid="shopping-item-edit-form">
+const renderManualEditor = (
+  item: ShoppingListItem,
+  query: string,
+  status: ShoppingListFilterStatus,
+  inventoryQuery: string,
+): string => `
+  <form method="post" action="/inventory-shopping/items/${encodeURIComponent(item.itemId)}${renderQueryString({ q: query, status, inventory_q: inventoryQuery })}" class="edit-form" data-testid="shopping-item-edit-form">
     <label>Item name<input name="name" maxlength="100" required ${item.inventoryItemId === undefined ? '' : 'readonly'} value="${escapeHtml(item.name)}"></label>
     <label>Quantity<input name="quantity" type="number" min="0.001" step="any" required value="${formatQuantity(item.quantity)}"></label>
     <label>Unit<input name="unit" maxlength="24" required ${item.inventoryItemId === undefined ? '' : 'readonly'} value="${escapeHtml(item.unit)}"></label>
-    <div class="actions"><button type="submit">Save changes</button><a class="button button-secondary" href="/inventory-shopping">Cancel</a></div>
+    <div class="actions"><button type="submit">Save changes</button><a class="button button-secondary" href="/inventory-shopping${renderQueryString({ q: query, status, inventory_q: inventoryQuery })}">Cancel</a></div>
   </form>`;
 
-const renderShoppingItem = (item: ShoppingListItem, editItemId?: string): string => {
+const renderShoppingItem = (
+  item: ShoppingListItem,
+  editItemId: string | undefined,
+  query: string,
+  status: ShoppingListFilterStatus,
+  inventoryQuery: string,
+): string => {
   const isEditing = item.itemId === editItemId && item.source === 'manual' && item.status === 'needed';
   const origin = item.source === 'inventory'
     ? 'From low-stock inventory'
@@ -90,7 +101,7 @@ const renderShoppingItem = (item: ShoppingListItem, editItemId?: string): string
       ? `<form method="post" action="/inventory-shopping/items/${encodeURIComponent(item.itemId)}/purchase">
           <button type="submit" data-testid="purchase-and-restock">Purchase &amp; restock</button>
         </form>`
-      : `<a class="button button-secondary" href="/inventory-shopping?edit=${encodeURIComponent(item.itemId)}" data-testid="edit-shopping-item">Edit</a>
+      : `<a class="button button-secondary" href="/inventory-shopping${renderQueryString({ q: query, status, inventory_q: inventoryQuery, edit: item.itemId })}" data-testid="edit-shopping-item">Edit</a>
          <form method="post" action="/inventory-shopping/items/${encodeURIComponent(item.itemId)}/purchase">
            <button type="submit" data-testid="${item.inventoryItemId === undefined ? 'purchase-shopping-item' : 'purchase-and-update-stock'}">${item.inventoryItemId === undefined ? 'Purchase' : 'Purchase &amp; update stock'}</button>
          </form>
@@ -111,7 +122,7 @@ const renderShoppingItem = (item: ShoppingListItem, editItemId?: string): string
       </div>
       <p class="item-meta"><strong>${formatQuantity(item.quantity)} ${escapeHtml(item.unit)}</strong> · ${origin}</p>
       ${purchasedAt}
-      ${isEditing ? renderManualEditor(item) : ''}
+      ${isEditing ? renderManualEditor(item, query, status, inventoryQuery) : ''}
     </div>
     ${isEditing ? '' : `<div class="actions">${actions}</div>`}
   </li>`;
@@ -201,7 +212,7 @@ export function renderInventoryShoppingPage({
     : workspace.inventory.map(renderInventoryItem).join('');
   const shoppingItems = workspace.shoppingList.length === 0
     ? `<li class="empty-state" data-testid="shopping-list-empty">${query.length > 0 ? 'No shopping items match your search.' : 'No shopping items match this filter yet.'}</li>`
-    : workspace.shoppingList.map(item => renderShoppingItem(item, editItemId)).join('');
+    : workspace.shoppingList.map(item => renderShoppingItem(item, editItemId, query, status, inventoryQuery)).join('');
 
   return `<!doctype html>
 <html lang="en">

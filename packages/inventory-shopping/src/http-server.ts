@@ -264,7 +264,13 @@ export function createInventoryShoppingUserSurface(
         unit: textField(form, 'unit'),
         quantity: numberField(form, 'quantity'),
       });
-      redirect(response, `${INVENTORY_SHOPPING_PATH}?notice=item-updated`);
+      const redirectParameters = new URLSearchParams();
+      for (const key of ['q', 'status', 'inventory_q'] as const) {
+        const value = url.searchParams.get(key);
+        if (value !== null) redirectParameters.set(key, value);
+      }
+      redirectParameters.set('notice', 'item-updated');
+      redirect(response, `${INVENTORY_SHOPPING_PATH}?${redirectParameters.toString()}`);
       return;
     }
 

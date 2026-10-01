@@ -463,28 +463,72 @@ test('manual items can be created, searched, edited, purchased, and removed', as
     });
     assert.equal(created.status, 303);
 
-    const found = await getPage(app, '?q=dish&status=needed');
+    const found = await getPage(app, '?q=dish&status=needed&inventory_q=rice');
     assert.match(found, /Dish soap/);
     assert.match(found, /Manual item/);
     assert.match(found, /Edit/);
     const itemId = found.match(/data-shopping-id="([^"]+)"/)?.[1];
     assert.equal(itemId, 'test-item-1');
 
-    const editPage = await getPage(app, `?q=dish&status=needed&edit=${itemId}`);
+    const editHref = found.match(/<a\b[^>]*href="([^"]+)"[^>]*data-testid="edit-shopping-item"/)?.[1];
+    assert.ok(editHref, 'expected Edit link');
+    const editUrl = new URL(editHref.replaceAll('&amp;', '&'), app.baseUrl);
+    assert.equal(editUrl.pathname, '/inventory-shopping');
+    assert.equal(editUrl.searchParams.get('q'), 'dish');
+    assert.equal(editUrl.searchParams.get('status'), 'needed');
+    assert.equal(editUrl.searchParams.get('inventory_q'), 'rice');
+    assert.equal(editUrl.searchParams.get('edit'), itemId);
+
+    const editPage = await getPage(app, editUrl.search);
     assert.match(editPage, /shopping-item-edit-form/);
-    const updated = await postForm(app, `/inventory-shopping/items/${itemId}`, {
-      name: 'Unscented dish soap',
+    const editForm = editPage.match(/<form\b[^>]*data-testid="shopping-item-edit-form"[^>]*>[\s\S]*?<\/form>/)?.[0];
+    assert.ok(editForm, 'expected manual item edit form');
+    const cancelHref = editForm.match(/<a\b[^>]*href="([^"]+)"[^>]*>Cancel<\/a>/)?.[1];
+    assert.ok(cancelHref, 'expected Cancel link');
+    const cancelUrl = new URL(cancelHref.replaceAll('&amp;', '&'), app.baseUrl);
+    assert.equal(cancelUrl.searchParams.get('q'), 'dish');
+    assert.equal(cancelUrl.searchParams.get('status'), 'needed');
+    assert.equal(cancelUrl.searchParams.get('inventory_q'), 'rice');
+    assert.equal(cancelUrl.searchParams.has('edit'), false);
+    const canceledPage = await getPage(app, cancelUrl.search);
+    assert.doesNotMatch(canceledPage, /shopping-item-edit-form/);
+    assert.match(getSearchForm(canceledPage, 'inventory-search-form'), /name="inventory_q" type="search" value="rice"/);
+    const canceledShoppingSearch = getSearchForm(canceledPage, 'shopping-list-search-form');
+    assert.match(canceledShoppingSearch, /name="q" type="search" value="dish"/);
+    assert.match(canceledShoppingSearch, /<option value="needed" selected>/);
+
+    const editAction = editForm.match(/\baction="([^"]+)"/)?.[1];
+    assert.ok(editAction, 'expected edit form action');
+    const editActionUrl = new URL(editAction.replaceAll('&amp;', '&'), app.baseUrl);
+    assert.equal(editActionUrl.searchParams.get('q'), 'dish');
+    assert.equal(editActionUrl.searchParams.get('status'), 'needed');
+    assert.equal(editActionUrl.searchParams.get('inventory_q'), 'rice');
+    const updated = await postForm(app, `${editActionUrl.pathname}${editActionUrl.search}`, {
+      name: 'Dish soap',
       quantity: '2',
       unit: 'bottles',
     });
     assert.equal(updated.status, 303);
+    const updatedUrl = new URL(updated.headers.get('location') ?? '', app.baseUrl);
+    assert.equal(updatedUrl.pathname, '/inventory-shopping');
+    assert.equal(updatedUrl.searchParams.get('q'), 'dish');
+    assert.equal(updatedUrl.searchParams.get('status'), 'needed');
+    assert.equal(updatedUrl.searchParams.get('inventory_q'), 'rice');
+    assert.equal(updatedUrl.searchParams.get('notice'), 'item-updated');
 
-    const searchedAfterEdit = await getPage(app, '?q=unscented&status=needed');
-    assert.match(searchedAfterEdit, /Unscented dish soap/);
-    assert.match(searchedAfterEdit, /2 bottles/);
+    const searchedAfterEdit = await getPage(app, updatedUrl.search);
+    assert.match(searchedAfterEdit, /Shopping item updated\./);
+    assert.match(getSearchForm(searchedAfterEdit, 'inventory-search-form'), /name="inventory_q" type="search" value="rice"/);
+    const shoppingSearch = getSearchForm(searchedAfterEdit, 'shopping-list-search-form');
+    assert.match(shoppingSearch, /name="q" type="search" value="dish"/);
+    assert.match(shoppingSearch, /<option value="needed" selected>/);
+    const updatedShoppingSection = searchedAfterEdit.split('data-testid="shopping-list-section">')[1]?.split('</section>')[0] ?? '';
+    assert.match(updatedShoppingSection, new RegExp(`data-shopping-id="${itemId}"`));
+    assert.match(updatedShoppingSection, /<h3>Dish soap<\/h3>/);
+    assert.match(updatedShoppingSection, /2 bottles/);
     const purchased = await postForm(app, `/inventory-shopping/items/${itemId}/purchase`, {});
     assert.equal(purchased.status, 303);
-    const purchasedPage = await getPage(app, '?q=unscented&status=purchased');
+    const purchasedPage = await getPage(app, '?q=dish&status=purchased');
     assert.match(purchasedPage, /Purchased/);
 
     const second = await postForm(app, '/inventory-shopping/items', {
