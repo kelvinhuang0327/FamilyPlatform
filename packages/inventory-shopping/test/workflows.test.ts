@@ -380,6 +380,77 @@ test('inventory_q filters inventory independently from the shopping query and st
   }
 });
 
+test('inventory edits preserve both section filters after saves and validation errors', async () => {
+  const { app } = await startTestServer();
+  try {
+    const inventoryItem = await postForm(app, '/inventory-shopping/inventory', {
+      name: 'Rice',
+      unit: 'bags',
+      onHand: '5',
+      lowStockAt: '1',
+      restockTo: '3',
+    });
+    assert.equal(inventoryItem.status, 303);
+    const shoppingItem = await postForm(app, '/inventory-shopping/items', {
+      name: 'Tea',
+      quantity: '1',
+      unit: 'boxes',
+    });
+    assert.equal(shoppingItem.status, 303);
+
+    const filters = new URLSearchParams({ q: 'tea', status: 'needed', inventory_q: ' rice ' });
+    const page = await getPage(app, `?${filters}`);
+    const inventorySection = page.split('data-testid="inventory-section">')[1]?.split('</section>')[0] ?? '';
+    const editAction = inventorySection.match(/<form method="post" action="([^"]+)" class="compact-form">/)?.[1];
+    assert.ok(editAction, 'expected inventory editor form');
+
+    const editUrl = new URL(editAction.replaceAll('&amp;', '&'), app.baseUrl);
+    assert.equal(editUrl.searchParams.get('q'), 'tea');
+    assert.equal(editUrl.searchParams.get('status'), 'needed');
+    assert.equal(editUrl.searchParams.get('inventory_q'), ' rice ');
+
+    const updated = await postForm(app, `${editUrl.pathname}${editUrl.search}`, {
+      name: 'Rice',
+      unit: 'bags',
+      onHand: '4',
+      lowStockAt: '1',
+      restockTo: '3',
+    });
+    assert.equal(updated.status, 303);
+    const updatedUrl = new URL(updated.headers.get('location') ?? '', app.baseUrl);
+    assert.equal(updatedUrl.searchParams.get('q'), 'tea');
+    assert.equal(updatedUrl.searchParams.get('status'), 'needed');
+    assert.equal(updatedUrl.searchParams.get('inventory_q'), ' rice ');
+    assert.equal(updatedUrl.searchParams.get('notice'), 'inventory-updated');
+
+    const updatedPage = await getPage(app, updatedUrl.search);
+    assert.match(updatedPage, /Inventory updated\./);
+    assert.match(getSearchForm(updatedPage, 'inventory-search-form'), /name="inventory_q" type="search" value=" rice "/);
+    const shoppingSearch = getSearchForm(updatedPage, 'shopping-list-search-form');
+    assert.match(shoppingSearch, /name="q" type="search" value="tea"/);
+    assert.match(shoppingSearch, /<option value="needed" selected>/);
+    const updatedInventorySection = updatedPage.split('data-testid="inventory-section">')[1]?.split('</section>')[0] ?? '';
+    assert.match(updatedInventorySection, /<strong data-testid="inventory-on-hand">4 bags<\/strong>/);
+
+    const invalidUpdate = await postForm(app, `${editUrl.pathname}${editUrl.search}`, {
+      name: 'Rice',
+      unit: 'bags',
+      onHand: '4',
+      lowStockAt: '5',
+      restockTo: '3',
+    });
+    assert.equal(invalidUpdate.status, 400);
+    const errorPage = await invalidUpdate.text();
+    assert.match(errorPage, /The restock target must be greater than the low-stock threshold\./);
+    assert.match(getSearchForm(errorPage, 'inventory-search-form'), /name="inventory_q" type="search" value=" rice "/);
+    const errorShoppingSearch = getSearchForm(errorPage, 'shopping-list-search-form');
+    assert.match(errorShoppingSearch, /name="q" type="search" value="tea"/);
+    assert.match(errorShoppingSearch, /<option value="needed" selected>/);
+  } finally {
+    await app.close();
+  }
+});
+
 test('search forms and Clear links preserve only the other section filters', async () => {
   const { app } = await startTestServer();
   try {

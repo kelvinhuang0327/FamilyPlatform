@@ -236,7 +236,13 @@ export function createInventoryShoppingUserSurface(
         lowStockAt: numberField(form, 'lowStockAt'),
         restockTo: numberField(form, 'restockTo'),
       });
-      redirect(response, `${INVENTORY_SHOPPING_PATH}?notice=inventory-updated`);
+      const redirectParameters = new URLSearchParams();
+      for (const key of ['q', 'status', 'inventory_q'] as const) {
+        const value = url.searchParams.get(key);
+        if (value !== null) redirectParameters.set(key, value);
+      }
+      redirectParameters.set('notice', 'inventory-updated');
+      redirect(response, `${INVENTORY_SHOPPING_PATH}?${redirectParameters.toString()}`);
       return;
     }
 
@@ -313,11 +319,16 @@ export function createInventoryShoppingUserSurface(
             return;
           }
           try {
+            const query = url.searchParams.get('q') ?? '';
+            const inventoryQuery = url.searchParams.get('inventory_q') ?? '';
+            const status = validStatus(url.searchParams.get('status'));
+            const editItemId = url.searchParams.get('edit') ?? undefined;
             writeHtml(response, statusCode, renderInventoryShoppingPage({
-              workspace: service.getWorkspace({ householdId }),
-              query: '',
-              inventoryQuery: '',
-              status: 'all',
+              workspace: service.getWorkspace({ householdId, query, inventoryQuery, status }),
+              query,
+              inventoryQuery,
+              status,
+              ...(editItemId === undefined ? {} : { editItemId }),
               error: publicErrorMessage(error),
             }));
           } catch {

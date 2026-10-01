@@ -42,10 +42,15 @@ const noticeText = (notice: string | undefined): string => {
   }
 };
 
-const renderInventoryEditor = (item: PantryInventoryItem): string => `
+const renderInventoryEditor = (
+  item: PantryInventoryItem,
+  query: string,
+  status: ShoppingListFilterStatus,
+  inventoryQuery: string,
+): string => `
   <details class="editor">
     <summary>Edit inventory</summary>
-    <form method="post" action="/inventory-shopping/inventory/${encodeURIComponent(item.itemId)}" class="compact-form">
+    <form method="post" action="/inventory-shopping/inventory/${encodeURIComponent(item.itemId)}${renderQueryString({ q: query, status, inventory_q: inventoryQuery })}" class="compact-form">
       <label>Item name<input name="name" maxlength="100" required value="${escapeHtml(item.name)}"></label>
       <label>Unit<input name="unit" maxlength="24" required value="${escapeHtml(item.unit)}"></label>
       <label>On hand<input name="onHand" type="number" min="0" step="any" required value="${formatQuantity(item.onHand)}"></label>
@@ -55,7 +60,12 @@ const renderInventoryEditor = (item: PantryInventoryItem): string => `
     </form>
   </details>`;
 
-const renderInventoryItem = (item: PantryInventoryItem): string => {
+const renderInventoryItem = (
+  item: PantryInventoryItem,
+  query: string,
+  status: ShoppingListFilterStatus,
+  inventoryQuery: string,
+): string => {
   const low = item.onHand <= item.lowStockAt;
   return `<li class="inventory-card" data-testid="inventory-item" data-inventory-id="${escapeHtml(item.itemId)}">
     <div class="item-heading">
@@ -64,7 +74,7 @@ const renderInventoryItem = (item: PantryInventoryItem): string => {
     </div>
     <p class="item-meta"><strong data-testid="inventory-on-hand">${formatQuantity(item.onHand)} ${escapeHtml(item.unit)}</strong> on hand · low at ${formatQuantity(item.lowStockAt)} · restock target ${formatQuantity(item.restockTo)}</p>
     ${low ? '<p class="stock-note">This item is on your shopping list.</p>' : ''}
-    ${renderInventoryEditor(item)}
+    ${renderInventoryEditor(item, query, status, inventoryQuery)}
   </li>`;
 };
 
@@ -209,7 +219,7 @@ export function renderInventoryShoppingPage({
       : `<p class="notice" role="status" data-testid="operation-notice">${escapeHtml(noticeText(notice))}</p>`;
   const inventoryItems = workspace.inventory.length === 0
     ? `<li class="empty-state" data-testid="inventory-empty">${inventoryQuery.trim().length > 0 ? 'No inventory items match your search.' : 'No inventory items yet. Add one to track its stock.'}</li>`
-    : workspace.inventory.map(renderInventoryItem).join('');
+    : workspace.inventory.map(item => renderInventoryItem(item, query, status, inventoryQuery)).join('');
   const shoppingItems = workspace.shoppingList.length === 0
     ? `<li class="empty-state" data-testid="shopping-list-empty">${query.length > 0 ? 'No shopping items match your search.' : 'No shopping items match this filter yet.'}</li>`
     : workspace.shoppingList.map(item => renderShoppingItem(item, editItemId, query, status, inventoryQuery)).join('');
