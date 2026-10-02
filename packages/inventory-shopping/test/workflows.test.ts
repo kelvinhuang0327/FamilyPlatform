@@ -42,6 +42,14 @@ const getSearchForm = (page: string, testId: string): string => {
   return form;
 };
 
+const getActionForm = (page: string, testId: string): string => {
+  const form = [...page.matchAll(/<form\b[\s\S]*?<\/form>/g)]
+    .map((match) => match[0])
+    .find((candidate) => candidate.includes(`data-testid="${testId}"`));
+  assert.ok(form, `expected form containing ${testId}`);
+  return form;
+};
+
 const getClearUrl = (form: string): URL => {
   const href = form.match(/<a\b[^>]*href="([^"]+)"[^>]*>Clear<\/a>/)?.[1];
   assert.ok(href, 'expected Clear link');
@@ -72,7 +80,7 @@ test('low-stock inventory appears in search and purchase restocks to its target'
     assert.equal(added.status, 303);
     assert.equal(added.headers.get('location'), '/inventory-shopping?notice=inventory-added');
 
-    const page = await getPage(app, '?q=oat&status=needed');
+    const page = await getPage(app, '?q=oat&status=needed&inventory_q=carton');
     assert.match(page, /Oat milk/);
     assert.match(page, /From low-stock inventory/);
     assert.match(page, /4 cartons/);
@@ -80,11 +88,25 @@ test('low-stock inventory appears in search and purchase restocks to its target'
 
     const itemId = page.match(/data-shopping-id="([^"]+)"/)?.[1];
     assert.equal(itemId, 'test-item-2');
-    const purchased = await postForm(app, `/inventory-shopping/items/${itemId}/purchase`, {});
+    const purchaseForm = getActionForm(page, 'purchase-and-restock');
+    const purchaseAction = purchaseForm.match(/\baction="([^"]+)"/)?.[1];
+    assert.ok(purchaseAction, 'expected inventory purchase action');
+    assert.match(purchaseAction, /\?q=oat&amp;status=needed&amp;inventory_q=carton$/);
+    const purchased = await postForm(app, purchaseAction.replaceAll('&amp;', '&'), {});
     assert.equal(purchased.status, 303);
-    assert.equal(purchased.headers.get('location'), '/inventory-shopping?notice=item-restocked');
+    const purchasedUrl = new URL(purchased.headers.get('location') ?? '', app.baseUrl);
+    assert.equal(purchasedUrl.searchParams.get('q'), 'oat');
+    assert.equal(purchasedUrl.searchParams.get('status'), 'needed');
+    assert.equal(purchasedUrl.searchParams.get('inventory_q'), 'carton');
+    assert.equal(purchasedUrl.searchParams.get('notice'), 'item-restocked');
 
-    const afterPurchase = await getPage(app, '?q=oat&status=all');
+    const afterPurchaseContext = await getPage(app, purchasedUrl.search);
+    assert.match(afterPurchaseContext, /Purchase recorded and inventory restocked to its target\./);
+    assert.match(getSearchForm(afterPurchaseContext, 'inventory-search-form'), /name="inventory_q" type="search" value="carton"/);
+    const shoppingSearch = getSearchForm(afterPurchaseContext, 'shopping-list-search-form');
+    assert.match(shoppingSearch, /name="q" type="search" value="oat"/);
+    assert.match(shoppingSearch, /<option value="needed" selected>/);
+    const afterPurchase = await getPage(app, '?q=oat&status=all&inventory_q=carton');
     assert.match(afterPurchase, /Purchased/);
     assert.match(afterPurchase, /5 cartons/);
     assert.match(afterPurchase, /In stock/);
@@ -597,9 +619,23 @@ test('manual items can be created, searched, edited, purchased, and removed', as
     assert.match(updatedShoppingSection, new RegExp(`data-shopping-id="${itemId}"`));
     assert.match(updatedShoppingSection, /<h3>Dish soap<\/h3>/);
     assert.match(updatedShoppingSection, /2 bottles/);
-    const purchased = await postForm(app, `/inventory-shopping/items/${itemId}/purchase`, {});
+    const purchaseForm = getActionForm(searchedAfterEdit, 'purchase-shopping-item');
+    const purchaseAction = purchaseForm.match(/\baction="([^"]+)"/)?.[1];
+    assert.ok(purchaseAction, 'expected manual item purchase action');
+    const purchased = await postForm(app, purchaseAction.replaceAll('&amp;', '&'), {});
     assert.equal(purchased.status, 303);
-    const purchasedPage = await getPage(app, '?q=dish&status=purchased');
+    const purchasedUrl = new URL(purchased.headers.get('location') ?? '', app.baseUrl);
+    assert.equal(purchasedUrl.searchParams.get('q'), 'dish');
+    assert.equal(purchasedUrl.searchParams.get('status'), 'needed');
+    assert.equal(purchasedUrl.searchParams.get('inventory_q'), 'rice');
+    assert.equal(purchasedUrl.searchParams.get('notice'), 'item-purchased');
+    const noticedPurchasePage = await getPage(app, purchasedUrl.search);
+    assert.match(noticedPurchasePage, /Item purchased\./);
+    assert.match(getSearchForm(noticedPurchasePage, 'inventory-search-form'), /name="inventory_q" type="search" value="rice"/);
+    const noticedShoppingSearch = getSearchForm(noticedPurchasePage, 'shopping-list-search-form');
+    assert.match(noticedShoppingSearch, /name="q" type="search" value="dish"/);
+    assert.match(noticedShoppingSearch, /<option value="needed" selected>/);
+    const purchasedPage = await getPage(app, '?q=dish&status=purchased&inventory_q=rice');
     assert.match(purchasedPage, /Purchased/);
 
     const second = await postForm(app, '/inventory-shopping/items', {
@@ -608,12 +644,25 @@ test('manual items can be created, searched, edited, purchased, and removed', as
       unit: 'boxes',
     });
     assert.equal(second.status, 303);
-    const trashPage = await getPage(app, '?q=trash&status=needed');
+    const trashPage = await getPage(app, '?q=trash&status=needed&inventory_q=rice');
     const trashId = trashPage.match(/data-shopping-id="([^"]+)"/)?.[1];
     assert.equal(trashId, 'test-item-2');
-    const removed = await postForm(app, `/inventory-shopping/items/${trashId}/remove`, {});
+    const removeForm = getActionForm(trashPage, 'remove-shopping-item');
+    const removeAction = removeForm.match(/\baction="([^"]+)"/)?.[1];
+    assert.ok(removeAction, 'expected manual item remove action');
+    const removed = await postForm(app, removeAction.replaceAll('&amp;', '&'), {});
     assert.equal(removed.status, 303);
-    const afterRemove = await getPage(app, '?q=trash');
+    const removedUrl = new URL(removed.headers.get('location') ?? '', app.baseUrl);
+    assert.equal(removedUrl.searchParams.get('q'), 'trash');
+    assert.equal(removedUrl.searchParams.get('status'), 'needed');
+    assert.equal(removedUrl.searchParams.get('inventory_q'), 'rice');
+    assert.equal(removedUrl.searchParams.get('notice'), 'item-removed');
+    const afterRemove = await getPage(app, removedUrl.search);
+    assert.match(afterRemove, /Shopping item removed\./);
+    assert.match(getSearchForm(afterRemove, 'inventory-search-form'), /name="inventory_q" type="search" value="rice"/);
+    const removedShoppingSearch = getSearchForm(afterRemove, 'shopping-list-search-form');
+    assert.match(removedShoppingSearch, /name="q" type="search" value="trash"/);
+    assert.match(removedShoppingSearch, /<option value="needed" selected>/);
     assert.match(afterRemove, /No shopping items match your search/);
     assert.doesNotMatch(afterRemove, /Trash bags/);
   } finally {

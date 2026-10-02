@@ -108,18 +108,18 @@ const renderShoppingItem = (
     : `<p class="item-meta">Purchased ${escapeHtml(new Date(item.purchasedAt).toLocaleString())}</p>`;
   const actions = item.status === 'needed'
     ? item.source === 'inventory'
-      ? `<form method="post" action="/inventory-shopping/items/${encodeURIComponent(item.itemId)}/purchase">
+      ? `<form method="post" action="/inventory-shopping/items/${encodeURIComponent(item.itemId)}/purchase${renderQueryString({ q: query, status, inventory_q: inventoryQuery })}">
           <button type="submit" data-testid="purchase-and-restock">Purchase &amp; restock</button>
         </form>`
       : `<a class="button button-secondary" href="/inventory-shopping${renderQueryString({ q: query, status, inventory_q: inventoryQuery, edit: item.itemId })}" data-testid="edit-shopping-item">Edit</a>
-         <form method="post" action="/inventory-shopping/items/${encodeURIComponent(item.itemId)}/purchase">
+         <form method="post" action="/inventory-shopping/items/${encodeURIComponent(item.itemId)}/purchase${renderQueryString({ q: query, status, inventory_q: inventoryQuery })}">
            <button type="submit" data-testid="${item.inventoryItemId === undefined ? 'purchase-shopping-item' : 'purchase-and-update-stock'}">${item.inventoryItemId === undefined ? 'Purchase' : 'Purchase &amp; update stock'}</button>
          </form>
-         <form method="post" action="/inventory-shopping/items/${encodeURIComponent(item.itemId)}/remove">
+         <form method="post" action="/inventory-shopping/items/${encodeURIComponent(item.itemId)}/remove${renderQueryString({ q: query, status, inventory_q: inventoryQuery })}">
            <button class="button-danger" type="submit" data-testid="remove-shopping-item">Remove</button>
          </form>`
     : item.source === 'manual'
-      ? `<form method="post" action="/inventory-shopping/items/${encodeURIComponent(item.itemId)}/remove">
+      ? `<form method="post" action="/inventory-shopping/items/${encodeURIComponent(item.itemId)}/remove${renderQueryString({ q: query, status, inventory_q: inventoryQuery })}">
            <button class="button-danger" type="submit" data-testid="remove-shopping-item">Remove</button>
          </form>`
       : '';

@@ -255,12 +255,24 @@ export function createInventoryShoppingUserSurface(
         const notice = purchased.source === 'inventory'
           ? 'item-restocked'
           : purchased.inventoryItemId === undefined ? 'item-purchased' : 'product-purchased';
-        redirect(response, `${INVENTORY_SHOPPING_PATH}?notice=${notice}`);
+        const redirectParameters = new URLSearchParams();
+        for (const key of ['q', 'status', 'inventory_q'] as const) {
+          const value = url.searchParams.get(key);
+          if (value !== null) redirectParameters.set(key, value);
+        }
+        redirectParameters.set('notice', notice);
+        redirect(response, `${INVENTORY_SHOPPING_PATH}?${redirectParameters.toString()}`);
         return;
       }
       if (action === 'remove') {
         service.removeManualShoppingItem({ householdId, itemId });
-        redirect(response, `${INVENTORY_SHOPPING_PATH}?notice=item-removed`);
+        const redirectParameters = new URLSearchParams();
+        for (const key of ['q', 'status', 'inventory_q'] as const) {
+          const value = url.searchParams.get(key);
+          if (value !== null) redirectParameters.set(key, value);
+        }
+        redirectParameters.set('notice', 'item-removed');
+        redirect(response, `${INVENTORY_SHOPPING_PATH}?${redirectParameters.toString()}`);
         return;
       }
       service.updateManualShoppingItem({
