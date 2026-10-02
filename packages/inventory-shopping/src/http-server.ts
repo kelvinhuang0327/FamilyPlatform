@@ -126,6 +126,16 @@ const numberField = (form: URLSearchParams, key: string): number => {
 const validStatus = (value: string | null): ShoppingListFilterStatus =>
   value === 'needed' || value === 'purchased' ? value : 'all';
 
+const redirectWithFilterContext = (response: http.ServerResponse, url: URL, notice: string): void => {
+  const parameters = new URLSearchParams();
+  for (const key of ['q', 'status', 'inventory_q'] as const) {
+    const value = url.searchParams.get(key);
+    if (value !== null) parameters.set(key, value);
+  }
+  parameters.set('notice', notice);
+  redirect(response, `${INVENTORY_SHOPPING_PATH}?${parameters.toString()}`);
+};
+
 const errorStatus = (error: unknown): number => {
   if (error instanceof RequestError) return error.statusCode;
   if (error instanceof URIError) return 400;
@@ -200,7 +210,7 @@ export function createInventoryShoppingUserSurface(
         lowStockAt: numberField(form, 'lowStockAt'),
         restockTo: numberField(form, 'restockTo'),
       });
-      redirect(response, `${INVENTORY_SHOPPING_PATH}?notice=inventory-added`);
+      redirectWithFilterContext(response, url, 'inventory-added');
       return;
     }
 
@@ -211,7 +221,7 @@ export function createInventoryShoppingUserSurface(
         unit: textField(form, 'unit'),
         quantity: numberField(form, 'quantity'),
       });
-      redirect(response, `${INVENTORY_SHOPPING_PATH}?notice=item-added`);
+      redirectWithFilterContext(response, url, 'item-added');
       return;
     }
 
@@ -221,7 +231,7 @@ export function createInventoryShoppingUserSurface(
         inventoryItemId: textField(form, 'inventoryItemId'),
         quantity: numberField(form, 'quantity'),
       });
-      redirect(response, `${INVENTORY_SHOPPING_PATH}?notice=product-added`);
+      redirectWithFilterContext(response, url, 'product-added');
       return;
     }
 

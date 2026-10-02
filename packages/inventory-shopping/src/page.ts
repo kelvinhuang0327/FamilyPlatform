@@ -138,7 +138,11 @@ const renderShoppingItem = (
   </li>`;
 };
 
-const renderInventoryForm = (): string => `<form method="post" action="/inventory-shopping/inventory" class="create-form" data-testid="inventory-create-form">
+const renderInventoryForm = (
+  query: string,
+  status: ShoppingListFilterStatus,
+  inventoryQuery: string,
+): string => `<form method="post" action="/inventory-shopping/inventory${renderQueryString({ q: query, status, inventory_q: inventoryQuery })}" class="create-form" data-testid="inventory-create-form">
   <label>Item name<input name="name" maxlength="100" placeholder="e.g. Oat milk" required></label>
   <label>Unit<input name="unit" maxlength="24" placeholder="cartons" required></label>
   <label>On hand<input name="onHand" type="number" min="0" step="any" value="0" required></label>
@@ -147,16 +151,25 @@ const renderInventoryForm = (): string => `<form method="post" action="/inventor
   <button type="submit">Add inventory item</button>
 </form>`;
 
-const renderManualItemForm = (): string => `<form method="post" action="/inventory-shopping/items" class="create-form manual-create-form" data-testid="manual-shopping-item-form">
+const renderManualItemForm = (
+  query: string,
+  status: ShoppingListFilterStatus,
+  inventoryQuery: string,
+): string => `<form method="post" action="/inventory-shopping/items${renderQueryString({ q: query, status, inventory_q: inventoryQuery })}" class="create-form manual-create-form" data-testid="manual-shopping-item-form">
   <label>Item name<input name="name" maxlength="100" placeholder="e.g. Dish soap" required></label>
   <label>Quantity<input name="quantity" type="number" min="0.001" step="any" value="1" required></label>
   <label>Unit<input name="unit" maxlength="24" placeholder="bottles" required></label>
   <button type="submit">Add to shopping list</button>
 </form>`;
 
-const renderProductSelectionForm = (products: readonly PantryInventoryItem[]): string => products.length === 0
+const renderProductSelectionForm = (
+  products: readonly PantryInventoryItem[],
+  query: string,
+  status: ShoppingListFilterStatus,
+  inventoryQuery: string,
+): string => products.length === 0
   ? '<p class="empty-state" data-testid="product-selection-empty">No tracked products are available to add right now.</p>'
-  : `<form method="post" action="/inventory-shopping/items/from-inventory" class="create-form product-selection-form" data-testid="product-selection-form">
+  : `<form method="post" action="/inventory-shopping/items/from-inventory${renderQueryString({ q: query, status, inventory_q: inventoryQuery })}" class="create-form product-selection-form" data-testid="product-selection-form">
       <label>Tracked product<select name="inventoryItemId" required>
         <option value="">Choose a product</option>
         ${products.map(item => `<option value="${escapeHtml(item.itemId)}">${escapeHtml(item.name)} — ${formatQuantity(item.onHand)} ${escapeHtml(item.unit)} on hand</option>`).join('')}
@@ -254,14 +267,14 @@ export function renderInventoryShoppingPage({
       ${renderInventorySearch(inventoryQuery, query, status)}
       <div class="two-column">
         <div><ul class="inventory-list">${inventoryItems}</ul></div>
-        <div><h3 class="list-heading" style="margin-top:0">Track an item</h3>${renderInventoryForm()}<p class="footer-note">Set a restock target above the low-stock threshold. A purchase raises on-hand stock to that target.</p></div>
+        <div><h3 class="list-heading" style="margin-top:0">Track an item</h3>${renderInventoryForm(query, status, inventoryQuery)}<p class="footer-note">Set a restock target above the low-stock threshold. A purchase raises on-hand stock to that target.</p></div>
       </div>
     </section>
     <section class="section" aria-labelledby="shopping-title" data-testid="shopping-list-section">
       <div class="section-header"><div><h2 id="shopping-title">Shopping List</h2><p>Search, edit, purchase, or remove items. Inventory-linked purchases update stock.</p></div><span class="count" data-testid="needed-count">${workspace.neededCount} needed</span></div>
       ${renderSearch(query, status, inventoryQuery)}
-      <div class="manual-entry" data-testid="product-selection-section"><h3>Add a tracked product</h3><p>Choose a product from inventory without retyping it. Purchasing adds the requested quantity back to stock.</p>${renderProductSelectionForm(workspace.selectableProducts)}</div>
-      <div class="manual-entry"><h3>Add a manual shopping item</h3><p>Use this for anything that is not tracked in inventory.</p>${renderManualItemForm()}</div>
+      <div class="manual-entry" data-testid="product-selection-section"><h3>Add a tracked product</h3><p>Choose a product from inventory without retyping it. Purchasing adds the requested quantity back to stock.</p>${renderProductSelectionForm(workspace.selectableProducts, query, status, inventoryQuery)}</div>
+      <div class="manual-entry"><h3>Add a manual shopping item</h3><p>Use this for anything that is not tracked in inventory.</p>${renderManualItemForm(query, status, inventoryQuery)}</div>
       <p class="list-heading">${workspace.shoppingList.length} ${workspace.shoppingList.length === 1 ? 'result' : 'results'}</p>
       <ul class="shopping-list">${shoppingItems}</ul>
     </section>

@@ -50,6 +50,12 @@ const getActionForm = (page: string, testId: string): string => {
   return form;
 };
 
+const getFormAction = (page: string, testId: string): string => {
+  const action = getActionForm(page, testId).match(/\baction="([^"]+)"/)?.[1];
+  assert.ok(action, `expected ${testId} action`);
+  return action.replaceAll('&amp;', '&');
+};
+
 const getClearUrl = (form: string): URL => {
   const href = form.match(/<a\b[^>]*href="([^"]+)"[^>]*>Clear<\/a>/)?.[1];
   assert.ok(href, 'expected Clear link');
@@ -397,6 +403,147 @@ test('inventory_q filters inventory independently from the shopping query and st
     assert.doesNotMatch(swappedInventorySection, /<h3>Rice<\/h3>/);
     assert.match(swappedShoppingSection, /<h3>Dish soap<\/h3>/);
     assert.doesNotMatch(swappedShoppingSection, /<h3>Oat milk<\/h3>/);
+  } finally {
+    await app.close();
+  }
+});
+
+test('inventory creation retains active filters and shows the matching low-stock item', async () => {
+  const { app } = await startTestServer();
+  try {
+    const filters = new URLSearchParams({ q: 'oat', status: 'needed', inventory_q: ' oat ' });
+    const page = await getPage(app, `?${filters}`);
+    const action = getFormAction(page, 'inventory-create-form');
+    const actionUrl = new URL(action, app.baseUrl);
+    assert.equal(actionUrl.searchParams.get('q'), 'oat');
+    assert.equal(actionUrl.searchParams.get('status'), 'needed');
+    assert.equal(actionUrl.searchParams.get('inventory_q'), ' oat ');
+
+    const created = await postForm(app, `${actionUrl.pathname}${actionUrl.search}`, {
+      name: 'Oat milk',
+      unit: 'cartons',
+      onHand: '0',
+      lowStockAt: '1',
+      restockTo: '4',
+    });
+    assert.equal(created.status, 303);
+    const createdUrl = new URL(created.headers.get('location') ?? '', app.baseUrl);
+    assert.equal(createdUrl.searchParams.get('q'), 'oat');
+    assert.equal(createdUrl.searchParams.get('status'), 'needed');
+    assert.equal(createdUrl.searchParams.get('inventory_q'), ' oat ');
+    assert.equal(createdUrl.searchParams.get('notice'), 'inventory-added');
+
+    const createdPage = await getPage(app, createdUrl.search);
+    assert.match(createdPage, /Inventory item added\./);
+    assert.match(createdPage, /<h3>Oat milk<\/h3>/);
+    assert.match(createdPage, /From low-stock inventory/);
+  } finally {
+    await app.close();
+  }
+});
+
+test('manual shopping creation retains active filters and shows the matching request', async () => {
+  const { app } = await startTestServer();
+  try {
+    const inventory = await postForm(app, '/inventory-shopping/inventory', {
+      name: 'Rice',
+      unit: 'bags',
+      onHand: '5',
+      lowStockAt: '1',
+      restockTo: '3',
+    });
+    assert.equal(inventory.status, 303);
+
+    const filters = new URLSearchParams({ q: 'dish', status: 'needed', inventory_q: ' rice ' });
+    const page = await getPage(app, `?${filters}`);
+    const action = getFormAction(page, 'manual-shopping-item-form');
+    const actionUrl = new URL(action, app.baseUrl);
+    assert.equal(actionUrl.searchParams.get('q'), 'dish');
+    assert.equal(actionUrl.searchParams.get('status'), 'needed');
+    assert.equal(actionUrl.searchParams.get('inventory_q'), ' rice ');
+
+    const created = await postForm(app, `${actionUrl.pathname}${actionUrl.search}`, {
+      name: 'Dish soap',
+      quantity: '1',
+      unit: 'bottles',
+    });
+    assert.equal(created.status, 303);
+    const createdUrl = new URL(created.headers.get('location') ?? '', app.baseUrl);
+    assert.equal(createdUrl.searchParams.get('q'), 'dish');
+    assert.equal(createdUrl.searchParams.get('status'), 'needed');
+    assert.equal(createdUrl.searchParams.get('inventory_q'), ' rice ');
+    assert.equal(createdUrl.searchParams.get('notice'), 'item-added');
+
+    const createdPage = await getPage(app, createdUrl.search);
+    assert.match(createdPage, /Shopping item added\./);
+    assert.match(createdPage, /<h3>Dish soap<\/h3>/);
+    assert.match(createdPage, /name="inventory_q" type="search" value=" rice "/);
+  } finally {
+    await app.close();
+  }
+});
+
+test('tracked-product shopping creation retains active filters and shows the matching request', async () => {
+  const { app } = await startTestServer();
+  try {
+    const inventory = await postForm(app, '/inventory-shopping/inventory', {
+      name: 'Tea',
+      unit: 'boxes',
+      onHand: '5',
+      lowStockAt: '1',
+      restockTo: '3',
+    });
+    assert.equal(inventory.status, 303);
+
+    const filters = new URLSearchParams({ q: 'tea', status: 'needed', inventory_q: 'tea' });
+    const page = await getPage(app, `?${filters}`);
+    const form = getActionForm(page, 'product-selection-form');
+    const action = getFormAction(page, 'product-selection-form');
+    const actionUrl = new URL(action, app.baseUrl);
+    assert.equal(actionUrl.searchParams.get('q'), 'tea');
+    assert.equal(actionUrl.searchParams.get('status'), 'needed');
+    assert.equal(actionUrl.searchParams.get('inventory_q'), 'tea');
+    const inventoryItemId = form.match(/<option value="([^"]+)">Tea/)?.[1];
+    assert.ok(inventoryItemId, 'expected Tea in the tracked product choices');
+
+    const created = await postForm(app, `${actionUrl.pathname}${actionUrl.search}`, {
+      inventoryItemId,
+      quantity: '2',
+    });
+    assert.equal(created.status, 303);
+    const createdUrl = new URL(created.headers.get('location') ?? '', app.baseUrl);
+    assert.equal(createdUrl.searchParams.get('q'), 'tea');
+    assert.equal(createdUrl.searchParams.get('status'), 'needed');
+    assert.equal(createdUrl.searchParams.get('inventory_q'), 'tea');
+    assert.equal(createdUrl.searchParams.get('notice'), 'product-added');
+
+    const createdPage = await getPage(app, createdUrl.search);
+    assert.match(createdPage, /Tracked product added to the shopping list\./);
+    assert.match(createdPage, /Selected inventory product/);
+    assert.match(createdPage, /<h3>Tea<\/h3>/);
+  } finally {
+    await app.close();
+  }
+});
+
+test('invalid create submission retains active filter context on the error response', async () => {
+  const { app } = await startTestServer();
+  try {
+    const filters = new URLSearchParams({ q: 'dish', status: 'needed', inventory_q: 'rice' });
+    const page = await getPage(app, `?${filters}`);
+    const action = getFormAction(page, 'manual-shopping-item-form');
+    const invalid = await postForm(app, action, {
+      name: 'Dish soap',
+      quantity: '0',
+      unit: 'bottles',
+    });
+    assert.equal(invalid.status, 400);
+    const errorPage = await invalid.text();
+    assert.match(errorPage, /Enter a valid quantity greater than zero\./);
+    assert.match(getSearchForm(errorPage, 'inventory-search-form'), /name="inventory_q" type="search" value="rice"/);
+    const shoppingSearch = getSearchForm(errorPage, 'shopping-list-search-form');
+    assert.match(shoppingSearch, /name="q" type="search" value="dish"/);
+    assert.match(shoppingSearch, /<option value="needed" selected>/);
   } finally {
     await app.close();
   }
