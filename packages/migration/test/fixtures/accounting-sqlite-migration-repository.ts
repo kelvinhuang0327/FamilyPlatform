@@ -1,10 +1,12 @@
+import { mkdtempSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import { mkdir, mkdtemp, rm } from 'node:fs/promises';
 import { join } from 'node:path';
 import type { TestContext } from 'node:test';
 import { after } from 'node:test';
 import { SqliteAccountingMigrationRepository } from '../../src/index.js';
 
-export const SQLITE_ACCOUNTING_TEST_ROOT = '/private/tmp/fp2-b014-sqlite-db';
+export const SQLITE_ACCOUNTING_TEST_ROOT = mkdtempSync(join(tmpdir(), 'fp2-b014-sqlite-db-'));
 
 after(async () => {
   await rm(SQLITE_ACCOUNTING_TEST_ROOT, { force: true, recursive: true });

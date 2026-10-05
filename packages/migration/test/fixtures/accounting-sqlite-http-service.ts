@@ -1,3 +1,5 @@
+import { mkdtempSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import * as http from 'node:http';
 import { mkdir, mkdtemp, rm } from 'node:fs/promises';
 import { join } from 'node:path';
@@ -14,7 +16,7 @@ import {
   type CreateAccountingSqliteHttpServiceOptions,
 } from '../../src/index.js';
 
-export const SQLITE_HTTP_SERVICE_TEST_ROOT = '/private/tmp/fp2-b015-sqlite-service';
+export const SQLITE_HTTP_SERVICE_TEST_ROOT = mkdtempSync(join(tmpdir(), 'fp2-b015-sqlite-service-'));
 
 after(async () => {
   await rm(SQLITE_HTTP_SERVICE_TEST_ROOT, { force: true, recursive: true });
