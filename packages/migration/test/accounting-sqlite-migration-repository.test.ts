@@ -7,6 +7,7 @@ import {
   throws,
 } from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
+import { dirname } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { describe, test } from 'node:test';
 import type {
@@ -24,6 +25,7 @@ import {
 } from './fixtures/accounting-application-core.js';
 import {
   createSqliteAccountingRepositoryFixture,
+  SQLITE_ACCOUNTING_TEST_ROOT,
 } from './fixtures/accounting-sqlite-migration-repository.js';
 
 const commitPlan = (
@@ -620,7 +622,7 @@ describe('SQLite Accounting migration atomicity and safe failures', () => {
       globalThis.fetch = originalFetch;
     }
     equal(networkCalls, 0);
-    match(fixture.databasePath, /^\/private\/tmp\/fp2-b014-sqlite-db\//);
+    equal(dirname(dirname(fixture.databasePath)), SQLITE_ACCOUNTING_TEST_ROOT);
   });
 });
 
