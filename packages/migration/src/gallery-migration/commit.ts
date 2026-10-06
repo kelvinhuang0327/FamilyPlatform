@@ -1,4 +1,5 @@
 import { createHash } from 'node:crypto';
+import { readGalleryTag, type GalleryTag } from '../gallery-tags.js';
 
 import {
   ALLOWED_IMAGE_MIMES,
@@ -58,6 +59,18 @@ interface PreparedGalleryAlbum extends GalleryAlbumMetadata {
 
 const isNonEmptyString = (value: unknown): value is string =>
   typeof value === 'string' && value.trim().length > 0;
+
+const normalizeImportedTags = (tags: readonly GalleryTagV2[]): GalleryTag[] => tags.flatMap(raw => {
+  if (typeof raw !== 'object' || raw === null) return [];
+  const legacyParent = typeof raw.lineage === 'object' && raw.lineage !== null ? raw.lineage.parentTagId : undefined;
+  if (raw.parentTagId !== undefined && legacyParent !== undefined && raw.parentTagId !== legacyParent) {
+    throw publicError('Conflicting Gallery tag parent pointers.', 'ERR_INVALID_TAG_LINEAGE');
+  }
+  const parentTagId = raw.parentTagId ?? legacyParent;
+  const tag = readGalleryTag({ id: raw.id, name: raw.name, parentTagId });
+  if (!tag && parentTagId !== undefined) throw publicError('Invalid Gallery tag parent pointer.', 'ERR_INVALID_TAG_LINEAGE');
+  return tag ? [tag] : [];
+});
 
 const normalizeImportedAlbums = (albums: readonly GalleryAlbumV2[]): PreparedGalleryAlbum[] => {
   const prepared: PreparedGalleryAlbum[] = [];
@@ -170,11 +183,12 @@ export function executeGalleryImportCommit(
     const rawPhotos = Array.isArray(gallery.photos) ? gallery.photos : [];
     const albums = Array.isArray(gallery.albums) ? (gallery.albums as GalleryAlbumV2[]) : [];
     const tags = Array.isArray(gallery.tags) ? (gallery.tags as GalleryTagV2[]) : [];
+    const preparedTags = normalizeImportedTags(tags);
     const preparedAlbums = normalizeImportedAlbums(albums);
     const albumMetadata = preparedAlbums.map(({ sourcePhotoIds: _sourcePhotoIds, ...metadata }) => metadata);
 
     const albumIdsSet = new Set(preparedAlbums.map(album => album.id));
-    const tagIdsSet = new Set(tags.map(t => t.id).filter(Boolean));
+    const tagIdsSet = new Set(preparedTags.map(tag => tag.id));
 
     // Gather accepted entries strictly matching FP2-B019 preview rules
     const acceptedMediaList: {
@@ -277,6 +291,14 @@ export function executeGalleryImportCommit(
     // Check for existing run (Idempotent replay)
     const existingRun = repository.findRunById(importRunId);
     if (existingRun && existingRun.status === 'committed') {
+      // Backfill metadata once for runs created before tag support. Subsequent replays
+      // preserve local moves/deletions and do not resurrect deleted tags.
+      if (!repository.hasTagMetadataForRun(importRunId)) {
+        repository.transaction(tx => {
+          tx.saveTags(preparedTags);
+          tx.markTagMetadataForRun(importRunId);
+        });
+      }
       const committedMedia = repository.listMediaByRun(importRunId);
       const committedAlbums = repository.listAlbums().filter(album => albumMetadata.some(item => item.id === album.id));
       return {
@@ -389,6 +411,8 @@ export function executeGalleryImportCommit(
         tx.saveRun(runRecord);
         tx.saveMediaList(mediaRecords);
         tx.saveAlbums(albumMetadata);
+        tx.saveTags(preparedTags);
+        tx.markTagMetadataForRun(importRunId);
         tx.saveObjectReferences(objectRefRecords);
       });
     } catch (dbErr) {
