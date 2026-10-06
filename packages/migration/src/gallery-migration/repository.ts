@@ -1,5 +1,9 @@
 import { DatabaseSync } from 'node:sqlite';
 import { randomUUID } from 'node:crypto';
+import {
+  readGalleryTag, readGalleryTagRule, validateGalleryTags,
+  type GalleryTag, type GalleryTagRule, type GalleryTagStorageTransaction,
+} from '../gallery-tags.js';
 
 const SCHEMA_VERSION = 2;
 
@@ -326,9 +330,42 @@ const initializeDatabase = (database: DatabaseSync): void => {
   }
 
   assertCompatibleSchema(database, expectedColumns);
+  initializeGalleryTagSchema(database);
 };
 
-export interface SqliteGalleryImportRepositoryTransaction {
+// Additive tables leave the existing v1/v2 import schema and media payloads intact.
+const initializeGalleryTagSchema = (database: DatabaseSync): void => {
+  database.exec('BEGIN IMMEDIATE');
+  try {
+    database.exec(`
+      CREATE TABLE IF NOT EXISTS gallery_tags (
+        tag_id TEXT PRIMARY KEY NOT NULL,
+        name TEXT NOT NULL,
+        parent_tag_id TEXT
+      ) STRICT;
+      CREATE TABLE IF NOT EXISTS gallery_tag_rules (
+        rule_id TEXT PRIMARY KEY NOT NULL,
+        tag_id TEXT NOT NULL,
+        payload TEXT NOT NULL
+      ) STRICT;
+      CREATE TABLE IF NOT EXISTS gallery_tag_import_runs (
+        import_run_id TEXT PRIMARY KEY NOT NULL
+      ) STRICT;
+    `);
+    assertCompatibleSchema(database, {
+      gallery_tags: [['tag_id', 'TEXT', 1, 1], ['name', 'TEXT', 1, 0], ['parent_tag_id', 'TEXT', 0, 0]],
+      gallery_tag_rules: [['rule_id', 'TEXT', 1, 1], ['tag_id', 'TEXT', 1, 0], ['payload', 'TEXT', 1, 0]],
+      gallery_tag_import_runs: [['import_run_id', 'TEXT', 1, 1]],
+    });
+    database.exec('COMMIT');
+  } catch (error) {
+    if (database.isTransaction) database.exec('ROLLBACK');
+    throw error;
+  }
+};
+
+export interface SqliteGalleryImportRepositoryTransaction extends GalleryTagStorageTransaction {
+  markTagMetadataForRun(importRunId: string): void;
   saveRun(run: GalleryImportRunRecord): void;
   updateRunStatus(importRunId: string, status: 'committed' | 'rolled_back'): void;
   saveAlbums(albums: GalleryAlbumMetadata[]): void;
@@ -594,6 +631,32 @@ export class SqliteGalleryImportRepository {
       if (!row) return undefined;
       return this.#decodeMediaRow(row);
     });
+  }
+
+  listTags(): GalleryTag[] {
+    this.#assertOpen();
+    return databaseCall(() => {
+      const tags = this.#database.prepare('SELECT tag_id, name, parent_tag_id FROM gallery_tags ORDER BY rowid').all()
+        .map(row => ({ id: String(row.tag_id), name: String(row.name),
+          ...(row.parent_tag_id === null ? {} : { parentTagId: String(row.parent_tag_id) }) }));
+      validateGalleryTags(tags);
+      return tags;
+    });
+  }
+
+  hasTagMetadataForRun(importRunId: string): boolean {
+    this.#assertOpen();
+    return databaseCall(() => this.#database.prepare('SELECT 1 FROM gallery_tag_import_runs WHERE import_run_id = ?').get(importRunId) !== undefined);
+  }
+
+  listTagRules(): GalleryTagRule[] {
+    this.#assertOpen();
+    return databaseCall(() => this.#database.prepare('SELECT rule_id, tag_id, payload FROM gallery_tag_rules ORDER BY rule_id').all()
+      .map(row => {
+        const rule = readGalleryTagRule(JSON.parse(String(row.payload)));
+        if (!rule || rule.id !== row.rule_id || rule.tagId !== row.tag_id) throw publicError('Gallery tag rule is invalid.');
+        return rule;
+      }));
   }
 
   listAlbums(): GalleryAlbumRecord[] {
@@ -1073,6 +1136,75 @@ export class SqliteGalleryImportRepository {
           importRunId,
           mediaId,
         );
+        if (Number(result.changes) !== 1) throw publicError('Gallery media was not found.');
+        return Number(result.changes);
+      }),
+      saveTags: inputs => databaseCall(() => {
+        const existing = this.listTags();
+        const tags = [...existing];
+        const incoming: GalleryTag[] = [];
+        for (const input of inputs) {
+          const tag = readGalleryTag(input);
+          if (!tag) throw publicError('Gallery tag is invalid.');
+          const prior = tags.find(item => item.id === tag.id);
+          if (prior) {
+            if (prior.name !== tag.name) throw publicError('Conflicting Gallery tag identity.');
+            // Importing another backup must preserve any local hierarchy edits.
+            continue;
+          }
+          tags.push(tag);
+          incoming.push(tag);
+        }
+        validateGalleryTags(tags);
+        const insert = this.#database.prepare('INSERT INTO gallery_tags (tag_id, name, parent_tag_id) VALUES (?, ?, ?)');
+        for (const tag of incoming) insert.run(tag.id, tag.name, tag.parentTagId ?? null);
+      }),
+      markTagMetadataForRun: importRunId => databaseCall(() => {
+        this.#database.prepare('INSERT OR IGNORE INTO gallery_tag_import_runs (import_run_id) VALUES (?)').run(importRunId);
+      }),
+      updateTag: input => databaseCall(() => {
+        const tag = readGalleryTag(input);
+        if (!tag) throw publicError('Gallery tag is invalid.');
+        const tags = this.listTags();
+        if (!tags.some(item => item.id === tag.id)) throw publicError('Gallery tag was not found.');
+        validateGalleryTags(tags.map(item => item.id === tag.id ? tag : item));
+        this.#database.prepare('UPDATE gallery_tags SET name = ?, parent_tag_id = ? WHERE tag_id = ?')
+          .run(tag.name, tag.parentTagId ?? null, tag.id);
+      }),
+      deleteTag: tagId => databaseCall(() => {
+        if (this.listTags().some(tag => tag.parentTagId === tagId)) throw publicError('Gallery tag still has children.');
+        const rows = this.#database.prepare('SELECT entry_order, tag_ids_json FROM gallery_committed_media WHERE tag_ids_json IS NOT NULL').all();
+        const update = this.#database.prepare(`
+          UPDATE gallery_committed_media SET tag_ids_json = ?, payload = json_set(payload, '$.tagIds', json(?))
+          WHERE entry_order = ?
+        `);
+        for (const row of rows) {
+          const oldIds = decodeAlbumIds(row.tag_ids_json);
+          const ids = oldIds.filter(id => id !== tagId);
+          if (oldIds.length !== ids.length) update.run(ids.length ? JSON.stringify(ids) : null, JSON.stringify(ids), Number(row.entry_order));
+        }
+        this.#database.prepare('DELETE FROM gallery_tag_rules WHERE tag_id = ?').run(tagId);
+        const result = this.#database.prepare('DELETE FROM gallery_tags WHERE tag_id = ?').run(tagId);
+        if (Number(result.changes) !== 1) throw publicError('Gallery tag was not found.');
+      }),
+      saveTagRule: input => databaseCall(() => {
+        const rule = readGalleryTagRule(input);
+        if (!rule || !this.listTags().some(tag => tag.id === rule.tagId)) throw publicError('Gallery tag rule is invalid.');
+        this.#database.prepare(`
+          INSERT INTO gallery_tag_rules (rule_id, tag_id, payload) VALUES (?, ?, ?)
+          ON CONFLICT(rule_id) DO UPDATE SET tag_id = excluded.tag_id, payload = excluded.payload
+        `).run(rule.id, rule.tagId, JSON.stringify(rule));
+      }),
+      deleteTagRule: ruleId => databaseCall(() => {
+        const result = this.#database.prepare('DELETE FROM gallery_tag_rules WHERE rule_id = ?').run(ruleId);
+        if (Number(result.changes) !== 1) throw publicError('Gallery tag rule was not found.');
+      }),
+      updateMediaTagIds: (importRunId, mediaId, tagIds) => databaseCall(() => {
+        const ids = [...new Set(tagIds)];
+        const result = this.#database.prepare(`
+          UPDATE gallery_committed_media SET tag_ids_json = ?, payload = json_set(payload, '$.tagIds', json(?))
+          WHERE import_run_id = ? AND media_id = ?
+        `).run(ids.length ? JSON.stringify(ids) : null, JSON.stringify(ids), importRunId, mediaId);
         if (Number(result.changes) !== 1) throw publicError('Gallery media was not found.');
         return Number(result.changes);
       }),

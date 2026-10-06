@@ -34,6 +34,7 @@ export * from './family-platform-v2/envelope.js';
 export * from './family-platform-v2/gallery.js';
 export * from './family-platform-v2/housekeeping.js';
 export * from './gallery-user-surface.js';
+export * from './gallery-tags.js';
 export * from './gallery-migration/index.js';
 export * from './housekeeping/index.js';
 export * from './household-inventory/index.js';

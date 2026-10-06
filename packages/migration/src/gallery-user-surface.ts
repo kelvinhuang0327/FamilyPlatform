@@ -2,6 +2,8 @@ import * as http from 'node:http';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 import { randomUUID } from 'node:crypto';
+import { handleGalleryTagRequest } from './gallery-tag-surface.js';
+import { galleryTagPath, type GalleryTag } from './gallery-tags.js';
 
 import { ALLOWED_IMAGE_MIMES } from './family-platform-v2/gallery.js';
 import {
@@ -65,7 +67,7 @@ type GalleryPageState =
   | { readonly status: 'error'; readonly message: string };
 
 type GalleryMediaPageState =
-  | { readonly status: 'available'; readonly media: GalleryCommittedMediaRecord }
+  | { readonly status: 'available'; readonly media: GalleryCommittedMediaRecord; readonly tags: readonly GalleryTag[] }
   | { readonly status: 'not_found' }
   | { readonly status: 'unavailable' };
 
@@ -297,6 +299,12 @@ const listCanonicalAlbums = (databaseFilePath: string): GalleryAlbumRecord[] => 
   } finally {
     repository.close();
   }
+};
+
+const listCanonicalTags = (databaseFilePath: string): GalleryTag[] => {
+  if (!fs.existsSync(databaseFilePath)) return [];
+  const repository = new SqliteGalleryImportRepository(databaseFilePath);
+  try { return repository.listTags(); } finally { repository.close(); }
 };
 
 const findCanonicalMedia = (
@@ -742,6 +750,7 @@ const renderGalleryPage = (state: GalleryPageState, imported: boolean): string =
         ${renderMediaCards(state.media)}
       </section>
       ${renderExportPanel()}
+      <section class="panel"><h2>Tags and rules</h2><p>Organize tags into a hierarchy and apply matching rules while keeping your manual labels.</p><a href="/gallery/tag-manager" data-testid="gallery-tags-link">Manage tags and rules</a></section>
       ${renderAlbumsPanel(state.albums)}
       ${renderImportPanel()}`;
 
@@ -837,6 +846,7 @@ const renderAlbumPage = (
   </head>
   <body>
     <main data-testid="gallery-album-page" data-album-id="${escapeHtml(album.id)}">
+      <p><a href="/gallery/tag-manager?albumId=${encodeURIComponent(album.id)}" data-testid="gallery-album-tags-link">Manage tags and apply rules to this album</a></p>
       <header class="app-header"><div><p class="eyebrow">GALLERY ALBUM</p><h1 data-testid="gallery-album-title">${escapeHtml(album.name)}</h1><p class="record-meta">${album.description ? escapeHtml(album.description) : 'A durable collection of canonical family media.'}</p><p class="record-meta">${album.mediaIds.length} media item${album.mediaIds.length === 1 ? '' : 's'}${album.coverMediaId ? ' · cover selected' : ''}</p></div><a class="home-link" href="/gallery">← Back to Gallery</a></header>
       <section class="panel album-editor" aria-labelledby="gallery-album-edit-title">
         <h2 id="gallery-album-edit-title">Album settings</h2>
@@ -898,10 +908,14 @@ const renderMediaViewer = (state: GalleryMediaPageState): string => {
 
   const media = state.media;
   const date = formatTimestamp(media.sourceCreatedAt);
+  const tagChips = (media.tagIds ?? []).map(id => {
+    const label = state.tags.some(tag => tag.id === id) ? galleryTagPath(state.tags, id).map(tag => tag.name).join(' / ') : id;
+    return `<span class="reference-chip" data-tag-id="${escapeHtml(id)}">${escapeHtml(label)}</span>`;
+  }).join(' ') || '<span class="record-meta">None recorded</span>';
   return `<!doctype html>
 <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>${escapeHtml(title)} | Gallery</title><style>
       :root { color-scheme: light; font-family: Inter, ui-sans-serif, system-ui, sans-serif; color: #17202a; background: #f4f7f8; } * { box-sizing: border-box; } body { margin: 0; min-width: 320px; background: linear-gradient(145deg, #f4f7f8 0%, #eaf4f4 100%); } main { width: min(1120px, calc(100% - 32px)); margin: 0 auto; padding: 32px 0 56px; } h1, h2, p { margin-top: 0; } h1 { margin-bottom: 8px; font-size: clamp(1.8rem, 4vw, 2.7rem); overflow-wrap: anywhere; } .app-header { display: flex; align-items: flex-start; justify-content: space-between; gap: 16px; } .home-link, a { color: #18556a; font-weight: 750; text-decoration: none; } .home-link:hover, a:hover, a:focus-visible { text-decoration: underline; } .viewer { margin-top: 22px; padding: 18px; border: 1px solid #d7e0e5; border-radius: 16px; background: #fff; box-shadow: 0 8px 24px rgb(28 48 64 / 6%); } .viewer img { display: block; width: 100%; max-height: 70vh; object-fit: contain; border-radius: 10px; background: #eaf1f2; } .metadata { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 14px; margin-top: 18px; } .metadata-block { min-width: 0; padding: 12px; border-radius: 10px; background: #f0f5f6; } .metadata-block strong, .metadata-block span { display: block; } .metadata-block strong { margin-bottom: 6px; color: #52606d; font-size: .78rem; text-transform: uppercase; letter-spacing: .04em; } .metadata-block span { overflow-wrap: anywhere; } .reference-chip { display: inline-block; margin: 0 4px 4px 0; padding: 4px 8px; border-radius: 999px; background: #edf6f4; color: #22666a; font-size: .82rem; } .viewer-links { display: flex; gap: 14px; flex-wrap: wrap; margin-top: 18px; } @media (max-width: 640px) { main { width: min(100% - 20px, 1120px); padding-top: 20px; } .app-header { display: grid; } .viewer { padding: 12px; } .metadata { grid-template-columns: 1fr; } }
-    </style></head><body><main data-testid="gallery-media-page"><header class="app-header"><div><p>CANONICAL GALLERY</p><h1>${escapeHtml(title)}</h1></div><a class="home-link" href="/">← Family Platform Home</a></header><section class="viewer"><img src="${escapeHtml(mediaContentPath(media.mediaId))}" alt="${escapeHtml(title)}" data-testid="gallery-media"><div class="metadata"><div class="metadata-block"><strong>Format</strong><span>${escapeHtml(media.mimeType)}</span></div><div class="metadata-block"><strong>Date</strong><span>${escapeHtml(date ?? 'Unavailable')}</span></div><div class="metadata-block"><strong>Size</strong><span>${escapeHtml(String(media.byteLength))} bytes</span></div><div class="metadata-block"><strong>Albums</strong><span>${safeReferenceList(media.albumIds)}</span></div><div class="metadata-block"><strong>Tags</strong><span>${safeReferenceList(media.tagIds)}</span></div></div><nav class="viewer-links" aria-label="Gallery navigation"><a href="/gallery">← Back to Gallery</a><a href="/">Family Platform Home</a></nav></section></main></body></html>`;
+    </style></head><body><main data-testid="gallery-media-page"><header class="app-header"><div><p>CANONICAL GALLERY</p><h1>${escapeHtml(title)}</h1></div><a class="home-link" href="/">← Family Platform Home</a></header><section class="viewer"><img src="${escapeHtml(mediaContentPath(media.mediaId))}" alt="${escapeHtml(title)}" data-testid="gallery-media"><div class="metadata"><div class="metadata-block"><strong>Format</strong><span>${escapeHtml(media.mimeType)}</span></div><div class="metadata-block"><strong>Date</strong><span>${escapeHtml(date ?? 'Unavailable')}</span></div><div class="metadata-block"><strong>Size</strong><span>${escapeHtml(String(media.byteLength))} bytes</span></div><div class="metadata-block"><strong>Albums</strong><span>${safeReferenceList(media.albumIds)}</span></div><div class="metadata-block"><strong>Tags</strong><span>${tagChips}</span></div></div><nav class="viewer-links" aria-label="Gallery navigation"><a href="/gallery">← Back to Gallery</a><a href="/gallery/tag-manager?mediaId=${encodeURIComponent(media.mediaId)}" data-testid="gallery-media-tags-link">Edit tags</a><a href="/">Family Platform Home</a></nav></section></main></body></html>`;
 };
 
 export interface GalleryUserSurfaceOptions {
@@ -1378,7 +1392,7 @@ export function createGalleryUserSurface(options: GalleryUserSurfaceOptions): Ga
         return;
       }
       readCanonicalMediaObject(objectRootPath, media);
-      sendHtml(res, 200, renderMediaViewer({ status: 'available', media }));
+      sendHtml(res, 200, renderMediaViewer({ status: 'available', media, tags: listCanonicalTags(databaseFilePath) }));
     } catch {
       sendHtml(res, 503, renderMediaViewer({ status: 'unavailable' }));
     }
@@ -1394,6 +1408,8 @@ export function createGalleryUserSurface(options: GalleryUserSurfaceOptions): Ga
         sendJsonError(res, 404, 'not_found');
         return;
       }
+
+      if (await handleGalleryTagRequest(req, res, url, databaseFilePath, readRequestBody)) return;
 
       if (req.method === 'POST' && url.pathname === GALLERY_PREVIEW_PATH) {
         await handlePreview(req, res);

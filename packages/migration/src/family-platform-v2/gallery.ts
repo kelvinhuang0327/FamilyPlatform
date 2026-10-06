@@ -18,6 +18,9 @@ export interface GalleryAlbumV2 {
 export interface GalleryTagV2 {
   id: string;
   name: string;
+  parentTagId?: string;
+  /** Only the parent pointer is imported; cached paths and evolution are discarded. */
+  lineage?: { parentTagId?: string; [key: string]: unknown };
   [key: string]: unknown;
 }
 
