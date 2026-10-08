@@ -47,4 +47,6 @@ Bank CSV file fingerprints include the declared account/currency/period scope so
 
 Focused tests use generated CSV and isolated in-memory/temporary SQLite repositories. They cover arithmetic, missing evidence, physical row diagnosis, scope isolation, HTTP tampering, generic plan bypass, zero ledger writes during preview, replay, SQLite reopen, and inline script syntax.
 
-HTTP/script checks do not constitute browser UI verification. Necessary build/type checking and actual browser interaction await the coordinated heavy slot. This candidate is not merged, pushed or deployed.
+The approved candidate passed 17 new focused cases and 85 focused/adjacent regression cases. Formal build and typecheck passed in all three workspaces. Actual Chrome/Playwright verification passed 14 separately recorded cases using desktop and 390px mobile viewports: file upload and explicit commit, mismatch/insufficient states, physical row diagnosis, scope isolation, client tampering, zero ledger writes during preview, reload, full surface/repository/server restart, and same-file replay. Browser-origin attack requests are labelled separately from UI interactions in the evidence report.
+
+Verification used only synthetic fixtures and an isolated browser profile. Test servers, browsers and generated SQLite fixtures were closed and removed; the candidate and evidence are retained. This candidate is not merged, pushed or deployed.
