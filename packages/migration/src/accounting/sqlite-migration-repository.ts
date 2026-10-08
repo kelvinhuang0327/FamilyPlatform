@@ -152,13 +152,20 @@ const hasString = (value: Record<string, unknown>, key: string): boolean =>
 const hasNumber = (value: Record<string, unknown>, key: string): boolean =>
   typeof value[key] === 'number';
 
+const isStatementScope = (value: unknown): boolean => {
+  if (!isRecord(value) || !hasOnlyKeys(value, ['accountId', 'currency', 'periodStart', 'periodEnd'])) return false;
+  return ['accountId', 'currency', 'periodStart', 'periodEnd'].every(key =>
+    typeof value[key] === 'string' && value[key] !== '');
+};
+
 const isImportBatchMetadata = (value: unknown): value is ImportBatchMetadata => {
   if (!isRecord(value)) return false;
-  if (!hasOnlyKeys(value, [], ['id', 'label', 'sourceFileName', 'importedAt'])) return false;
+  if (!hasOnlyKeys(value, [], ['id', 'label', 'sourceFileName', 'importedAt', 'statementScope'])) return false;
   return (value.id === undefined || typeof value.id === 'string')
     && (value.label === undefined || typeof value.label === 'string')
     && (value.sourceFileName === undefined || typeof value.sourceFileName === 'string')
-    && (value.importedAt === undefined || typeof value.importedAt === 'number');
+    && (value.importedAt === undefined || typeof value.importedAt === 'number')
+    && (value.statementScope === undefined || isStatementScope(value.statementScope));
 };
 
 const isMigrationRun = (value: unknown): value is AccountingMigrationRun => {
@@ -205,12 +212,14 @@ const isCommittedTransaction = (
     'sourceSubCategoryLabel',
     'sourceDescription',
   ];
-  return hasOnlyKeys(value, required, ['sourceImportBatch'])
+  return hasOnlyKeys(value, required, ['sourceImportBatch', 'sourceRunningBalance'])
     && required
       .filter(key => key !== 'sourceMagnitude' && key !== 'direction')
       .every(key => hasString(value, key))
     && (value.direction === 'income' || value.direction === 'expense')
     && hasNumber(value, 'sourceMagnitude')
+    && (value.sourceRunningBalance === undefined
+      || (typeof value.sourceRunningBalance === 'number' && Number.isFinite(value.sourceRunningBalance)))
     && (
       !Object.hasOwn(value, 'sourceImportBatch')
       || value.sourceImportBatch === undefined

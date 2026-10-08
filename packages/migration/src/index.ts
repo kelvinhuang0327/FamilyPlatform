@@ -22,6 +22,7 @@ export * from './accounting/service.js';
 export * from './accounting/session-repository.js';
 export * from './accounting/session-workflow.js';
 export * from './accounting/statement-import.js';
+export * from './accounting/statement-reconciliation.js';
 export * from './accounting/sqlite-migration-repository.js';
 export * from './accounting/sqlite-http-service.js';
 export * from './accounting/node-http-runtime.js';

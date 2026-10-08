@@ -13,6 +13,7 @@ import type {
   AccountingRollbackView,
   AccountingSessionId,
   AccountingSessionIdGenerator,
+  AccountingStatementReconciliation,
   Clock,
   HouseholdBudget,
   HouseholdBudgetInput,
@@ -41,6 +42,11 @@ import {
   type AccountingStatementRejectedRow,
   type AccountingStatementRejectedBalance,
 } from './statement-import.js';
+import {
+  readStatementReconciliationInput,
+  reconcileBankCsv,
+  type AccountingStatementReconciliationInput,
+} from './statement-reconciliation.js';
 import {
   createAccountingIdempotencyKey,
   createSourceFingerprint,
@@ -104,6 +110,7 @@ export interface AccountingStatementFileInput {
   readonly fileName: string;
   readonly bytes: Uint8Array;
   readonly password?: string;
+  readonly reconciliation?: AccountingStatementReconciliationInput;
 }
 
 export interface AccountingStatementPreviewRow {
@@ -114,6 +121,7 @@ export interface AccountingStatementPreviewRow {
   readonly mainCategory: string;
   readonly subCategory: string;
   readonly description: string;
+  readonly runningBalance?: number;
 }
 
 export interface AccountingStatementPreviewRejection {
@@ -152,6 +160,7 @@ export interface AccountingStatementPreviewSummary {
   readonly rows: readonly AccountingStatementPreviewRow[];
   readonly balances: readonly AccountingStatementPreviewBalance[];
   readonly rejections: readonly AccountingStatementPreviewRejection[];
+  readonly reconciliation: AccountingStatementReconciliation;
 }
 
 export interface AccountingMigrationSessionWorkflowDependencies {
@@ -375,12 +384,14 @@ const statementPreviewFor = (
   sourceFingerprint: string,
   fileName: string,
   createdAt: number,
+  reconciliation: AccountingStatementReconciliation,
 ): AccountingMigrationPreview => {
   const importBatch: ImportBatchMetadata = {
     id: sourceFingerprint,
     label: 'Accounting statement import',
     sourceFileName: fileName,
     importedAt: createdAt,
+    ...(reconciliation.scope ? { statementScope: reconciliation.scope } : {}),
   };
   const acceptedTransactions = parsed.acceptedRows.map((row: AccountingStatementRow) => {
     const legacyId = `${sourceFingerprint}:row-${row.rowNumber}`;
@@ -399,6 +410,7 @@ const statementPreviewFor = (
       mainCategory: row.mainCategory,
       subCategory: row.subCategory,
       description: row.description,
+      ...(row.runningBalance === undefined ? {} : { runningBalance: row.runningBalance }),
       importBatch,
       createdAt,
       updatedAt: createdAt,
@@ -429,6 +441,10 @@ const statementPreviewFor = (
     path: '$.statement',
     message: issue.reason,
   }));
+  if (reconciliation.required && reconciliation.status !== 'matched') {
+    fileIssues.push({ code: 'INVALID_RECORD', severity: 'error', path: '$.statement.reconciliation',
+      message: `Bank CSV reconciliation is ${reconciliation.status}; correct the statement or complete its scope and balances before committing.` });
+  }
   const rejectedTransactionIssues = parsed.rejectedRows.map((row: AccountingStatementRejectedRow) => ({
     code: 'INVALID_RECORD' as const,
     severity: 'warning' as const,
@@ -495,6 +511,7 @@ const statementPreviewFor = (
       rejectedRecords: parsed.rejectedRows.length + parsed.rejectedBalances.length + parsed.fileIssues.length,
       unmappedFields: acceptedTransactions.length,
     },
+    statementReconciliation: reconciliation,
   };
 };
 
@@ -503,6 +520,7 @@ const statementPreviewSummaryFor = (
   expiresAt: number,
   parsed: AccountingStatementParseResult,
   fileName: string,
+  reconciliation: AccountingStatementReconciliation,
 ): AccountingStatementPreviewSummary => ({
   previewSessionId,
   expiresAt,
@@ -520,7 +538,7 @@ const statementPreviewSummaryFor = (
       ? 'rejected'
       : 'not_present',
   duplicateCount: 0,
-  errorCount: parsed.fileIssues.length,
+  errorCount: parsed.fileIssues.length + (reconciliation.required && reconciliation.status !== 'matched' ? 1 : 0),
   warningCount: parsed.rejectedRows.length
     + parsed.rejectedBalances.length
     + (parsed.acceptedRows.length > 0 ? 1 : 0),
@@ -533,6 +551,7 @@ const statementPreviewSummaryFor = (
     mainCategory: row.mainCategory,
     subCategory: row.subCategory,
     description: statementPreviewText(row.description),
+    ...(row.runningBalance === undefined ? {} : { runningBalance: row.runningBalance }),
   })),
   balances: parsed.acceptedBalances.slice(0, STATEMENT_PREVIEW_ROW_LIMIT).map((balance: AccountingStatementBalanceCandidate) => ({
     lineNumber: balance.lineNumber,
@@ -543,6 +562,8 @@ const statementPreviewSummaryFor = (
     balance: balance.balance,
   })),
   rejections: [
+    ...(reconciliation.required && reconciliation.status !== 'matched'
+      ? [{ code: `reconciliation_${reconciliation.status}`, reason: 'Bank CSV reconciliation must match before committing.' }] : []),
     ...parsed.fileIssues.map(issue => ({ code: issue.code, reason: issue.reason })),
     ...parsed.rejectedRows.slice(0, STATEMENT_PREVIEW_ROW_LIMIT).map(row => ({
       rowNumber: row.rowNumber,
@@ -557,6 +578,7 @@ const statementPreviewSummaryFor = (
       reason: balance.reason,
     })),
   ],
+  reconciliation,
 });
 
 export function createAccountingMigrationSessionWorkflow(
@@ -655,11 +677,19 @@ export function createAccountingMigrationSessionWorkflow(
       }
 
       try {
+        const reconciliationInput = input.reconciliation === undefined ? undefined
+          : readStatementReconciliationInput(input.reconciliation);
+        if (input.reconciliation !== undefined && reconciliationInput === undefined) return accountingOperationFailed();
         const parsed = await parseAccountingStatement(input);
+        const reconciliation = reconcileBankCsv(parsed, reconciliationInput);
         const fileName = safeStatementFileName(input.fileName);
+        const statementFileFingerprint = `statement:${createSourceFingerprint({
+          format: parsed.format ?? 'unknown', bytes: Buffer.from(input.bytes).toString('base64'),
+        })}`;
         const sourceFingerprint = `statement:${createSourceFingerprint({
           format: parsed.format ?? 'unknown',
           bytes: Buffer.from(input.bytes).toString('base64'),
+          ...(reconciliation.required ? { statementScope: reconciliation.scope ?? null } : {}),
         })}`;
         const preview = statementPreviewFor(
           parsed,
@@ -667,7 +697,9 @@ export function createAccountingMigrationSessionWorkflow(
           sourceFingerprint,
           fileName,
           clock.now(),
+          reconciliation,
         );
+        if (reconciliation.required) preview.statementFileFingerprint = statementFileFingerprint;
         const previewSessionId = requireGeneratedId(sessionIdGenerator.generate());
         const createdAt = clock.now();
         const expiresAt = createdAt + sessionTtlMs;
@@ -683,7 +715,7 @@ export function createAccountingMigrationSessionWorkflow(
         });
         return {
           status: 'success',
-          value: statementPreviewSummaryFor(previewSessionId, expiresAt, parsed, fileName),
+          value: statementPreviewSummaryFor(previewSessionId, expiresAt, parsed, fileName, reconciliation),
         };
       } catch {
         return accountingOperationFailed();

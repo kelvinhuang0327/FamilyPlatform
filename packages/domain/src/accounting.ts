@@ -5,11 +5,40 @@ export type AccountingSourceVersion = 2;
 export type AccountingEntityType = 'transaction' | 'account-balance';
 export type TransactionType = 'income' | 'expense';
 
+export interface AccountingStatementScope {
+  readonly accountId: string;
+  readonly currency: string;
+  readonly periodStart: string;
+  readonly periodEnd: string;
+}
+
+export interface AccountingStatementReconciliation {
+  readonly required: boolean;
+  readonly status: 'matched' | 'mismatch' | 'insufficient_data';
+  readonly scope?: AccountingStatementScope;
+  readonly openingBalance: number | null;
+  readonly sourceClosingBalance: number | null;
+  readonly expectedClosingBalance: number | null;
+  /** Source closing balance minus expected closing balance. */
+  readonly difference: number | null;
+  readonly depositTotal: number | null;
+  readonly withdrawalTotal: number | null;
+  readonly checkedRowCount: number;
+  readonly firstMismatchRow?: {
+    readonly rowNumber: number;
+    readonly expectedBalance: number;
+    readonly sourceBalance: number;
+    readonly difference: number;
+  };
+  readonly reasons: readonly string[];
+}
+
 export interface ImportBatchMetadata {
   id?: string;
   label?: string;
   sourceFileName?: string;
   importedAt?: number;
+  statementScope?: AccountingStatementScope;
 }
 
 interface NormalizedAccountingItem {
@@ -109,6 +138,10 @@ export interface AccountingMigrationPreview {
   warnings: AccountingPreviewIssue[];
   issues: AccountingPreviewIssue[];
   counts: AccountingPreviewCounts;
+  /** Computed from source rows and explicit scope by the trusted statement preview. */
+  statementReconciliation?: AccountingStatementReconciliation;
+  /** Original bytes-only statement fingerprint, for replay of historical unscoped imports. */
+  statementFileFingerprint?: string;
 }
 
 export interface HouseholdBudget {

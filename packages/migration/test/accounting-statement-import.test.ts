@@ -788,6 +788,10 @@ test('statement surface previews without ledger writes, enforces household scope
   const payload = {
     fileName: 'synthetic-bank.csv',
     contentBase64: Buffer.from(statement).toString('base64'),
+    reconciliation: {
+      accountId: 'synthetic-statement-account', currency: 'TWD',
+      periodStart: '2025-10-01', periodEnd: '2025-10-31', openingBalance: 0, closingBalance: 750,
+    },
   };
 
   try {

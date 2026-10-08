@@ -37,7 +37,8 @@ export function runAccountingMigrationCommitInTransaction({
   const existing = transaction.findRunByFingerprint(
     plan.householdId,
     plan.sourceFingerprint,
-  );
+  ) ?? (plan.statementFileFingerprint !== undefined && plan.statementFileFingerprint !== plan.sourceFingerprint
+    ? transaction.findRunByFingerprint(plan.householdId, plan.statementFileFingerprint) : undefined);
   if (existing !== undefined) {
     return {
       status: 'existing',

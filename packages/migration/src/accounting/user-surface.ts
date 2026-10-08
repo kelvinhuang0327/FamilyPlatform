@@ -15,6 +15,7 @@ import type {
 } from './session-workflow.js';
 import type { AccountingTransactionInput } from './transactions.js';
 import { projectAccountingLedgerView } from './ledger-view.js';
+import { readStatementReconciliationInput } from './statement-reconciliation.js';
 import {
   calculateAccountingMonthlySummary,
   isValidAccountingMonth,
@@ -422,6 +423,15 @@ const renderStatementImportPanel = (): string => `
         </div>
         <label class="field-label" for="accounting-statement-currency">Currency for transactions (required when transaction rows are present)</label>
         <input id="accounting-statement-currency" data-testid="accounting-statement-currency" placeholder="e.g. TWD" autocomplete="off">
+        <fieldset data-testid="accounting-statement-reconciliation-inputs" hidden>
+          <legend>銀行 CSV 對帳</legend>
+          <p class="record-meta">請填寫這份帳單的單一帳戶、幣別、期間與期初／期末餘額。來源沒有帳戶／幣別欄時，以此宣告綁定整份 CSV。金額最多兩位小數；對帳相符後才能提交。逐行餘額若存在，也會逐行核對。</p>
+          <label class="field-label" for="statement-account">帳戶識別</label><input id="statement-account" data-reconciliation="accountId" maxlength="120" autocomplete="off">
+          <label class="field-label" for="statement-start">期間開始（期初在第一筆交易之前）</label><input id="statement-start" data-reconciliation="periodStart" type="date">
+          <label class="field-label" for="statement-end">期間結束（期末在最後一筆交易之後）</label><input id="statement-end" data-reconciliation="periodEnd" type="date">
+          <label class="field-label" for="statement-opening">來源期初餘額</label><input id="statement-opening" data-reconciliation="openingBalance" type="number" step="0.01">
+          <label class="field-label" for="statement-closing">來源期末餘額</label><input id="statement-closing" data-reconciliation="closingBalance" type="number" step="0.01">
+        </fieldset>
         <div class="import-actions">
           <button type="button" data-testid="accounting-statement-preview-button" disabled>Preview Statement</button>
           <button type="button" data-testid="accounting-statement-commit-button" disabled>Commit Statement</button>
@@ -435,6 +445,7 @@ const renderStatementImportPanel = (): string => `
           const passwordGroup = document.querySelector('[data-testid="accounting-statement-password-group"]');
           const passwordInput = document.querySelector('[data-testid="accounting-statement-password"]');
           const currencyInput = document.querySelector('[data-testid="accounting-statement-currency"]');
+          const reconciliationInputs = document.querySelector('[data-testid="accounting-statement-reconciliation-inputs"]');
           const previewButton = document.querySelector('[data-testid="accounting-statement-preview-button"]');
           const commitButton = document.querySelector('[data-testid="accounting-statement-commit-button"]');
           const status = document.querySelector('[data-testid="accounting-statement-status"]');
@@ -497,14 +508,39 @@ const renderStatementImportPanel = (): string => `
             if (data.balanceStatus === 'not_present') addText(summary, 'No balance snapshot was recovered from this statement format.');
             if (data.balanceStatus === 'rejected') addText(summary, 'Balance candidates were found but rejected; no invalid balance was committed.');
             addText(summary, 'Warnings: ' + data.warningCount + ' | Errors: ' + data.errorCount);
+            const reconciliation = data.reconciliation;
+            if (reconciliation) {
+              const panel = document.createElement('section');
+              panel.dataset.testid = 'accounting-statement-reconciliation';
+              const labels = { matched: '相符', mismatch: '不符', insufficient_data: '資料不足' };
+              addText(panel, '對帳：' + labels[reconciliation.status]);
+              if (!reconciliation.required) addText(panel, '此格式未納入本階段銀行 CSV 對帳。');
+              if (reconciliation.scope) {
+                const scope = reconciliation.scope;
+                addText(panel, '帳戶：' + scope.accountId + ' | 幣別：' + scope.currency + ' | 期間：' + scope.periodStart + ' 至 ' + scope.periodEnd);
+              }
+              const money = value => value === null ? '無法計算／未提供' : String(value);
+              addText(panel, '來源期初：' + money(reconciliation.openingBalance));
+              addText(panel, '存入：' + money(reconciliation.depositTotal) + ' | 支出：' + money(reconciliation.withdrawalTotal));
+              addText(panel, '預期期末：' + money(reconciliation.expectedClosingBalance));
+              addText(panel, '來源期末：' + money(reconciliation.sourceClosingBalance));
+              addText(panel, '差額（來源－預期）：' + money(reconciliation.difference));
+              if (reconciliation.firstMismatchRow) {
+                const row = reconciliation.firstMismatchRow;
+                addText(panel, '第一個不符列：' + row.rowNumber + ' | 預期餘額：' + row.expectedBalance + ' | 來源餘額：' + row.sourceBalance + ' | 差額：' + row.difference);
+              }
+              const reasons = { missing_or_invalid_scope: '補齊正確帳戶、幣別及期間', missing_or_invalid_opening_balance: '補齊正確期初餘額', missing_or_invalid_closing_balance: '補齊正確期末餘額', unparsed_rows: '有無法解析的交易列', no_transactions: '沒有可對帳交易', outside_period: '交易日期超出期間', unordered_dates: '交易未依日期正序排列', account_mismatch: '來源列帳戶不一致', currency_mismatch: '來源列幣別不一致', invalid_amount: '交易金額無法精確計算', amount_overflow: '金額超出可精確計算範圍', invalid_running_balance: '來源逐行餘額無法精確計算' };
+              for (const reason of reconciliation.reasons) if (reasons[reason]) addText(panel, reasons[reason]);
+              summary.appendChild(panel);
+            }
             if (data.rows.length > 0) {
               const table = document.createElement('table');
               table.className = 'preview-table';
-              table.innerHTML = '<thead><tr><th>Row</th><th>Date</th><th>Type</th><th>Amount</th><th>Category</th><th>Description</th></tr></thead>';
+              table.innerHTML = '<thead><tr><th>Row</th><th>Date</th><th>Type</th><th>Amount</th><th>Category</th><th>Description</th><th>Source balance</th></tr></thead>';
               const body = document.createElement('tbody');
               for (const row of data.rows) {
                 const tr = document.createElement('tr');
-                for (const value of [row.rowNumber, row.date, row.type, row.amount, row.mainCategory + (row.subCategory ? ' / ' + row.subCategory : ''), row.description]) {
+                for (const value of [row.rowNumber, row.date, row.type, row.amount, row.mainCategory + (row.subCategory ? ' / ' + row.subCategory : ''), row.description, row.runningBalance ?? '']) {
                   const td = document.createElement('td');
                   td.textContent = String(value);
                   tr.appendChild(td);
@@ -549,6 +585,7 @@ const renderStatementImportPanel = (): string => `
 
           fileInput.addEventListener('change', () => {
             selectedFile = fileInput.files?.[0] ?? null;
+            reconciliationInputs.hidden = !selectedFile || !/\\.csv$/i.test(selectedFile.name);
             resetPreview();
             resetPasswordState();
             previewButton.disabled = selectedFile === null;
@@ -569,12 +606,19 @@ const renderStatementImportPanel = (): string => `
           }
 
           currencyInput.addEventListener('input', () => {
+            if (previewData?.reconciliation.required) {
+              resetPreview(); setStatus('幣別已變更，請重新預覽對帳。', 'pending'); return;
+            }
             if (previewData) {
               const hasAcceptedRecords = previewData.acceptedRowCount + previewData.acceptedBalanceCount > 0;
               const currencyMissing = previewData.currencyRequired && currencyInput.value.trim() === '';
               commitButton.disabled = !hasAcceptedRecords || previewData.errorCount > 0 || currencyMissing;
             }
           });
+
+          reconciliationInputs.querySelectorAll('input').forEach(input => input.addEventListener('input', () => {
+            resetPreview(); setStatus('對帳資料已變更，請重新預覽。', 'pending');
+          }));
 
           previewButton.addEventListener('click', async () => {
             if (selectedFile === null) return;
@@ -586,6 +630,12 @@ const renderStatementImportPanel = (): string => `
                 fileName: selectedFile.name,
                 contentBase64: await base64For(selectedFile),
               };
+              if (/\\.csv$/i.test(selectedFile.name)) {
+                payload.reconciliation = { currency: currencyInput.value.trim() };
+                for (const input of reconciliationInputs.querySelectorAll('[data-reconciliation]')) {
+                  payload.reconciliation[input.dataset.reconciliation] = input.value.trim();
+                }
+              }
               if (passwordInput && passwordInput.value) {
                 payload.password = passwordInput.value;
               }
@@ -613,6 +663,10 @@ const renderStatementImportPanel = (): string => `
                   passwordInput.focus();
                 }
                 setStatus('Incorrect PDF password. Check the password and preview again.', 'error');
+              } else if (previewData.reconciliation.required && previewData.reconciliation.status !== 'matched') {
+                setStatus(previewData.reconciliation.status === 'mismatch'
+                  ? '對帳不符，提交已停用。請核對差額或第一個不符列後重新預覽。'
+                  : '對帳資料不足，提交已停用。請補齊來源與對帳資料後重新預覽。', 'error');
               } else if (previewData.errorCount > 0) {
                 setStatus('The statement has structural errors. Correct it and preview again.', 'error');
               } else if (previewData.acceptedRowCount + previewData.acceptedBalanceCount === 0) {
@@ -654,7 +708,7 @@ const renderStatementImportPanel = (): string => `
                 commitButton.disabled = false;
                 return;
               }
-              window.location.assign('/accounting?statementImported=1');
+              window.location.assign('/accounting?' + (result.body.data.status === 'existing' ? 'statementExisting=1' : 'statementImported=1'));
             } catch {
               setStatus('The statement could not be committed.', 'error');
               commitButton.disabled = false;
@@ -748,6 +802,7 @@ export function renderAccountingPage(
   options: {
     readonly imported?: boolean;
     readonly statementImported?: boolean;
+    readonly statementExisting?: boolean;
     readonly transactionStatus?: TransactionStatus;
     readonly budgetSaved?: boolean;
   } = {},
@@ -848,6 +903,7 @@ export function renderAccountingPage(
       </section>
       ${options.imported === true ? '<p class="state" data-testid="accounting-import-success">Import committed successfully. The ledger below is the refreshed canonical view.</p>' : ''}
       ${options.statementImported === true ? '<p class="state notice" data-testid="accounting-statement-import-success">Statement import committed successfully. The ledger below is the refreshed canonical view.</p>' : ''}
+      ${options.statementExisting === true ? '<p class="state notice" data-testid="accounting-statement-import-existing">這份來源已匯入，未新增交易；原有來源與帳戶資料維持既有紀錄。</p>' : ''}
       ${options.budgetSaved === true ? '<p class="state notice" data-testid="accounting-budget-success">Monthly budget saved successfully.</p>' : ''}
       ${transactionNotice}
       ${isEmpty ? '<p class="state empty" data-testid="accounting-empty">Your canonical Accounting ledger is empty.</p>' : ''}
@@ -981,7 +1037,7 @@ const decodeBase64 = (value: unknown): Uint8Array | undefined => {
 
 const parseStatementPreviewRequest = (value: unknown): AccountingStatementFileInput | undefined => {
   if (!isPlainObject(value)) return undefined;
-  if (!hasExactKeys(value, ['fileName', 'contentBase64']) && !hasExactKeys(value, ['fileName', 'contentBase64', 'password'])) {
+  if (Object.keys(value).some(key => !['fileName', 'contentBase64', 'password', 'reconciliation'].includes(key))) {
     return undefined;
   }
   if (!isNonEmptyString(value.fileName)) return undefined;
@@ -990,7 +1046,10 @@ const parseStatementPreviewRequest = (value: unknown): AccountingStatementFileIn
   const password = 'password' in value && typeof value.password === 'string' && value.password.length > 0
     ? value.password
     : undefined;
-  return { fileName: value.fileName, bytes, ...(password !== undefined ? { password } : {}) };
+  const reconciliation = 'reconciliation' in value ? readStatementReconciliationInput(value.reconciliation) : undefined;
+  if ('reconciliation' in value && reconciliation === undefined) return undefined;
+  return { fileName: value.fileName, bytes, ...(password !== undefined ? { password } : {}),
+    ...(reconciliation === undefined ? {} : { reconciliation }) };
 };
 
 const parseStatementCommitRequest = (value: unknown): {
@@ -1643,6 +1702,7 @@ export function createAccountingUserSurface(
           const pageOptions = {
             imported: url.searchParams.get('imported') === '1',
             statementImported: url.searchParams.get('statementImported') === '1',
+            statementExisting: url.searchParams.get('statementExisting') === '1',
             budgetSaved: url.searchParams.get('budgetSaved') === '1',
             ...(transactionStatus === undefined ? {} : { transactionStatus }),
           };

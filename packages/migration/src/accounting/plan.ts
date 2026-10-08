@@ -15,7 +15,10 @@ const migrationRunIdFor = (
 
 const cloneImportBatch = (
   importBatch: ImportBatchMetadata | undefined,
-): ImportBatchMetadata | undefined => importBatch === undefined ? undefined : { ...importBatch };
+): ImportBatchMetadata | undefined => importBatch === undefined ? undefined : {
+  ...importBatch,
+  ...(importBatch.statementScope ? { statementScope: { ...importBatch.statementScope } } : {}),
+};
 
 export function planAccountingMigration(
   preview: AccountingMigrationPreview,
@@ -31,6 +34,14 @@ export function planAccountingMigration(
       message: 'The Accounting preview contains errors and cannot be committed.',
       previewIssues: previewErrors.map(issue => ({ ...issue })),
     });
+  }
+
+  const reconciliation = preview.statementReconciliation;
+  if (reconciliation?.required && (reconciliation.status !== 'matched' || !reconciliation.scope
+    || preview.acceptedTransactions.some(transaction =>
+      currencyByTransactionLegacyId[transaction.legacyId] !== reconciliation.scope!.currency))) {
+    issues.push({ code: 'PREVIEW_HAS_ERRORS', path: '$.statement.reconciliation',
+      message: 'Bank CSV reconciliation must match, using the currency bound to its trusted preview.' });
   }
 
   for (const transaction of preview.acceptedTransactions) {
@@ -61,6 +72,7 @@ export function planAccountingMigration(
     sourceSystem: preview.sourceSystem,
     sourceVersion: preview.sourceVersion,
     sourceFingerprint: preview.sourceFingerprint,
+    ...(preview.statementFileFingerprint === undefined ? {} : { statementFileFingerprint: preview.statementFileFingerprint }),
     transactions: preview.acceptedTransactions.map(transaction => {
       const sourceImportBatch = cloneImportBatch(transaction.importBatch);
       return {
@@ -71,6 +83,7 @@ export function planAccountingMigration(
         occurredOn: transaction.date,
         direction: transaction.type,
         sourceMagnitude: transaction.amount,
+        ...(transaction.runningBalance === undefined ? {} : { sourceRunningBalance: transaction.runningBalance }),
         currency: currencyByTransactionLegacyId[transaction.legacyId] as string,
         sourceBankLabel: transaction.bank,
         sourceMemberLabel: transaction.member,

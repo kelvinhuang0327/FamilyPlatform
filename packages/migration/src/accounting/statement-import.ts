@@ -2,6 +2,7 @@ import { TextDecoder } from 'node:util';
 import * as XLSX from 'xlsx';
 import type { TransactionType } from '@family-platform/domain';
 import { isSupportedLegacyDate } from '../family-platform-v2/accounting.js';
+import { statementMinorUnits } from './statement-reconciliation.js';
 import {
   extractAccountingPdfText,
   type AccountingPdfIssueCode,
@@ -47,6 +48,9 @@ export interface AccountingStatementRow {
   readonly mainCategory: string;
   readonly subCategory: string;
   readonly description: string;
+  readonly runningBalance?: number;
+  readonly accountId?: string;
+  readonly currency?: string;
 }
 
 export interface AccountingStatementRejectedRow {
@@ -79,6 +83,7 @@ export interface AccountingStatementParseResult {
   readonly acceptedBalances: readonly AccountingStatementBalanceCandidate[];
   readonly rejectedBalances: readonly AccountingStatementRejectedBalance[];
   readonly fileIssues: readonly AccountingStatementFileIssue[];
+  readonly bankCsv?: true;
 }
 
 interface ParsedNumber {
@@ -156,11 +161,15 @@ const isSupportedExtension = (
   return undefined;
 };
 
+const csvRowStartLines = new WeakMap<readonly unknown[], number>();
+
 const parseCsv = (text: string): readonly string[][] => {
   const rows: string[][] = [];
   let row: string[] = [];
   let field = '';
   let inQuotes = false;
+  let lineNumber = 1;
+  let rowStartLine = 1;
 
   const pushField = (): void => {
     row.push(field);
@@ -169,7 +178,7 @@ const parseCsv = (text: string): readonly string[][] => {
 
   const pushRow = (): void => {
     pushField();
-    if (!isBlankRow(row)) rows.push(row);
+    if (!isBlankRow(row)) { csvRowStartLines.set(row, rowStartLine); rows.push(row); }
     row = [];
   };
 
@@ -187,6 +196,7 @@ const parseCsv = (text: string): readonly string[][] => {
         }
       } else {
         field += character;
+        if (character === '\n' || (character === '\r' && text[index + 1] !== '\n')) lineNumber++;
       }
       continue;
     }
@@ -200,8 +210,10 @@ const parseCsv = (text: string): readonly string[][] => {
     } else if (character === '\r') {
       if (text[index + 1] === '\n') index += 1;
       pushRow();
+      lineNumber++; rowStartLine = lineNumber;
     } else if (character === '\n') {
       pushRow();
+      lineNumber++; rowStartLine = lineNumber;
     } else {
       field += character;
     }
@@ -323,27 +335,50 @@ const indexOfHeader = (
 const parseBankRows = (
   header: readonly unknown[],
   rows: readonly (readonly unknown[])[],
+  bankCsv = false,
 ): { acceptedRows: AccountingStatementRow[]; rejectedRows: AccountingStatementRejectedRow[] } => {
   const dateIndex = indexOfHeader(header, value => value.includes('交易日期') || value.includes('日期'));
   const summaryIndex = indexOfHeader(header, value => value.includes('摘要'));
   const withdrawalIndex = indexOfHeader(header, value => value.includes('提款'));
   const depositIndex = indexOfHeader(header, value => value.includes('存款'));
   const remarkIndex = indexOfHeader(header, value => value.includes('備註') || value.includes('轉入帳戶'));
+  const balanceIndex = indexOfHeader(header, value => value.includes('餘額'));
+  const accountIndex = indexOfHeader(header, value => /^(帳號|帳戶|accountId)$/i.test(value));
+  const currencyIndex = indexOfHeader(header, value => /^(幣別|currency)$/i.test(value));
   const acceptedRows: AccountingStatementRow[] = [];
   const rejectedRows: AccountingStatementRejectedRow[] = [];
 
   rows.forEach((row, rowIndex) => {
-    const rowNumber = rowIndex + 2;
+    const rowNumber = bankCsv ? csvRowStartLines.get(row) ?? rowIndex + 2 : rowIndex + 2;
     const date = normalizeRocDate(row[dateIndex]);
     if (date === undefined) {
       rejectedRows.push(rejectedRow(rowNumber, 'invalid_date', 'Date must be a valid ROC date such as 114/10/03.'));
       return;
     }
 
-    const withdrawal = parseNumber(row[withdrawalIndex]);
-    const deposit = parseNumber(row[depositIndex]);
+    const bankAmount = (value: unknown): ParsedNumber => {
+      if (!bankCsv) return parseNumber(value);
+      if (textValue(value) === '') return { value: 0, present: false };
+      const minor = statementMinorUnits(value);
+      return minor === undefined || minor < 0
+        ? { value: 0, present: true, issue: 'invalid_amount' }
+        : { value: minor / 100, present: true };
+    };
+    const withdrawal = bankAmount(row[withdrawalIndex]);
+    const deposit = bankAmount(row[depositIndex]);
     if (withdrawal.issue !== undefined || deposit.issue !== undefined) {
       rejectedRows.push(rejectedRow(rowNumber, 'invalid_amount', 'Withdrawal and deposit amounts must be finite, non-negative numbers.'));
+      return;
+    }
+
+    if (bankCsv && withdrawal.value > 0 && deposit.value > 0) {
+      rejectedRows.push(rejectedRow(rowNumber, 'invalid_amount', 'A bank CSV row cannot contain both a positive withdrawal and deposit.'));
+      return;
+    }
+    const rawBalance = balanceIndex < 0 ? '' : textValue(row[balanceIndex]);
+    const runningBalance = bankCsv && rawBalance !== '' ? statementMinorUnits(rawBalance) : undefined;
+    if (bankCsv && rawBalance !== '' && runningBalance === undefined) {
+      rejectedRows.push(rejectedRow(rowNumber, 'invalid_amount', 'Running balance must be a complete decimal with at most two decimal places.'));
       return;
     }
 
@@ -367,6 +402,9 @@ const parseBankRows = (
       mainCategory: category.main,
       subCategory: category.sub,
       description: `${summary}${remark ? ` - ${remark}` : ''}`,
+      ...(runningBalance === undefined ? {} : { runningBalance: runningBalance / 100 }),
+      ...(bankCsv && accountIndex >= 0 ? { accountId: textValue(row[accountIndex]) } : {}),
+      ...(bankCsv && currencyIndex >= 0 ? { currency: textValue(row[currencyIndex]) } : {}),
     });
   });
 
@@ -689,7 +727,7 @@ const parseMatrix = (
 
   const dataRows = matrix.slice(1).filter(row => !isBlankRow(row));
   const parsed = mode === 'bank'
-    ? parseBankRows(header, dataRows)
+    ? parseBankRows(header, dataRows, format === 'csv')
     : parseStandardRows(dataRows);
   return {
     format,
@@ -700,6 +738,7 @@ const parseMatrix = (
     acceptedBalances: [],
     rejectedBalances: [],
     fileIssues: [],
+    ...(format === 'csv' && mode === 'bank' ? { bankCsv: true as const } : {}),
   };
 };
 
