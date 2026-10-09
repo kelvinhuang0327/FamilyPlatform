@@ -25,15 +25,15 @@ const singleScope = { ...scope, openingBalance: '1200', closingBalance: '1150' }
 
 async function preview(ctx: SessionWorkflowContext, bytes = first, reconciliation = scope, who = actor) {
   const result = await ctx.workflow.startStatementPreview(who, { fileName: 'synthetic.csv', bytes, reconciliation });
-  assert.equal(result.status, 'success'); if (result.status !== 'success') throw new Error(result.error.code);
+  if (result.status !== 'success') assert.fail(result.error.code);
   return result.value;
 }
 async function commit(ctx: SessionWorkflowContext, id: string, ack = false, who = actor, currency = 'TWD') {
   const plan = await ctx.workflow.prepareStatementPlan(who, id, currency, undefined, ack);
-  assert.equal(plan.status, 'success'); if (plan.status !== 'success') throw new Error(plan.error.code);
+  if (plan.status !== 'success') assert.fail(plan.error.code);
   assert.equal(plan.value.ready, true);
   const result = await ctx.workflow.commitStatementPlan(who, plan.value.planSessionId);
-  assert.equal(result.status, 'success'); if (result.status !== 'success') throw new Error(result.error.code);
+  if (result.status !== 'success') assert.fail(result.error.code);
   return result.value;
 }
 async function seed(ctx: SessionWorkflowContext) { const p = await preview(ctx); await commit(ctx, p.previewSessionId); }

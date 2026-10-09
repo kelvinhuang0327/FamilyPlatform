@@ -176,6 +176,7 @@ const mapWorkflowError = (
     case 'session_unavailable':
       return 'resource_unavailable';
     case 'plan_not_ready':
+    case 'duplicate_confirmation_required':
       return 'operation_conflict';
     case 'invalid_transaction':
     case 'invalid_budget':
