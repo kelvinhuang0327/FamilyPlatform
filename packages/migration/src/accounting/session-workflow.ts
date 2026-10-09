@@ -14,6 +14,7 @@ import type {
   AccountingSessionId,
   AccountingSessionIdGenerator,
   AccountingStatementReconciliation,
+  AccountingStatementDuplicateCheck,
   Clock,
   HouseholdBudget,
   HouseholdBudgetInput,
@@ -57,10 +58,12 @@ import type {
 } from './session-repository.js';
 import { projectAccountingLedgerView } from './ledger-view.js';
 import { projectAccountingRollbackView } from './rollback-view.js';
+import { compareStatementTransactions, inspectStatementDuplicates } from './statement-duplicates.js';
 
 export type AccountingSessionWorkflowErrorCode =
   | 'session_unavailable'
   | 'plan_not_ready'
+  | 'duplicate_confirmation_required'
   | AccountingMigrationServiceErrorCode;
 
 export interface AccountingSessionWorkflowError {
@@ -122,6 +125,7 @@ export interface AccountingStatementPreviewRow {
   readonly subCategory: string;
   readonly description: string;
   readonly runningBalance?: number;
+  readonly referenceId?: string;
 }
 
 export interface AccountingStatementPreviewRejection {
@@ -161,6 +165,7 @@ export interface AccountingStatementPreviewSummary {
   readonly balances: readonly AccountingStatementPreviewBalance[];
   readonly rejections: readonly AccountingStatementPreviewRejection[];
   readonly reconciliation: AccountingStatementReconciliation;
+  readonly duplicateCheck: AccountingStatementDuplicateCheck;
 }
 
 export interface AccountingMigrationSessionWorkflowDependencies {
@@ -193,12 +198,14 @@ export interface AccountingMigrationSessionWorkflow {
     previewSessionId: AccountingSessionId,
     currencyByTransactionLegacyId: CurrencyByTransactionLegacyId,
     authorizationEpoch?: string,
+    acknowledgePossibleDuplicates?: boolean,
   ): Promise<AccountingSessionWorkflowResult<AccountingPlanSessionSummary>>;
   prepareStatementPlan(
     actor: AccountingActorContext,
     previewSessionId: AccountingSessionId,
     currency: string,
     authorizationEpoch?: string,
+    acknowledgePossibleDuplicates?: boolean,
   ): Promise<AccountingSessionWorkflowResult<AccountingPlanSessionSummary>>;
   commitPlan(
     actor: AccountingActorContext,
@@ -288,6 +295,11 @@ const sessionUnavailable = (): SessionUnavailableResult => ({
 const planNotReady = (): SessionUnavailableResult => ({
   status: 'error',
   error: { code: 'plan_not_ready', message: 'The migration plan is not ready to commit.' },
+});
+
+const duplicateConfirmationRequired = (): SessionUnavailableResult => ({
+  status: 'error', error: { code: 'duplicate_confirmation_required',
+    message: 'Preview and review possible duplicate transactions before explicitly importing every row.' },
 });
 
 const accountingOperationFailed = (): SessionUnavailableResult => ({
@@ -411,6 +423,7 @@ const statementPreviewFor = (
       subCategory: row.subCategory,
       description: row.description,
       ...(row.runningBalance === undefined ? {} : { runningBalance: row.runningBalance }),
+      ...(row.referenceId === undefined ? {} : { referenceId: row.referenceId }),
       importBatch,
       createdAt,
       updatedAt: createdAt,
@@ -521,6 +534,7 @@ const statementPreviewSummaryFor = (
   parsed: AccountingStatementParseResult,
   fileName: string,
   reconciliation: AccountingStatementReconciliation,
+  duplicateCheck: AccountingStatementDuplicateCheck,
 ): AccountingStatementPreviewSummary => ({
   previewSessionId,
   expiresAt,
@@ -537,9 +551,10 @@ const statementPreviewSummaryFor = (
     : parsed.rejectedBalances.length > 0
       ? 'rejected'
       : 'not_present',
-  duplicateCount: 0,
+  duplicateCount: duplicateCheck.possibleDuplicateCount,
   errorCount: parsed.fileIssues.length + (reconciliation.required && reconciliation.status !== 'matched' ? 1 : 0),
   warningCount: parsed.rejectedRows.length
+    + (duplicateCheck.possibleDuplicateCount > 0 ? 1 : 0)
     + parsed.rejectedBalances.length
     + (parsed.acceptedRows.length > 0 ? 1 : 0),
   currencyRequired: parsed.acceptedRows.length > 0,
@@ -552,6 +567,7 @@ const statementPreviewSummaryFor = (
     subCategory: row.subCategory,
     description: statementPreviewText(row.description),
     ...(row.runningBalance === undefined ? {} : { runningBalance: row.runningBalance }),
+    ...(row.referenceId === undefined ? {} : { referenceId: row.referenceId }),
   })),
   balances: parsed.acceptedBalances.slice(0, STATEMENT_PREVIEW_ROW_LIMIT).map((balance: AccountingStatementBalanceCandidate) => ({
     lineNumber: balance.lineNumber,
@@ -579,6 +595,7 @@ const statementPreviewSummaryFor = (
     })),
   ],
   reconciliation,
+  duplicateCheck,
 });
 
 export function createAccountingMigrationSessionWorkflow(
@@ -700,6 +717,13 @@ export function createAccountingMigrationSessionWorkflow(
           reconciliation,
         );
         if (reconciliation.required) preview.statementFileFingerprint = statementFileFingerprint;
+        const ledgerResult = reconciliation.required && reconciliation.status === 'matched'
+          ? await workflow.readLedger(actor) : undefined;
+        if (ledgerResult?.status === 'error') return passThroughError(ledgerResult);
+        const duplicateCheck = inspectStatementDuplicates(preview, ledgerResult?.value ?? {
+          householdId: actor.householdId, transactions: [], balances: [], migrationRuns: [],
+        });
+        preview.statementDuplicateCheck = duplicateCheck;
         const previewSessionId = requireGeneratedId(sessionIdGenerator.generate());
         const createdAt = clock.now();
         const expiresAt = createdAt + sessionTtlMs;
@@ -715,7 +739,7 @@ export function createAccountingMigrationSessionWorkflow(
         });
         return {
           status: 'success',
-          value: statementPreviewSummaryFor(previewSessionId, expiresAt, parsed, fileName, reconciliation),
+          value: statementPreviewSummaryFor(previewSessionId, expiresAt, parsed, fileName, reconciliation, duplicateCheck),
         };
       } catch {
         return accountingOperationFailed();
@@ -727,16 +751,27 @@ export function createAccountingMigrationSessionWorkflow(
       previewSessionId,
       currencyByTransactionLegacyId,
       authorizationEpoch = UNSPECIFIED_AUTHORIZATION_EPOCH,
+      acknowledgePossibleDuplicates = false,
     ) {
       const previewSession = resolvePreviewSession(actor, authorizationEpoch, previewSessionId);
       if (previewSession === undefined || previewSession.preview === undefined) {
         return sessionUnavailable();
       }
 
+      let preview = previewSession.preview;
+      if (preview.statementDuplicateCheck && preview.statementDuplicateCheck.status !== 'not_checked') {
+        const ledgerResult = await workflow.readLedger(actor);
+        if (ledgerResult.status === 'error') return passThroughError(ledgerResult);
+        const current = inspectStatementDuplicates(preview, ledgerResult.value);
+        if (current.status === 'possible_duplicates' && (acknowledgePossibleDuplicates !== true
+          || current.matchFingerprint !== preview.statementDuplicateCheck.matchFingerprint)) return duplicateConfirmationRequired();
+        preview = { ...preview, statementDuplicateCheck: current };
+      }
       const result = await service.planAccountingMigration({
         actor,
-        preview: previewSession.preview,
+        preview,
         currencyByTransactionLegacyId,
+        acknowledgePossibleDuplicates,
       });
       if (result.status === 'error') return passThroughError(result);
 
@@ -783,6 +818,7 @@ export function createAccountingMigrationSessionWorkflow(
       previewSessionId,
       currency,
       authorizationEpoch = UNSPECIFIED_AUTHORIZATION_EPOCH,
+      acknowledgePossibleDuplicates = false,
     ) {
       const previewSession = resolvePreviewSession(actor, authorizationEpoch, previewSessionId);
       if (previewSession === undefined || previewSession.preview === undefined) {
@@ -800,6 +836,7 @@ export function createAccountingMigrationSessionWorkflow(
         previewSessionId,
         currencyByTransactionLegacyId,
         authorizationEpoch,
+        acknowledgePossibleDuplicates,
       );
     },
 
@@ -825,6 +862,15 @@ export function createAccountingMigrationSessionWorkflow(
       const plan = planSession.plan;
       if (plan === undefined || plan.status !== 'ready') return planNotReady();
 
+      if (plan.plan.statementDuplicateGuard) {
+        const ledger = await workflow.readLedger(actor);
+        if (ledger.status === 'error') return passThroughError(ledger);
+        const exactReplay = ledger.value.migrationRuns.some(run => run.sourceFingerprint === plan.plan.sourceFingerprint
+          || run.sourceFingerprint === plan.plan.statementFileFingerprint);
+        if (!exactReplay && compareStatementTransactions(plan.plan.transactions, ledger.value.transactions).matchFingerprint
+          !== plan.plan.statementDuplicateGuard.matchFingerprint) return duplicateConfirmationRequired();
+      }
+
       if (hasAtomicPlanCommit(sessionRepository)) {
         const authResult = await authorizeAccountingOperation(
           authorization,
@@ -844,6 +890,7 @@ export function createAccountingMigrationSessionWorkflow(
           clock,
         });
         if (claim.status === 'lost') return sessionUnavailable();
+        if (claim.status === 'duplicates_changed') return duplicateConfirmationRequired();
         if (claim.status === 'not_ready') return planNotReady();
 
         const sanitized = sanitizeCommitResult(claim.value);

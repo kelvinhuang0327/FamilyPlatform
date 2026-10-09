@@ -16,7 +16,7 @@ import type {
   AccountingMigrationRepository,
   AccountingMigrationRepositoryTransaction,
 } from './repository.js';
-import { runAccountingMigrationCommitInTransaction } from './commit.js';
+import { AccountingStatementDuplicatesChangedError, runAccountingMigrationCommitInTransaction } from './commit.js';
 import type {
   AccountingAtomicPlanCommitCapable,
   AccountingSessionClaimResult,
@@ -212,7 +212,7 @@ const isCommittedTransaction = (
     'sourceSubCategoryLabel',
     'sourceDescription',
   ];
-  return hasOnlyKeys(value, required, ['sourceImportBatch', 'sourceRunningBalance'])
+  return hasOnlyKeys(value, required, ['sourceImportBatch', 'sourceRunningBalance', 'sourceReferenceId'])
     && required
       .filter(key => key !== 'sourceMagnitude' && key !== 'direction')
       .every(key => hasString(value, key))
@@ -220,6 +220,9 @@ const isCommittedTransaction = (
     && hasNumber(value, 'sourceMagnitude')
     && (value.sourceRunningBalance === undefined
       || (typeof value.sourceRunningBalance === 'number' && Number.isFinite(value.sourceRunningBalance)))
+    && (value.sourceReferenceId === undefined || (typeof value.sourceReferenceId === 'string'
+      && value.sourceReferenceId.length > 0 && value.sourceReferenceId.length <= 120
+      && !/[\u0000-\u001f]/.test(value.sourceReferenceId)))
     && (
       !Object.hasOwn(value, 'sourceImportBatch')
       || value.sourceImportBatch === undefined
@@ -756,6 +759,7 @@ implements AccountingMigrationRepository, AccountingSessionRepository, Accountin
 
   #createTransaction(): AccountingMigrationRepositoryTransaction {
     return {
+      listActiveTransactions: householdId => this.listActiveTransactions(householdId),
       findRunByFingerprint: (householdId, sourceFingerprint) => databaseCall(() => {
         const row = this.#database.prepare(`
           SELECT household_id, migration_run_id, source_fingerprint, status, payload
@@ -1131,6 +1135,7 @@ implements AccountingMigrationRepository, AccountingSessionRepository, Accountin
   }):
     | { readonly status: 'claimed'; readonly value: AccountingCommitResult }
     | { readonly status: 'lost' }
+    | { readonly status: 'duplicates_changed' }
     | { readonly status: 'not_ready' } {
     this.#assertOpen();
     databaseCall(() => this.#database.exec('BEGIN IMMEDIATE'));
@@ -1179,6 +1184,7 @@ implements AccountingMigrationRepository, AccountingSessionRepository, Accountin
       return { status: 'claimed', value: commitResult };
     } catch (error) {
       this.#rollbackOnError();
+      if (error instanceof AccountingStatementDuplicatesChangedError) return { status: 'duplicates_changed' };
       throw error instanceof Error && error.name === 'AccountingMigrationRepositoryError'
         ? error
         : publicError(OPERATION_FAILURE);

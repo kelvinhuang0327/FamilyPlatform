@@ -7,6 +7,8 @@ import type {
 } from '@family-platform/domain';
 
 export interface AccountingMigrationRepositoryTransaction {
+  /** Optional on older adapters; guarded statement commits reject unsupported adapters safely. */
+  listActiveTransactions?(householdId: HouseholdId): CommittedImportedTransaction[];
   findRunByFingerprint(
     householdId: HouseholdId,
     sourceFingerprint: string,

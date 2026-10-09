@@ -41,6 +41,19 @@ export interface ImportBatchMetadata {
   statementScope?: AccountingStatementScope;
 }
 
+export interface AccountingStatementDuplicateCheck {
+  readonly status: 'not_checked' | 'no_candidates' | 'possible_duplicates' | 'source_already_imported';
+  readonly possibleDuplicateCount: number;
+  /** Binds confirmation to the exact compared candidate/ledger matches. */
+  readonly matchFingerprint: string;
+  readonly matches: readonly {
+    readonly rowNumber: number;
+    readonly existingTransactionId: string;
+    readonly existingSourceFileName?: string;
+    readonly reason: 'same_reference' | 'same_details' | 'incomplete_details';
+  }[];
+}
+
 interface NormalizedAccountingItem {
   householdId: HouseholdId;
   sourceSystem: AccountingSourceSystem;
@@ -60,6 +73,7 @@ export interface NormalizedTransactionPreview extends NormalizedAccountingItem {
   subCategory: string;
   description: string;
   runningBalance?: number;
+  referenceId?: string;
   importBatch?: ImportBatchMetadata;
   createdAt: number;
   updatedAt: number;
@@ -142,6 +156,7 @@ export interface AccountingMigrationPreview {
   statementReconciliation?: AccountingStatementReconciliation;
   /** Original bytes-only statement fingerprint, for replay of historical unscoped imports. */
   statementFileFingerprint?: string;
+  statementDuplicateCheck?: AccountingStatementDuplicateCheck;
 }
 
 export interface HouseholdBudget {

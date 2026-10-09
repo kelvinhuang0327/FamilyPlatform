@@ -24,6 +24,7 @@ export type AccountingStatementIssueCode =
   | 'no_valid_transaction_sheet'
   | 'invalid_date'
   | 'invalid_amount'
+  | 'invalid_reference'
   | 'unsupported_transaction_type'
   | 'missing_balance_date'
   | 'invalid_balance_date'
@@ -51,6 +52,7 @@ export interface AccountingStatementRow {
   readonly runningBalance?: number;
   readonly accountId?: string;
   readonly currency?: string;
+  readonly referenceId?: string;
 }
 
 export interface AccountingStatementRejectedRow {
@@ -345,6 +347,7 @@ const parseBankRows = (
   const balanceIndex = indexOfHeader(header, value => value.includes('餘額'));
   const accountIndex = indexOfHeader(header, value => /^(帳號|帳戶|accountId)$/i.test(value));
   const currencyIndex = indexOfHeader(header, value => /^(幣別|currency)$/i.test(value));
+  const referenceIndex = indexOfHeader(header, value => /^(交易編號|交易序號|參考編號|referenceId|transactionId)$/i.test(value));
   const acceptedRows: AccountingStatementRow[] = [];
   const rejectedRows: AccountingStatementRejectedRow[] = [];
 
@@ -376,6 +379,11 @@ const parseBankRows = (
       return;
     }
     const rawBalance = balanceIndex < 0 ? '' : textValue(row[balanceIndex]);
+    const referenceId = bankCsv && referenceIndex >= 0 ? textValue(row[referenceIndex]) : '';
+    if (referenceId.length > 120 || /[\u0000-\u001f]/.test(referenceId)) {
+      rejectedRows.push(rejectedRow(rowNumber, 'invalid_reference', 'Transaction reference must be at most 120 characters without control characters.'));
+      return;
+    }
     const runningBalance = bankCsv && rawBalance !== '' ? statementMinorUnits(rawBalance) : undefined;
     if (bankCsv && rawBalance !== '' && runningBalance === undefined) {
       rejectedRows.push(rejectedRow(rowNumber, 'invalid_amount', 'Running balance must be a complete decimal with at most two decimal places.'));
@@ -405,6 +413,7 @@ const parseBankRows = (
       ...(runningBalance === undefined ? {} : { runningBalance: runningBalance / 100 }),
       ...(bankCsv && accountIndex >= 0 ? { accountId: textValue(row[accountIndex]) } : {}),
       ...(bankCsv && currencyIndex >= 0 ? { currency: textValue(row[currencyIndex]) } : {}),
+      ...(referenceId ? { referenceId } : {}),
     });
   });
 

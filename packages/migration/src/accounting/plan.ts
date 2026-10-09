@@ -23,6 +23,7 @@ const cloneImportBatch = (
 export function planAccountingMigration(
   preview: AccountingMigrationPreview,
   currencyByTransactionLegacyId: CurrencyByTransactionLegacyId,
+  acknowledgePossibleDuplicates = false,
 ): AccountingMigrationPlanResult {
   const issues: AccountingMigrationPlanIssue[] = [];
   const previewErrors = preview.issues.filter(issue => issue.severity === 'error');
@@ -37,6 +38,11 @@ export function planAccountingMigration(
   }
 
   const reconciliation = preview.statementReconciliation;
+  const duplicateCheck = preview.statementDuplicateCheck;
+  if (duplicateCheck?.status === 'possible_duplicates' && acknowledgePossibleDuplicates !== true) {
+    issues.push({ code: 'PREVIEW_HAS_ERRORS', path: '$.statement.duplicates',
+      message: 'Review possible duplicate transactions and explicitly confirm importing every row.' });
+  }
   if (reconciliation?.required && (reconciliation.status !== 'matched' || !reconciliation.scope
     || preview.acceptedTransactions.some(transaction =>
       currencyByTransactionLegacyId[transaction.legacyId] !== reconciliation.scope!.currency))) {
@@ -73,6 +79,8 @@ export function planAccountingMigration(
     sourceVersion: preview.sourceVersion,
     sourceFingerprint: preview.sourceFingerprint,
     ...(preview.statementFileFingerprint === undefined ? {} : { statementFileFingerprint: preview.statementFileFingerprint }),
+    ...(duplicateCheck && duplicateCheck.status !== 'not_checked'
+      ? { statementDuplicateGuard: { matchFingerprint: duplicateCheck.matchFingerprint } } : {}),
     transactions: preview.acceptedTransactions.map(transaction => {
       const sourceImportBatch = cloneImportBatch(transaction.importBatch);
       return {
@@ -84,6 +92,7 @@ export function planAccountingMigration(
         direction: transaction.type,
         sourceMagnitude: transaction.amount,
         ...(transaction.runningBalance === undefined ? {} : { sourceRunningBalance: transaction.runningBalance }),
+        ...(transaction.referenceId === undefined ? {} : { sourceReferenceId: transaction.referenceId }),
         currency: currencyByTransactionLegacyId[transaction.legacyId] as string,
         sourceBankLabel: transaction.bank,
         sourceMemberLabel: transaction.member,

@@ -436,6 +436,11 @@ const renderStatementImportPanel = (): string => `
           <button type="button" data-testid="accounting-statement-preview-button" disabled>Preview Statement</button>
           <button type="button" data-testid="accounting-statement-commit-button" disabled>Commit Statement</button>
         </div>
+        <div data-testid="accounting-statement-duplicate-review" hidden>
+          <p>疑似重複僅供核對，不會自動排除交易。如果重疊交易不應再次入帳，請取消、修正來源後重新預覽。</p>
+          <label><input type="checkbox" data-testid="accounting-statement-duplicate-ack"> 已核對疑似重複提醒，仍匯入全部交易</label>
+          <button type="button" data-testid="accounting-statement-cancel-button">取消本次預覽</button>
+        </div>
         <p class="state" data-testid="accounting-statement-status" aria-live="polite">Choose a .csv, .xlsx, or .pdf file, then preview it.</p>
         <div class="import-summary" data-testid="accounting-statement-preview-summary" hidden></div>
       </section>
@@ -446,6 +451,9 @@ const renderStatementImportPanel = (): string => `
           const passwordInput = document.querySelector('[data-testid="accounting-statement-password"]');
           const currencyInput = document.querySelector('[data-testid="accounting-statement-currency"]');
           const reconciliationInputs = document.querySelector('[data-testid="accounting-statement-reconciliation-inputs"]');
+          const duplicateReview = document.querySelector('[data-testid="accounting-statement-duplicate-review"]');
+          const duplicateAck = document.querySelector('[data-testid="accounting-statement-duplicate-ack"]');
+          const cancelButton = document.querySelector('[data-testid="accounting-statement-cancel-button"]');
           const previewButton = document.querySelector('[data-testid="accounting-statement-preview-button"]');
           const commitButton = document.querySelector('[data-testid="accounting-statement-commit-button"]');
           const status = document.querySelector('[data-testid="accounting-statement-status"]');
@@ -467,6 +475,8 @@ const renderStatementImportPanel = (): string => `
           const resetPreview = () => {
             previewSessionId = null;
             previewData = null;
+            duplicateReview.hidden = true;
+            duplicateAck.checked = false;
             commitButton.disabled = true;
             summary.hidden = true;
             summary.replaceChildren();
@@ -533,14 +543,26 @@ const renderStatementImportPanel = (): string => `
               for (const reason of reconciliation.reasons) if (reasons[reason]) addText(panel, reasons[reason]);
               summary.appendChild(panel);
             }
+            const duplicateCheck = data.duplicateCheck;
+            if (duplicateCheck?.status === 'possible_duplicates') {
+              const panel = document.createElement('section');
+              panel.dataset.testid = 'accounting-statement-possible-duplicates';
+              addText(panel, '疑似重複：' + duplicateCheck.possibleDuplicateCount + ' 筆；全部交易仍保留。請核對後確認或取消。');
+              const reasons = { same_reference: '交易識別碼一致', same_details: '日期、方向、金額及摘要一致', incomplete_details: '識別資訊不足，需要人工確認' };
+              for (const match of duplicateCheck.matches) addText(panel, '來源列 ' + match.rowNumber + ' | 既有來源：' + (match.existingSourceFileName || '帳本既有交易') + ' | ' + reasons[match.reason]);
+              if (duplicateCheck.possibleDuplicateCount > duplicateCheck.matches.length) addText(panel, '僅顯示前 ' + duplicateCheck.matches.length + ' 筆提醒；確認將匯入全部交易。');
+              summary.appendChild(panel);
+              duplicateReview.hidden = false;
+            } else if (duplicateCheck?.status === 'source_already_imported') addText(summary, '此來源已有匯入紀錄；重送不新增交易。');
+            else if (duplicateCheck?.status === 'no_candidates') addText(summary, '目前可比較的同帳戶／幣別記錄中未發現疑似重複。');
             if (data.rows.length > 0) {
               const table = document.createElement('table');
               table.className = 'preview-table';
-              table.innerHTML = '<thead><tr><th>Row</th><th>Date</th><th>Type</th><th>Amount</th><th>Category</th><th>Description</th><th>Source balance</th></tr></thead>';
+              table.innerHTML = '<thead><tr><th>Row</th><th>Date</th><th>Type</th><th>Amount</th><th>Category</th><th>Description</th><th>Source balance</th><th>Reference</th></tr></thead>';
               const body = document.createElement('tbody');
               for (const row of data.rows) {
                 const tr = document.createElement('tr');
-                for (const value of [row.rowNumber, row.date, row.type, row.amount, row.mainCategory + (row.subCategory ? ' / ' + row.subCategory : ''), row.description, row.runningBalance ?? '']) {
+                for (const value of [row.rowNumber, row.date, row.type, row.amount, row.mainCategory + (row.subCategory ? ' / ' + row.subCategory : ''), row.description, row.runningBalance ?? '', row.referenceId ?? '']) {
                   const td = document.createElement('td');
                   td.textContent = String(value);
                   tr.appendChild(td);
@@ -620,6 +642,15 @@ const renderStatementImportPanel = (): string => `
             resetPreview(); setStatus('對帳資料已變更，請重新預覽。', 'pending');
           }));
 
+          duplicateAck.addEventListener('change', () => {
+            commitButton.disabled = !previewData || previewData.errorCount > 0
+              || (previewData.currencyRequired && currencyInput.value.trim() === '')
+              || (previewData.duplicateCheck?.status === 'possible_duplicates' && !duplicateAck.checked);
+          });
+          cancelButton.addEventListener('click', () => {
+            resetPreview(); setStatus('本次預覽已取消，未提交交易；可重新預覽。', 'pending');
+          });
+
           previewButton.addEventListener('click', async () => {
             if (selectedFile === null) return;
             resetPreview();
@@ -682,6 +713,7 @@ const renderStatementImportPanel = (): string => `
               }
               commitButton.disabled = previewData.acceptedRowCount + previewData.acceptedBalanceCount === 0
                 || previewData.errorCount > 0
+                || (previewData.duplicateCheck?.status === 'possible_duplicates' && !duplicateAck.checked)
                 || (previewData.currencyRequired && currencyInput.value.trim() === '');
             } catch {
               setStatus('The statement preview could not be created.', 'error');
@@ -702,8 +734,13 @@ const renderStatementImportPanel = (): string => `
               const result = await postJson('${ACCOUNTING_STATEMENT_COMMIT_PATH}', {
                 previewSessionId,
                 currency: currencyInput.value.trim(),
+                ...(previewData.duplicateCheck?.status === 'possible_duplicates'
+                  ? { acknowledgePossibleDuplicates: duplicateAck.checked } : {}),
               });
               if (!result.body.ok) {
+                if (result.body.error.code === 'duplicate_confirmation_required') {
+                  resetPreview(); setStatus('帳本已變更或尚未確認疑似重複，請重新預覽並核對。', 'error'); return;
+                }
                 setStatus('The statement could not be committed. Preview it again if the session expired.', 'error');
                 commitButton.disabled = false;
                 return;
@@ -883,6 +920,7 @@ export function renderAccountingPage(
       .preview-table { display: block; width: 100%; min-width: 0; max-width: 100%; overflow-x: auto; margin-top: 12px; border-collapse: collapse; white-space: nowrap; }
       .preview-table th, .preview-table td { padding: 6px 8px; border-bottom: 1px solid #e3eaee; text-align: left; }
       .import-actions { display: flex; flex-wrap: wrap; gap: 10px; margin-top: 4px; } button { padding: 10px 14px; border: 0; border-radius: 8px; color: #fff; background: #18556a; font: inherit; font-weight: 750; cursor: pointer; } button:disabled { cursor: not-allowed; opacity: .5; } .import-summary { margin: 0; padding: 10px 12px; border-radius: 8px; background: #eef6f8; color: #18556a; font-weight: 700; }
+      [data-testid="accounting-statement-duplicate-review"] input[type="checkbox"] { width: auto; }
       .visually-hidden { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; } .import-summary { min-width: 0; overflow-x: auto; }
       @media (max-width: 900px) { .monthly-metrics { grid-template-columns: repeat(2, minmax(0, 1fr)); } .monthly-budget-metrics { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
       @media (max-width: 640px) { main { width: min(100% - 20px, 1120px); padding-top: 20px; } .app-header, .monthly-summary-header { display: grid; } .header-actions { justify-content: flex-start; } .summary, .monthly-metrics, .monthly-insight-columns, .monthly-budget-metrics { grid-template-columns: 1fr; } .monthly-period-nav { align-items: stretch; } .monthly-period-form { align-items: stretch; } .monthly-period-form input { flex: 1 1 140px; min-width: 0; } .panel { padding: 16px; border-radius: 12px; } }
@@ -1055,10 +1093,13 @@ const parseStatementPreviewRequest = (value: unknown): AccountingStatementFileIn
 const parseStatementCommitRequest = (value: unknown): {
   readonly previewSessionId: string;
   readonly currency: string;
+  readonly acknowledgePossibleDuplicates?: boolean;
 } | undefined => {
-  if (!isPlainObject(value) || !hasExactKeys(value, ['previewSessionId', 'currency'])) return undefined;
+  if (!isPlainObject(value) || Object.keys(value).some(key => !['previewSessionId', 'currency', 'acknowledgePossibleDuplicates'].includes(key))) return undefined;
   if (!isNonEmptyString(value.previewSessionId) || typeof value.currency !== 'string') return undefined;
-  return { previewSessionId: value.previewSessionId, currency: value.currency };
+  if ('acknowledgePossibleDuplicates' in value && typeof value.acknowledgePossibleDuplicates !== 'boolean') return undefined;
+  return { previewSessionId: value.previewSessionId, currency: value.currency,
+    ...('acknowledgePossibleDuplicates' in value ? { acknowledgePossibleDuplicates: value.acknowledgePossibleDuplicates as boolean } : {}) };
 };
 
 const readRequestBody = (req: http.IncomingMessage): Promise<string> => new Promise((resolve, reject) => {
@@ -1210,7 +1251,7 @@ const sendRedirect = (res: http.ServerResponse, location: string): void => {
 const statusForWorkflowError = (code: string): number => {
   if (code === 'not_authorized' || code === 'household_scope_mismatch') return 403;
   if (code === 'transaction_not_found') return 404;
-  if (code === 'session_unavailable' || code === 'plan_not_ready') return 409;
+  if (code === 'session_unavailable' || code === 'plan_not_ready' || code === 'duplicate_confirmation_required') return 409;
   if (code === 'authorization_unavailable') return 503;
   if (code === 'accounting_operation_failed') return 500;
   return 400;
@@ -1497,6 +1538,7 @@ export function createAccountingUserSurface(
             request.previewSessionId,
             request.currency,
             context.authorizationEpoch,
+            request.acknowledgePossibleDuplicates,
           );
           if (prepared.status === 'error') {
             sendJson(res, statusForWorkflowError(prepared.error.code), {

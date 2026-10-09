@@ -62,6 +62,7 @@ export interface PlanAccountingMigrationServiceInput {
   readonly actor: AccountingActorContext;
   readonly preview: AccountingMigrationPreview;
   readonly currencyByTransactionLegacyId: CurrencyByTransactionLegacyId;
+  readonly acknowledgePossibleDuplicates?: boolean;
 }
 
 export interface CommitAccountingMigrationServiceInput {
@@ -204,6 +205,7 @@ export function createAccountingMigrationService({
         return success(planAccountingMigrationCore(
           input.preview,
           input.currencyByTransactionLegacyId,
+          input.acknowledgePossibleDuplicates,
         ));
       } catch {
         return operationFailed();

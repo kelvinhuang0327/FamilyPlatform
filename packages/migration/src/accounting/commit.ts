@@ -8,6 +8,9 @@ import type {
   AccountingMigrationRepository,
   AccountingMigrationRepositoryTransaction,
 } from './repository.js';
+import { compareStatementTransactions } from './statement-duplicates.js';
+
+export class AccountingStatementDuplicatesChangedError extends Error {}
 
 const errorMessage = (error: unknown): string =>
   error instanceof Error ? error.message : 'Unknown repository failure.';
@@ -46,6 +49,14 @@ export function runAccountingMigrationCommitInTransaction({
       createdTransactionCount: 0,
       createdBalanceCount: 0,
     };
+  }
+
+  if (plan.statementDuplicateGuard) {
+    if (!transaction.listActiveTransactions) throw new AccountingStatementDuplicatesChangedError('Statement duplicate check is unavailable in this adapter.');
+    const current = compareStatementTransactions(plan.transactions, transaction.listActiveTransactions(plan.householdId));
+    if (current.matchFingerprint !== plan.statementDuplicateGuard.matchFingerprint) {
+      throw new AccountingStatementDuplicatesChangedError('Statement duplicate candidates changed; preview and review this source again.');
+    }
   }
 
   const run: AccountingMigrationRun = {

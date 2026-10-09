@@ -58,5 +58,6 @@ export interface AccountingAtomicPlanCommitCapable {
   }):
     | { readonly status: 'claimed'; readonly value: AccountingCommitResult }
     | { readonly status: 'lost' }
+    | { readonly status: 'duplicates_changed' }
     | { readonly status: 'not_ready' };
 }

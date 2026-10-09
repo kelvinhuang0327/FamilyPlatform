@@ -132,6 +132,10 @@ implements AccountingMigrationRepository {
     markChanged: () => void,
   ): AccountingMigrationRepositoryTransaction {
     return {
+      listActiveTransactions: householdId => {
+        const activeRunIds = new Set(state.runs.filter(run => run.householdId === householdId && run.status === 'committed').map(run => run.migrationRunId));
+        return clone(state.transactions.filter(row => row.householdId === householdId && activeRunIds.has(row.migrationRunId)));
+      },
       findRunByFingerprint: (householdId, sourceFingerprint) => {
         const run = state.runs.find(candidate =>
           candidate.householdId === householdId

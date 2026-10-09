@@ -26,6 +26,7 @@ export interface ResolvedImportedTransaction {
   direction: TransactionType;
   sourceMagnitude: number;
   sourceRunningBalance?: number;
+  sourceReferenceId?: string;
   currency: string;
   sourceBankLabel: string;
   sourceMemberLabel: string;
@@ -55,6 +56,7 @@ export interface ResolvedAccountingMigrationPlan {
   transactions: ResolvedImportedTransaction[];
   balances: ResolvedImportedBalance[];
   statementFileFingerprint?: string;
+  statementDuplicateGuard?: { readonly matchFingerprint: string };
 }
 
 export type AccountingMigrationPlanResult =
