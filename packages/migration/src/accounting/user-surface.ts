@@ -425,7 +425,7 @@ const renderStatementImportPanel = (): string => `
         <input id="accounting-statement-currency" data-testid="accounting-statement-currency" placeholder="e.g. TWD" autocomplete="off">
         <fieldset data-testid="accounting-statement-reconciliation-inputs" hidden>
           <legend>銀行 CSV 對帳</legend>
-          <p class="record-meta">請填寫這份帳單的單一帳戶、幣別、期間與期初／期末餘額。來源沒有帳戶／幣別欄時，以此宣告綁定整份 CSV。金額最多兩位小數；對帳相符後才能提交。逐行餘額若存在，也會逐行核對。</p>
+          <p class="record-meta">請填寫這份帳單的單一帳戶、幣別、期間與期初／期末餘額。來源沒有帳戶／幣別欄或欄位空白時，必須在此人工指定後再預覽；來源已有值時仍須一致。金額最多兩位小數；對帳相符後才能提交。逐行餘額若存在，也會逐行核對。</p>
           <label class="field-label" for="statement-account">帳戶識別</label><input id="statement-account" data-reconciliation="accountId" maxlength="120" autocomplete="off">
           <label class="field-label" for="statement-start">期間開始（期初在第一筆交易之前）</label><input id="statement-start" data-reconciliation="periodStart" type="date">
           <label class="field-label" for="statement-end">期間結束（期末在最後一筆交易之後）</label><input id="statement-end" data-reconciliation="periodEnd" type="date">

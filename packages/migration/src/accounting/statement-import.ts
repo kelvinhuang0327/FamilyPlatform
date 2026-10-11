@@ -399,6 +399,9 @@ const parseBankRows = (
 
     const summary = textValue(row[summaryIndex]);
     const remark = textValue(row[remarkIndex]);
+    // Blank source cells are unknown; only an explicit reconciliation scope can bind them.
+    const accountId = bankCsv && accountIndex >= 0 ? textValue(row[accountIndex]) : '';
+    const currency = bankCsv && currencyIndex >= 0 ? textValue(row[currencyIndex]) : '';
     const category = categorizeBankTransaction(summary);
     acceptedRows.push({
       rowNumber,
@@ -411,8 +414,8 @@ const parseBankRows = (
       subCategory: category.sub,
       description: `${summary}${remark ? ` - ${remark}` : ''}`,
       ...(runningBalance === undefined ? {} : { runningBalance: runningBalance / 100 }),
-      ...(bankCsv && accountIndex >= 0 ? { accountId: textValue(row[accountIndex]) } : {}),
-      ...(bankCsv && currencyIndex >= 0 ? { currency: textValue(row[currencyIndex]) } : {}),
+      ...(accountId ? { accountId } : {}),
+      ...(currency ? { currency } : {}),
       ...(referenceId ? { referenceId } : {}),
     });
   });
