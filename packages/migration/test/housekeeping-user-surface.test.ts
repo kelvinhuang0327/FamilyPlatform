@@ -2,6 +2,7 @@ import { after, describe, test } from 'node:test';
 import assert from 'node:assert/strict';
 import * as fs from 'node:fs';
 import * as http from 'node:http';
+import { tmpdir } from 'node:os';
 import * as path from 'node:path';
 import {
   createAccountingTrustedSessionResolver,
@@ -13,11 +14,19 @@ import {
   startAccountingOutcomeLabDemoLauncher,
 } from '../src/index.js';
 
-const runtimeRoot = path.join(process.cwd(), '.runtime', 'fp2-b031-housekeeping-test');
-fs.mkdirSync(runtimeRoot, { recursive: true });
+const traceTestDirectory = (directory: string): string => {
+  if (process.env.FP2_TEST_TMP_TRACE === '1') {
+    process.stderr.write(`FP2_TEST_TMP_DIR=${directory}\n`);
+  }
+  return directory;
+};
+
+const testRoot = traceTestDirectory(
+  fs.mkdtempSync(path.join(tmpdir(), 'fp2-b031-housekeeping-test-')),
+);
 
 after(() => {
-  fs.rmSync(runtimeRoot, { recursive: true, force: true });
+  fs.rmSync(testRoot, { recursive: true, force: true });
 });
 
 interface HttpResult {
@@ -85,7 +94,7 @@ const startSurfaceServer = async (surface: ReturnType<typeof createHousekeepingU
 
 describe('Housekeeping user-facing surface', () => {
   test('renders canonical records and completes the bounded CRUD journey', async () => {
-    const databaseFilePath = path.join(runtimeRoot, 'crud', 'housekeeping.sqlite');
+    const databaseFilePath = path.join(testRoot, 'crud', 'housekeeping.sqlite');
     const launcher = await startAccountingOutcomeLabDemoLauncher({
       port: 0,
       silent: true,
@@ -284,7 +293,7 @@ describe('Housekeeping user-facing surface', () => {
   });
 
   test('renders a selected-day report with stable historical earnings and no writes', async () => {
-    const directory = fs.mkdtempSync(path.join(runtimeRoot, 'daily-report-'));
+    const directory = traceTestDirectory(fs.mkdtempSync(path.join(testRoot, 'daily-report-')));
     const databaseFilePath = path.join(directory, 'housekeeping.sqlite');
     const householdId = 'household-daily-report';
     const surface = createHousekeepingUserSurface({
@@ -414,7 +423,7 @@ describe('Housekeeping user-facing surface', () => {
   });
 
   test('uses trusted household context for reads and mutations and ignores client household input', async () => {
-    const directory = fs.mkdtempSync(path.join(runtimeRoot, 'isolation-'));
+    const directory = traceTestDirectory(fs.mkdtempSync(path.join(testRoot, 'isolation-')));
     const databaseFilePath = path.join(directory, 'housekeeping.sqlite');
     const clock = { now: () => 1_784_937_600_000 };
     const seedSurface = createHousekeepingUserSurface({

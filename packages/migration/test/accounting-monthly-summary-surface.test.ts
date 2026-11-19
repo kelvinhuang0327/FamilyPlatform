@@ -280,12 +280,22 @@ test('monthly summary reflects CRUD and statement-import commits without a summa
     const preview = await context.workflow.startStatementPreview(actor, {
       fileName: 'monthly-summary.csv',
       bytes: statement,
+      reconciliation: {
+        accountId: 'monthly-summary-test-account',
+        currency: 'TWD',
+        periodStart: '2026-07-01',
+        periodEnd: '2026-07-31',
+        openingBalance: 0,
+        closingBalance: 600,
+      },
     });
     assert.equal(preview.status, 'success');
     if (preview.status !== 'success') return;
+    assert.equal(preview.value.errorCount, 0);
     const plan = await context.workflow.prepareStatementPlan(actor, preview.value.previewSessionId, 'TWD');
     assert.equal(plan.status, 'success');
     if (plan.status !== 'success') return;
+    assert.equal(plan.value.ready, true);
     const commit = await context.workflow.commitStatementPlan(actor, plan.value.planSessionId);
     assert.equal(commit.status, 'success');
     const writesBeforeStatementRead = repository.transactionCalls;

@@ -2,6 +2,7 @@ import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import * as fs from 'node:fs';
+import { tmpdir } from 'node:os';
 import * as path from 'node:path';
 import {
   getRepositoryRoot as getRehearsalRepositoryRoot,
@@ -15,9 +16,8 @@ const injectedRepositoryIdentity = {
 
 describe('Migration Rehearsal Core Module', () => {
   it('permits sandbox creation when readiness decision is READY', async () => {
-    const tmpDir = path.join('/private/tmp', `fp2-b027-test-ready-${Date.now()}`);
+    const tmpDir = fs.mkdtempSync(path.join(tmpdir(), 'fp2-b027-test-ready-'));
     const outputRoot = path.join(tmpDir, '.runtime/migration-rehearsal');
-    fs.mkdirSync(outputRoot, { recursive: true });
 
     try {
       const res = await runMigrationRehearsal({
@@ -71,18 +71,21 @@ describe('Migration Rehearsal Core Module', () => {
 
   it('reports the current repository identity when no identity is injected', async () => {
     const repositoryRoot = getRehearsalRepositoryRoot();
+    const tmpDir = fs.mkdtempSync(path.join(tmpdir(), 'fp2-b028-lite-rehearsal-'));
     const outputRoot = '.runtime/fp2-b028-lite-rehearsal';
-    const expectedHead = execFileSync('git', ['rev-parse', 'HEAD'], {
-      cwd: repositoryRoot,
-      encoding: 'utf8',
-    }).trim();
-    const expectedTree = execFileSync('git', ['rev-parse', 'HEAD^{tree}'], {
-      cwd: repositoryRoot,
-      encoding: 'utf8',
-    }).trim();
 
     try {
+      fs.symlinkSync(path.join(repositoryRoot, '.git'), path.join(tmpDir, '.git'));
+      const expectedHead = execFileSync('git', ['rev-parse', 'HEAD'], {
+        cwd: repositoryRoot,
+        encoding: 'utf8',
+      }).trim();
+      const expectedTree = execFileSync('git', ['rev-parse', 'HEAD^{tree}'], {
+        cwd: repositoryRoot,
+        encoding: 'utf8',
+      }).trim();
       const res = await runMigrationRehearsal({
+        filesystemRoot: tmpDir,
         outputRoot,
         runId: 'test_run_current_identity',
         evaluateReadiness: async () => ({
@@ -97,13 +100,12 @@ describe('Migration Rehearsal Core Module', () => {
       assert.equal(res.repository.head, expectedHead);
       assert.equal(res.repository.tree, expectedTree);
     } finally {
-      fs.rmSync(path.join(repositoryRoot, outputRoot), { recursive: true, force: true });
+      fs.rmSync(tmpDir, { recursive: true, force: true });
     }
   });
 
   it('fails closed with explicit unresolved identity outside a repository', async () => {
-    const tmpDir = path.join('/private/tmp', `fp2-b028-test-unresolved-${Date.now()}`);
-    fs.mkdirSync(tmpDir, { recursive: true });
+    const tmpDir = fs.mkdtempSync(path.join(tmpdir(), 'fp2-b028-test-unresolved-'));
 
     try {
       const res = await runMigrationRehearsal({
@@ -123,9 +125,8 @@ describe('Migration Rehearsal Core Module', () => {
   });
 
   it('aborts without writing when readiness decision is NOT READY', async () => {
-    const tmpDir = path.join('/private/tmp', `fp2-b027-test-notready-${Date.now()}`);
+    const tmpDir = fs.mkdtempSync(path.join(tmpdir(), 'fp2-b027-test-notready-'));
     const outputRoot = path.join(tmpDir, '.runtime/migration-rehearsal');
-    fs.mkdirSync(outputRoot, { recursive: true });
 
     try {
       const res = await runMigrationRehearsal({
@@ -154,8 +155,7 @@ describe('Migration Rehearsal Core Module', () => {
   });
 
   it('rejects output path traversal outside .runtime', async () => {
-    const tmpDir = path.join('/private/tmp', `fp2-b027-test-traversal-${Date.now()}`);
-    fs.mkdirSync(tmpDir, { recursive: true });
+    const tmpDir = fs.mkdtempSync(path.join(tmpdir(), 'fp2-b027-test-traversal-'));
 
     try {
       const res = await runMigrationRehearsal({
@@ -174,9 +174,8 @@ describe('Migration Rehearsal Core Module', () => {
   });
 
   it('retains sandbox directory on failure when keepOnFailure is true', async () => {
-    const tmpDir = path.join('/private/tmp', `fp2-b027-test-keep-${Date.now()}`);
+    const tmpDir = fs.mkdtempSync(path.join(tmpdir(), 'fp2-b027-test-keep-'));
     const outputRoot = path.join(tmpDir, '.runtime/migration-rehearsal');
-    fs.mkdirSync(outputRoot, { recursive: true });
 
     try {
       const res = await runMigrationRehearsal({
@@ -198,9 +197,8 @@ describe('Migration Rehearsal Core Module', () => {
   });
 
   it('produces deterministic output without absolute paths in summary JSON', async () => {
-    const tmpDir = path.join('/private/tmp', `fp2-b027-test-json-${Date.now()}`);
+    const tmpDir = fs.mkdtempSync(path.join(tmpdir(), 'fp2-b027-test-json-'));
     const outputRoot = path.join(tmpDir, '.runtime/migration-rehearsal');
-    fs.mkdirSync(outputRoot, { recursive: true });
 
     try {
       const res = await runMigrationRehearsal({

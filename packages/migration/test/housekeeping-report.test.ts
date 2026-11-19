@@ -2,6 +2,7 @@ import { after, describe, test } from 'node:test';
 import assert from 'node:assert/strict';
 import * as fs from 'node:fs';
 import * as http from 'node:http';
+import { tmpdir } from 'node:os';
 import * as path from 'node:path';
 import * as XLSX from 'xlsx';
 import {
@@ -16,11 +17,22 @@ import {
   type HousekeepingRecordV2,
 } from '../src/index.js';
 
-const runtimeRoot = path.join(process.cwd(), '.runtime', 'fp2-b062-housekeeping-report-test');
-fs.mkdirSync(runtimeRoot, { recursive: true });
+const traceTestDirectory = (directory: string): string => {
+  if (process.env.FP2_TEST_TMP_TRACE === '1') {
+    const stats = fs.statSync(directory);
+    process.stderr.write(
+      `FP2_TEST_TMP_DIR=${directory} MODE=${(stats.mode & 0o777).toString(8)} UID=${stats.uid}\n`,
+    );
+  }
+  return directory;
+};
+
+const testRoot = traceTestDirectory(
+  fs.mkdtempSync(path.join(tmpdir(), 'fp2-b062-housekeeping-report-')),
+);
 
 after(() => {
-  fs.rmSync(runtimeRoot, { recursive: true, force: true });
+  fs.rmSync(testRoot, { recursive: true, force: true });
 });
 
 const room = (
@@ -179,7 +191,7 @@ describe('Housekeeping monthly report', () => {
   });
 
   test('exposes the trusted report page, API and XLSX without report writes', async () => {
-    const directory = fs.mkdtempSync(path.join(runtimeRoot, 'http-'));
+    const directory = traceTestDirectory(fs.mkdtempSync(path.join(testRoot, 'http-')));
     const databaseFilePath = path.join(directory, 'housekeeping.sqlite');
     const householdId = 'household-report-http';
     const surface = createHousekeepingUserSurface({

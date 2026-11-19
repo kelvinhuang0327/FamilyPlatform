@@ -1,5 +1,8 @@
 import { deepStrictEqual, equal, notEqual, ok, throws } from 'node:assert/strict';
+import { mkdtempSync, rmSync } from 'node:fs';
 import { describe, test } from 'node:test';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import {
   CANDIDATE_ALPHAS,
   evaluateForecastAgainstHoldout,
@@ -13,7 +16,10 @@ import {
   type MonthlySpendingObservation,
 } from '../src/index.js';
 import { evaluateMigrationReadiness, computeUnifiedControlCenterResult, runReadinessSession } from '../src/unified-control-center/index.js';
-import { runAccountingOutcomeLab } from '../src/accounting-outcome-lab/outcome-lab-service.js';
+import {
+  createOutcomeLabServer,
+  runAccountingOutcomeLab,
+} from '../src/accounting-outcome-lab/outcome-lab-service.js';
 import {
   runGalleryMigrationPreview,
   executeSyntheticGalleryMigrationCommitWorkflow,
@@ -344,16 +350,50 @@ describe('FP2-B026 Accounting Retraining Regression Closure Suite', () => {
   });
 
   test('23. Eight-route JSON/HTML contracts remain unchanged', async () => {
-    const sessionResult = await runReadinessSession({
-      check: true,
-      nodeVersion: 'v24.18.0',
-    });
-    equal(sessionResult.exitCode, 0);
-    ok(sessionResult.server !== undefined);
-    if (sessionResult.server) {
-      ok(sessionResult.server.baseUrl.startsWith('http://127.0.0.1:'));
-      ok(sessionResult.server.htmlUrl.endsWith('/demo'));
-      ok(sessionResult.server.jsonUrl.endsWith('/demo/status.json'));
+    const tempRoot = mkdtempSync(join(tmpdir(), 'fp2-b026-readiness-contract-'));
+    try {
+      const sessionResult = await runReadinessSession({
+        check: true,
+        nodeVersion: 'v24.18.0',
+        outputRoot: join(tempRoot, 'snapshot'),
+        launcherFn: async ({ host, port }) => {
+          const server = createOutcomeLabServer({
+            ...(host === undefined ? {} : { host }),
+            ...(port === undefined ? {} : { port }),
+            housekeepingDatabaseFilePath: join(tempRoot, 'housekeeping.sqlite'),
+            householdInventoryDatabaseFilePath: join(tempRoot, 'household-inventory.sqlite'),
+            householdShoppingListDatabaseFilePath: join(tempRoot, 'household-shopping-list.sqlite'),
+            inventoryShoppingDatabaseFilePath: join(tempRoot, 'inventory-shopping.sqlite'),
+            galleryDatabaseFilePath: join(tempRoot, 'gallery.sqlite'),
+            galleryObjectRootPath: join(tempRoot, 'gallery-objects'),
+          });
+          const bound = await server.start();
+          const baseUrl = `http://${bound.host}:${bound.port}`;
+          return {
+            host: bound.host,
+            port: bound.port,
+            baseUrl,
+            controlCenterHtmlUrl: `${baseUrl}/demo`,
+            controlCenterJsonUrl: `${baseUrl}/demo/status.json`,
+            htmlUrl: `${baseUrl}/demo/accounting-outcomes`,
+            jsonUrl: `${baseUrl}/demo/accounting-outcomes.json`,
+            galleryHtmlUrl: `${baseUrl}/demo/gallery-migration`,
+            galleryJsonUrl: `${baseUrl}/demo/gallery-migration.json`,
+            galleryImportHtmlUrl: `${baseUrl}/demo/gallery-import`,
+            galleryImportJsonUrl: `${baseUrl}/demo/gallery-import.json`,
+            stop: () => server.stop(),
+          };
+        },
+      });
+      equal(sessionResult.exitCode, 0);
+      ok(sessionResult.server !== undefined);
+      if (sessionResult.server) {
+        ok(sessionResult.server.baseUrl.startsWith('http://127.0.0.1:'));
+        ok(sessionResult.server.htmlUrl.endsWith('/demo'));
+        ok(sessionResult.server.jsonUrl.endsWith('/demo/status.json'));
+      }
+    } finally {
+      rmSync(tempRoot, { recursive: true, force: true });
     }
   });
 

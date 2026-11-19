@@ -1,10 +1,16 @@
 import { deepStrictEqual, equal, match, ok } from 'node:assert/strict';
+import { mkdtempSync, rmSync } from 'node:fs';
 import * as http from 'node:http';
-import { describe, test } from 'node:test';
+import { after, describe, test } from 'node:test';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import {
   createOutcomeLabServer,
   runAccountingOutcomeLab,
 } from '../src/index.js';
+
+const runtimeDirectory = mkdtempSync(join(tmpdir(), 'fp2-pet22-outcome-showcase-'));
+after(() => rmSync(runtimeDirectory, { recursive: true, force: true }));
 
 function makeLoopbackRequest(
   url: string,
@@ -75,7 +81,14 @@ describe('Accounting Outcome Lab — Showcase, Endpoints & Reproducibility', () 
   });
 
   test('createOutcomeLabServer binds strictly to 127.0.0.1 and serves /demo/accounting-outcomes and /demo/accounting-outcomes.json', async () => {
-    const server = createOutcomeLabServer();
+    const server = createOutcomeLabServer({
+      housekeepingDatabaseFilePath: join(runtimeDirectory, 'housekeeping.sqlite'),
+      householdInventoryDatabaseFilePath: join(runtimeDirectory, 'household-inventory.sqlite'),
+      householdShoppingListDatabaseFilePath: join(runtimeDirectory, 'household-shopping-list.sqlite'),
+      inventoryShoppingDatabaseFilePath: join(runtimeDirectory, 'inventory-shopping.sqlite'),
+      galleryDatabaseFilePath: join(runtimeDirectory, 'gallery.sqlite'),
+      galleryObjectRootPath: join(runtimeDirectory, 'gallery-objects'),
+    });
     const { host, port } = await server.start();
 
     equal(host, '127.0.0.1');

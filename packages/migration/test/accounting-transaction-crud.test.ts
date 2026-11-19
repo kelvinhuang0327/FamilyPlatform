@@ -1,12 +1,15 @@
 import assert from 'node:assert/strict';
-import { test } from 'node:test';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { after, test } from 'node:test';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import * as XLSX from 'xlsx';
 import {
   ACCOUNTING_TRANSACTION_PATH,
   ACCOUNTING_TRANSACTION_NEW_PATH,
   createAccountingTrustedSessionResolver,
   createAccountingUserSurface,
-  createOutcomeLabServer,
+  createOutcomeLabServer as createOutcomeLabServerBase,
   projectAccountingLedgerView,
   type AccountingTransactionInput,
 } from '../src/index.js';
@@ -19,6 +22,26 @@ import {
   syntheticActor,
   syntheticBackup,
 } from './fixtures/accounting-authorization-service.js';
+
+const isolatedServerDirectories: string[] = [];
+const createOutcomeLabServer = (options: NonNullable<Parameters<typeof createOutcomeLabServerBase>[0]> = {}) => {
+  const directory = mkdtempSync(join(tmpdir(), 'fp2-pet22-transaction-crud-'));
+  isolatedServerDirectories.push(directory);
+  return createOutcomeLabServerBase({
+    ...options,
+    housekeepingDatabaseFilePath: options.housekeepingDatabaseFilePath ?? join(directory, 'housekeeping.sqlite'),
+    householdInventoryDatabaseFilePath: options.householdInventoryDatabaseFilePath ?? join(directory, 'household-inventory.sqlite'),
+    householdShoppingListDatabaseFilePath: options.householdShoppingListDatabaseFilePath ?? join(directory, 'household-shopping-list.sqlite'),
+    inventoryShoppingDatabaseFilePath: options.inventoryShoppingDatabaseFilePath ?? join(directory, 'inventory-shopping.sqlite'),
+    galleryDatabaseFilePath: options.galleryDatabaseFilePath ?? join(directory, 'gallery.sqlite'),
+    galleryObjectRootPath: options.galleryObjectRootPath ?? join(directory, 'gallery-objects'),
+  });
+};
+after(() => {
+  for (const directory of isolatedServerDirectories) {
+    rmSync(directory, { recursive: true, force: true });
+  }
+});
 
 const transactionInput = (
   overrides: Partial<AccountingTransactionInput> = {},

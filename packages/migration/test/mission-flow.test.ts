@@ -204,7 +204,7 @@ test('Completing all nine missions activates completion and reset restores the f
   assert.ok(reset.missions.every((mission) => mission.subTasks.every((task) => !task.completed)));
 });
 
-test('Mission page is browser-visible, session-only, and excludes sensitive features', () => {
+test('Mission page separates locked parent review from explicitly enabled demo review', () => {
   const page = renderMissionPage('18:55');
   assert.match(page, /data-testid="mission-page"/);
   assert.match(page, /data-testid="mission-add"/);
@@ -224,7 +224,29 @@ test('Mission page is browser-visible, session-only, and excludes sensitive feat
   assert.match(page, /data-active="true"/);
   assert.match(page, /作業 A/);
   assert.match(page, /洗澡/);
-  assert.doesNotMatch(page, /localStorage|sessionStorage|indexedDB|childId|childName|reward|stars|streak|parentPin|auth/i);
+  assert.match(page, /data-testid="mission-adventure"/);
+  assert.match(page, /data-testid="pet-progress-card"/);
+
+  const defaultMarkup = page.slice(0, page.indexOf('<script>'));
+  assert.doesNotMatch(defaultMarkup, /data-testid="mission-demo-only"/);
+  assert.match(page, /data-testid="mission-local-review">本機任務｜家長驗證尚未設定，核准功能已關閉/);
+  assert.match(defaultMarkup, /data-testid="parent-auth-panel" hidden/);
+  assert.match(defaultMarkup, /data-testid="parent-login-error"[^>]*>這台本機伺服器沒有可信家長驗證器，無法核准任務/);
+  assert.doesNotMatch(defaultMarkup, /data-testid="parent-login-form"|data-action="review-submission"/);
+
+  const demoPage = renderMissionPage('18:55', { demoOnlyMode: true });
+  const demoMarkup = demoPage.slice(0, demoPage.indexOf('<script>'));
+  assert.match(demoMarkup, /data-testid="mission-demo-only">本機展示模式｜模擬家長確認（僅展示）/);
+  assert.match(demoPage, /const missionDemoOnlyMode = true;/);
+  assert.match(demoPage, /missionRewardsDemoApi = '\/mission\/api\/demo'/);
+  assert.doesNotMatch(demoMarkup, /data-testid="mission-local-review"|data-testid="parent-login-form"/);
+
+  const trustedPage = renderMissionPage('18:55', { parentAuthConfigured: true });
+  const trustedMarkup = trustedPage.slice(0, trustedPage.indexOf('<script>'));
+  assert.doesNotMatch(trustedMarkup, /data-testid="mission-demo-only"/);
+  assert.match(trustedPage, /data-testid="mission-local-review">本機任務｜只有家長驗證 Session 可確認/);
+  assert.match(trustedMarkup, /data-testid="parent-login-form"/);
+  assert.doesNotMatch(trustedMarkup, /data-action="review-submission"/);
 });
 
 test('Mission route serves a fresh browser-visible checklist on every GET', async (t) => {

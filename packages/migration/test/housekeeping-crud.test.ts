@@ -1,6 +1,7 @@
 import { after, describe, test } from 'node:test';
 import assert from 'node:assert/strict';
 import * as fs from 'node:fs';
+import { tmpdir } from 'node:os';
 import * as path from 'node:path';
 import {
   commitHousekeepingMigration,
@@ -12,11 +13,19 @@ import {
   type HousekeepingCommandResult,
 } from '../src/index.js';
 
-const runtimeRoot = path.join(process.cwd(), '.runtime', 'fp2-b030-housekeeping');
-fs.mkdirSync(runtimeRoot, { recursive: true });
+const traceTestDirectory = (directory: string): string => {
+  if (process.env.FP2_TEST_TMP_TRACE === '1') {
+    process.stderr.write(`FP2_TEST_TMP_DIR=${directory}\n`);
+  }
+  return directory;
+};
+
+const testRoot = traceTestDirectory(
+  fs.mkdtempSync(path.join(tmpdir(), 'fp2-b030-housekeeping-')),
+);
 
 after(() => {
-  fs.rmSync(runtimeRoot, { recursive: true, force: true });
+  fs.rmSync(testRoot, { recursive: true, force: true });
 });
 
 const room = (roomNumber: string, audited = false) => ({
@@ -111,7 +120,7 @@ const createRepository = (): {
   databaseFilePath: string;
   dispose: () => void;
 } => {
-  const directory = fs.mkdtempSync(path.join(runtimeRoot, 'test-'));
+  const directory = traceTestDirectory(fs.mkdtempSync(path.join(testRoot, 'test-')));
   const databaseFilePath = path.join(directory, 'housekeeping.sqlite');
   const repository = new SqliteHousekeepingMigrationRepository(databaseFilePath);
   return {

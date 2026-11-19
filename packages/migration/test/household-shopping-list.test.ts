@@ -2,7 +2,8 @@ import assert from 'node:assert/strict';
 import { DatabaseSync } from 'node:sqlite';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
-import { afterEach, describe, test } from 'node:test';
+import { after, afterEach, describe, test } from 'node:test';
+import { tmpdir } from 'node:os';
 import type {
   AccountingActorContext,
   AccountingRequestContext,
@@ -24,8 +25,12 @@ import {
 } from '../src/index.js';
 import type { AccountingTrustedContextResolver } from '../src/accounting/node-http-server.js';
 
-const TEST_ROOT = '/private/tmp/fp2-b097-household-shopping-list-tests';
+const TEST_ROOT = fs.mkdtempSync(path.join(tmpdir(), 'fp2-b097-household-shopping-list-tests-'));
 const temporaryDirectories: string[] = [];
+
+after(() => {
+  fs.rmSync(TEST_ROOT, { recursive: true, force: true });
+});
 
 afterEach(() => {
   for (const directory of temporaryDirectories.splice(0)) {
@@ -542,6 +547,7 @@ describe('Household Shopping List user surface and launcher route', () => {
       housekeepingDatabaseFilePath: path.join(directory, 'housekeeping.sqlite'),
       householdInventoryDatabaseFilePath: inventoryPath,
       householdShoppingListDatabaseFilePath: shoppingPath,
+      inventoryShoppingDatabaseFilePath: path.join(directory, 'inventory-shopping.sqlite'),
       galleryDatabaseFilePath: path.join(directory, 'gallery.sqlite'),
       galleryObjectRootPath: path.join(directory, 'gallery-objects'),
       resolveHouseholdInventoryTrustedContext: resolverFor(contextActor),
@@ -1167,6 +1173,7 @@ describe('FP2-B103 Manual Shopping List edits', () => {
       housekeepingDatabaseFilePath: path.join(directory, 'housekeeping.sqlite'),
       householdInventoryDatabaseFilePath: inventoryPath,
       householdShoppingListDatabaseFilePath: shoppingPath,
+      inventoryShoppingDatabaseFilePath: path.join(directory, 'inventory-shopping.sqlite'),
       galleryDatabaseFilePath: path.join(directory, 'gallery.sqlite'),
       galleryObjectRootPath: path.join(directory, 'gallery-objects'),
       resolveHouseholdInventoryTrustedContext: resolverFor(contextActor),
@@ -1291,6 +1298,7 @@ describe('FP2-B102 Manual Shopping List HTTP surface', () => {
       housekeepingDatabaseFilePath: path.join(directory, 'housekeeping.sqlite'),
       householdInventoryDatabaseFilePath: path.join(directory, 'inventory.sqlite'),
       householdShoppingListDatabaseFilePath: path.join(directory, 'shopping.sqlite'),
+      inventoryShoppingDatabaseFilePath: path.join(directory, 'inventory-shopping.sqlite'),
       galleryDatabaseFilePath: path.join(directory, 'gallery.sqlite'),
       galleryObjectRootPath: path.join(directory, 'gallery-objects'),
       resolveHouseholdInventoryTrustedContext: resolverFor(contextActor),
@@ -1358,6 +1366,7 @@ describe('FP2-B104 Shopping List name search', () => {
       housekeepingDatabaseFilePath: path.join(directory, 'housekeeping.sqlite'),
       householdInventoryDatabaseFilePath: inventoryPath,
       householdShoppingListDatabaseFilePath: shoppingPath,
+      inventoryShoppingDatabaseFilePath: path.join(directory, 'inventory-shopping.sqlite'),
       galleryDatabaseFilePath: path.join(directory, 'gallery.sqlite'),
       galleryObjectRootPath: path.join(directory, 'gallery-objects'),
       resolveHouseholdInventoryTrustedContext: resolverFor(contextActor),

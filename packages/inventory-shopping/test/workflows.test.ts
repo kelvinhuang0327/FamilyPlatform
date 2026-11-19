@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
-import { mkdirSync, mkdtempSync, rmSync } from 'node:fs';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { test } from 'node:test';
@@ -8,6 +9,13 @@ import {
   type StartedInventoryShoppingServer,
 } from '../src/http-server.js';
 import { SqliteInventoryShoppingRepository } from '../src/repository.js';
+
+const traceTestDirectory = (directory: string): string => {
+  if (process.env.FP2_TEST_TMP_TRACE === '1') {
+    process.stderr.write(`FP2_TEST_TMP_DIR=${directory}\n`);
+  }
+  return directory;
+};
 
 interface TestServer {
   readonly app: StartedInventoryShoppingServer;
@@ -268,9 +276,9 @@ test('product selection validates quantity and household-scoped inventory identi
 });
 
 test('household isolation rejects a real foreign product and request without database writes', async (t) => {
-  const runtimeRoot = join(process.cwd(), '..', '..', '.runtime');
-  mkdirSync(runtimeRoot, { recursive: true });
-  const runtimeDirectory = mkdtempSync(join(runtimeRoot, 'inventory-shopping-household-isolation-'));
+  const runtimeDirectory = traceTestDirectory(
+    mkdtempSync(join(tmpdir(), 'fp2-inventory-shopping-household-isolation-')),
+  );
   t.after(() => rmSync(runtimeDirectory, { recursive: true, force: true }));
   const databaseFilePath = join(runtimeDirectory, 'inventory.sqlite');
   const repository = new SqliteInventoryShoppingRepository(databaseFilePath);
@@ -818,9 +826,9 @@ test('manual items can be created, searched, edited, purchased, and removed', as
 });
 
 test('inventory and shopping changes persist when the local server restarts', async () => {
-  const runtimeRoot = join(process.cwd(), '..', '..', '.runtime');
-  mkdirSync(runtimeRoot, { recursive: true });
-  const runtimeDirectory = mkdtempSync(join(runtimeRoot, 'inventory-shopping-test-'));
+  const runtimeDirectory = traceTestDirectory(
+    mkdtempSync(join(tmpdir(), 'fp2-inventory-shopping-test-')),
+  );
   const databaseFilePath = join(runtimeDirectory, 'inventory.sqlite');
   let firstApp: StartedInventoryShoppingServer | undefined;
   let secondApp: StartedInventoryShoppingServer | undefined;
@@ -855,9 +863,9 @@ test('inventory and shopping changes persist when the local server restarts', as
 });
 
 test('schema v1 migrates stored inventory and shopping requests to linked-product uniqueness', async () => {
-  const runtimeRoot = join(process.cwd(), '..', '..', '.runtime');
-  mkdirSync(runtimeRoot, { recursive: true });
-  const runtimeDirectory = mkdtempSync(join(runtimeRoot, 'inventory-shopping-v1-migration-'));
+  const runtimeDirectory = traceTestDirectory(
+    mkdtempSync(join(tmpdir(), 'fp2-inventory-shopping-v1-migration-')),
+  );
   const databaseFilePath = join(runtimeDirectory, 'inventory.sqlite');
   let app: StartedInventoryShoppingServer | undefined;
   try {

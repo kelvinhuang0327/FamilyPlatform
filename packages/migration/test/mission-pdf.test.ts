@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import * as http from 'node:http';
 import test from 'node:test';
 import {
   createInitialMissionState,
@@ -23,6 +24,28 @@ const editedMissionFields = {
 };
 
 const pdfBytes = (state: MissionState): Buffer => generateMissionChecklistPdf(state);
+
+const pdfBoundaryHeaders = (started: { readonly baseUrl: string }, contentType: string) => ({
+  'content-type': contentType,
+  origin: started.baseUrl,
+  host: new URL(started.baseUrl).host,
+});
+
+const postPdfWithHttp = (
+  started: { readonly baseUrl: string },
+  headers: Readonly<Record<string, string>>,
+  state: unknown,
+): Promise<number> => new Promise((resolve, reject) => {
+  const request = http.request(`${started.baseUrl}${MISSION_EXPORT_PATH}`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json', ...headers },
+  }, (response) => {
+    response.resume();
+    response.on('end', () => resolve(response.statusCode ?? 0));
+  });
+  request.on('error', reject);
+  request.end(JSON.stringify(state));
+});
 
 test('Mission checklist projection preserves current order and printable fields without IDs', () => {
   let state = createInitialMissionState();
@@ -62,12 +85,21 @@ test('Mission export accepts only the validated current state and supports an em
 
   let configured = createInitialMissionState();
   configured = updateMission(configured, 'mission-1', editedMissionFields);
-  const configuredPayload = { ...structuredClone(configured), childId: 'child-secret', parentPin: '1234' };
+  const configuredPayload = {
+    ...structuredClone(configured),
+    childId: 'private-child-id-marker',
+    childName: 'private-child-name-marker',
+    parentId: 'private-parent-id-marker',
+    householdId: 'private-household-id-marker',
+    parentPin: 'private-parent-pin-marker',
+  };
   const configuredBefore = structuredClone(configured);
 
   const response = await fetch(`${started.baseUrl}${MISSION_EXPORT_PATH}`, {
     method: 'POST',
-    headers: { 'content-type': 'application/json' },
+    // PDF export renders caller-provided session state; its route requires the
+    // loopback Host and exact Origin, but does not require parent Session/CSRF.
+    headers: pdfBoundaryHeaders(started, 'application/json'),
     body: JSON.stringify(configuredPayload),
   });
   const responseBytes = Buffer.from(await response.arrayBuffer());
@@ -76,34 +108,59 @@ test('Mission export accepts only the validated current state and supports an em
   assert.match(response.headers.get('content-disposition') ?? '', /mission-checklist\.pdf/);
   assert.equal(responseBytes.subarray(0, 5).toString('ascii'), '%PDF-');
   assert.deepEqual(configured, configuredBefore);
-  assert.doesNotMatch(responseBytes.toString('latin1'), /child-secret|parent-pin|1234/);
+  assert.doesNotMatch(responseBytes.toString('latin1'), /private-child-id-marker|private-child-name-marker|private-parent-id-marker|private-household-id-marker|private-parent-pin-marker/);
+
+  const missingOriginResponse = await fetch(`${started.baseUrl}${MISSION_EXPORT_PATH}`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json', host: new URL(started.baseUrl).host },
+    body: JSON.stringify(configured),
+  });
+  assert.equal(missingOriginResponse.status, 403);
+
+  const wrongOriginResponse = await fetch(`${started.baseUrl}${MISSION_EXPORT_PATH}`, {
+    method: 'POST',
+    headers: { ...pdfBoundaryHeaders(started, 'application/json'), origin: 'http://127.0.0.1:1' },
+    body: JSON.stringify(configured),
+  });
+  assert.equal(wrongOriginResponse.status, 403);
+
+  const wrongHostStatus = await postPdfWithHttp(started, {
+    ...pdfBoundaryHeaders(started, 'application/json'),
+    host: 'wrong.example',
+  }, configured);
+  assert.equal(wrongHostStatus, 403);
 
   let empty = configured;
   for (const mission of [...empty.missions]) empty = deleteMission(empty, mission.id);
   const emptyResponse = await fetch(`${started.baseUrl}${MISSION_EXPORT_PATH}`, {
     method: 'POST',
-    headers: { 'content-type': 'application/json' },
+    headers: pdfBoundaryHeaders(started, 'application/json'),
     body: JSON.stringify(empty),
   });
   const emptyBytes = Buffer.from(await emptyResponse.arrayBuffer());
   assert.equal(emptyResponse.status, 200);
+  assert.equal(emptyResponse.headers.get('content-type'), 'application/pdf');
+  assert.match(emptyResponse.headers.get('content-disposition') ?? '', /mission-checklist\.pdf/);
   assert.equal(emptyBytes.subarray(0, 5).toString('ascii'), '%PDF-');
 
   const formResponse = await fetch(`${started.baseUrl}${MISSION_EXPORT_PATH}`, {
     method: 'POST',
-    headers: { 'content-type': 'application/x-www-form-urlencoded' },
+    headers: pdfBoundaryHeaders(started, 'application/x-www-form-urlencoded'),
     body: new URLSearchParams({ missionState: JSON.stringify(empty) }),
   });
   const formBytes = Buffer.from(await formResponse.arrayBuffer());
   assert.equal(formResponse.status, 200);
+  assert.equal(formResponse.headers.get('content-type'), 'application/pdf');
+  assert.match(formResponse.headers.get('content-disposition') ?? '', /mission-checklist\.pdf/);
   assert.equal(formBytes.subarray(0, 5).toString('ascii'), '%PDF-');
 
   const invalidResponse = await fetch(`${started.baseUrl}${MISSION_EXPORT_PATH}`, {
     method: 'POST',
-    headers: { 'content-type': 'application/json' },
+    headers: pdfBoundaryHeaders(started, 'application/json'),
     body: JSON.stringify({ missions: [{ title: '<html>' }] }),
   });
   assert.equal(invalidResponse.status, 400);
+  assert.notEqual(Buffer.from(await invalidResponse.arrayBuffer()).subarray(0, 5).toString('ascii'), '%PDF-');
 });
 
 test('Mission state parser rejects malformed or oversized mission text', () => {
