@@ -6,6 +6,7 @@ import * as http from 'node:http';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import test from 'node:test';
+import { fileURLToPath } from 'node:url';
 import {
   createLocalParentPasswordHash,
   type LocalParentPasswordHashRecord,
@@ -13,7 +14,7 @@ import {
 import { getPetProgress, type PetProgress } from '../src/mission-flow/pet-progression.js';
 import type { MissionRewardState } from '../src/mission-flow/mission-rewards.js';
 
-const repositoryRoot = resolve(process.cwd());
+const repositoryRoot = fileURLToPath(new URL('../../../', import.meta.url));
 const launcherPath = join(repositoryRoot, 'packages/migration/src/mission-flow/mission-local-launcher.ts');
 const tsxPath = join(repositoryRoot, 'node_modules/tsx/dist/cli.mjs');
 const configuredEvidenceParent = process.env.FP2_MISSION_LOCAL_LAUNCHER_ROOT?.trim();

@@ -1,23 +1,53 @@
 import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import { startAccountingOutcomeLabDemoLauncher } from '../src/accounting-outcome-lab/demo-launcher.js';
 import type { UnifiedControlCenterResult } from '../src/unified-control-center/aggregate-result.js';
+
+function assertInventoryDatabaseReadable(databaseFilePath: string): void {
+  const database = new DatabaseSync(databaseFilePath, { readOnly: true });
+  try {
+    const result = database.prepare('PRAGMA quick_check').get();
+    if (!result || Object.values(result)[0] !== 'ok') {
+      throw new Error('The isolated Inventory & Shopping database failed its read-only integrity check.');
+    }
+  } finally {
+    database.close();
+  }
+}
 
 async function startIsolatedDemoLauncher(): Promise<{
   readonly launcher: Awaited<ReturnType<typeof startAccountingOutcomeLabDemoLauncher>>;
   readonly tempDir: string;
 }> {
   const tempDir = await mkdtemp(join(tmpdir(), 'fp2-b064-demo-test-'));
+  const inventoryShoppingDatabaseFilePath = join(tempDir, 'inventory-shopping.sqlite');
+  const launcherOptions = {
+    silent: true,
+    housekeepingDatabaseFilePath: join(tempDir, 'housekeeping.sqlite'),
+    householdInventoryDatabaseFilePath: join(tempDir, 'household-inventory.sqlite'),
+    householdShoppingListDatabaseFilePath: join(tempDir, 'household-shopping-list.sqlite'),
+    galleryDatabaseFilePath: join(tempDir, 'gallery.sqlite'),
+    galleryObjectRootPath: join(tempDir, 'gallery-objects'),
+    inventoryShoppingDatabaseFilePath,
+  };
+
+  if (process.env.FP2_TEST_TMP_TRACE === '1') {
+    process.stderr.write('FP2_TEST_LAUNCHER_DB_PATHS=' + JSON.stringify({ tempDir, ...launcherOptions }) + '\n');
+  }
+
   try {
-    const launcher = await startAccountingOutcomeLabDemoLauncher({
-      silent: true,
-      housekeepingDatabaseFilePath: join(tempDir, 'housekeeping.sqlite'),
-      galleryDatabaseFilePath: join(tempDir, 'gallery.sqlite'),
-      galleryObjectRootPath: join(tempDir, 'gallery-objects'),
-    });
+    const startedLauncher = await startAccountingOutcomeLabDemoLauncher(launcherOptions);
+    const launcher = {
+      ...startedLauncher,
+      stop: async () => {
+        await startedLauncher.stop();
+        assertInventoryDatabaseReadable(inventoryShoppingDatabaseFilePath);
+      },
+    };
     return { launcher, tempDir };
   } catch (error) {
     await rm(tempDir, { recursive: true, force: true });

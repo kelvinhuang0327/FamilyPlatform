@@ -27,6 +27,7 @@ export interface AccountingOutcomeLabDemoLauncherOptions {
   readonly householdInventoryClock?: import('@family-platform/domain').Clock | undefined;
   readonly householdShoppingListUserSurface?: HouseholdShoppingListUserSurface | undefined;
   readonly householdShoppingListDatabaseFilePath?: string | undefined;
+  readonly inventoryShoppingDatabaseFilePath?: string | undefined;
   readonly galleryDatabaseFilePath?: string | undefined;
   readonly galleryObjectRootPath?: string | undefined;
   readonly galleryScopeId?: string | undefined;
@@ -75,6 +76,7 @@ export async function startAccountingOutcomeLabDemoLauncher(
     householdInventoryClock: options.householdInventoryClock,
     householdShoppingListUserSurface: options.householdShoppingListUserSurface,
     householdShoppingListDatabaseFilePath: options.householdShoppingListDatabaseFilePath,
+    inventoryShoppingDatabaseFilePath: options.inventoryShoppingDatabaseFilePath,
     galleryDatabaseFilePath: options.galleryDatabaseFilePath,
     galleryObjectRootPath: options.galleryObjectRootPath,
     galleryScopeId: options.galleryScopeId,

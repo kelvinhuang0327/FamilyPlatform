@@ -2,6 +2,7 @@ import { after, describe, test } from 'node:test';
 import assert from 'node:assert/strict';
 import * as fs from 'node:fs';
 import * as http from 'node:http';
+import { DatabaseSync } from 'node:sqlite';
 import { tmpdir } from 'node:os';
 import * as path from 'node:path';
 import {
@@ -24,6 +25,18 @@ const traceTestDirectory = (directory: string): string => {
 const testRoot = traceTestDirectory(
   fs.mkdtempSync(path.join(tmpdir(), 'fp2-b031-housekeeping-test-')),
 );
+
+function assertInventoryDatabaseReadable(databaseFilePath: string): void {
+  const database = new DatabaseSync(databaseFilePath, { readOnly: true });
+  try {
+    const result = database.prepare('PRAGMA quick_check').get();
+    if (!result || Object.values(result)[0] !== 'ok') {
+      throw new Error('The isolated Inventory & Shopping database failed its read-only integrity check.');
+    }
+  } finally {
+    database.close();
+  }
+}
 
 after(() => {
   fs.rmSync(testRoot, { recursive: true, force: true });
@@ -95,10 +108,33 @@ const startSurfaceServer = async (surface: ReturnType<typeof createHousekeepingU
 describe('Housekeeping user-facing surface', () => {
   test('renders canonical records and completes the bounded CRUD journey', async () => {
     const databaseFilePath = path.join(testRoot, 'crud', 'housekeeping.sqlite');
+    const householdInventoryDatabaseFilePath = path.join(testRoot, 'crud', 'household-inventory.sqlite');
+    const householdShoppingListDatabaseFilePath = path.join(testRoot, 'crud', 'household-shopping-list.sqlite');
+    const galleryDatabaseFilePath = path.join(testRoot, 'crud', 'gallery.sqlite');
+    const galleryObjectRootPath = path.join(testRoot, 'crud', 'gallery-objects');
+    const inventoryShoppingDatabaseFilePath = path.join(testRoot, 'crud', 'inventory-shopping.sqlite');
+
+    if (process.env.FP2_TEST_TMP_TRACE === '1') {
+      process.stderr.write('FP2_TEST_LAUNCHER_DB_PATHS=' + JSON.stringify({
+        testRoot,
+        housekeepingDatabaseFilePath: databaseFilePath,
+        householdInventoryDatabaseFilePath,
+        householdShoppingListDatabaseFilePath,
+        galleryDatabaseFilePath,
+        galleryObjectRootPath,
+        inventoryShoppingDatabaseFilePath,
+      }) + '\n');
+    }
+
     const launcher = await startAccountingOutcomeLabDemoLauncher({
       port: 0,
       silent: true,
       housekeepingDatabaseFilePath: databaseFilePath,
+      householdInventoryDatabaseFilePath,
+      householdShoppingListDatabaseFilePath,
+      galleryDatabaseFilePath,
+      galleryObjectRootPath,
+      inventoryShoppingDatabaseFilePath,
     });
 
     try {
@@ -289,6 +325,7 @@ describe('Housekeeping user-facing surface', () => {
       );
     } finally {
       await launcher.stop();
+      assertInventoryDatabaseReadable(inventoryShoppingDatabaseFilePath);
     }
   });
 

@@ -1,7 +1,69 @@
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
-import { startAccountingOutcomeLabDemoLauncher } from '../src/accounting-outcome-lab/demo-launcher.js';
+import { DatabaseSync } from 'node:sqlite';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { startAccountingOutcomeLabDemoLauncher as startOutcomeLabDemoLauncher } from '../src/accounting-outcome-lab/demo-launcher.js';
 import type { UnifiedControlCenterResult } from '../src/unified-control-center/aggregate-result.js';
+
+type DemoLauncherOptions = NonNullable<Parameters<typeof startOutcomeLabDemoLauncher>[0]>;
+
+function assertInventoryDatabaseReadable(databaseFilePath: string): void {
+  const database = new DatabaseSync(databaseFilePath, { readOnly: true });
+  try {
+    const result = database.prepare('PRAGMA quick_check').get();
+    if (!result || Object.values(result)[0] !== 'ok') {
+      throw new Error('The isolated Inventory & Shopping database failed its read-only integrity check.');
+    }
+  } finally {
+    database.close();
+  }
+}
+
+async function startAccountingOutcomeLabDemoLauncher(options: DemoLauncherOptions = {}) {
+  const testRoot = mkdtempSync(join(tmpdir(), 'fp2p23-control-center-'));
+  const inventoryShoppingDatabaseFilePath = join(testRoot, 'inventory-shopping.sqlite');
+  const launcherOptions: DemoLauncherOptions = {
+    ...options,
+    housekeepingDatabaseFilePath: options.housekeepingDatabaseFilePath ?? join(testRoot, 'housekeeping.sqlite'),
+    householdInventoryDatabaseFilePath: options.householdInventoryDatabaseFilePath ?? join(testRoot, 'household-inventory.sqlite'),
+    householdShoppingListDatabaseFilePath: options.householdShoppingListDatabaseFilePath ?? join(testRoot, 'household-shopping-list.sqlite'),
+    galleryDatabaseFilePath: options.galleryDatabaseFilePath ?? join(testRoot, 'gallery.sqlite'),
+    galleryObjectRootPath: options.galleryObjectRootPath ?? join(testRoot, 'gallery-objects'),
+    inventoryShoppingDatabaseFilePath,
+  };
+
+  if (process.env.FP2_TEST_TMP_TRACE === '1') {
+    process.stderr.write('FP2_TEST_LAUNCHER_DB_PATHS=' + JSON.stringify({
+      testRoot,
+      housekeepingDatabaseFilePath: launcherOptions.housekeepingDatabaseFilePath,
+      householdInventoryDatabaseFilePath: launcherOptions.householdInventoryDatabaseFilePath,
+      householdShoppingListDatabaseFilePath: launcherOptions.householdShoppingListDatabaseFilePath,
+      galleryDatabaseFilePath: launcherOptions.galleryDatabaseFilePath,
+      galleryObjectRootPath: launcherOptions.galleryObjectRootPath,
+      inventoryShoppingDatabaseFilePath,
+    }) + '\n');
+  }
+
+  try {
+    const launcher = await startOutcomeLabDemoLauncher(launcherOptions);
+    return {
+      ...launcher,
+      stop: async () => {
+        await launcher.stop();
+        try {
+          assertInventoryDatabaseReadable(inventoryShoppingDatabaseFilePath);
+        } finally {
+          rmSync(testRoot, { recursive: true, force: true });
+        }
+      },
+    };
+  } catch (error) {
+    rmSync(testRoot, { recursive: true, force: true });
+    throw error;
+  }
+}
 
 describe('Unified Family Migration Control Center', () => {
   it('1. Aggregate result derives from real Accounting workflow', async () => {
