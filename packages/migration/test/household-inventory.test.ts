@@ -3,7 +3,8 @@ import * as http from 'node:http';
 import { DatabaseSync } from 'node:sqlite';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
-import { afterEach, describe, test } from 'node:test';
+import { after, afterEach, describe, test } from 'node:test';
+import { tmpdir } from 'node:os';
 import type {
   AccountingActorContext,
   AccountingRequestContext,
@@ -24,8 +25,12 @@ import {
 } from '../src/index.js';
 import type { AccountingTrustedContextResolver } from '../src/accounting/node-http-server.js';
 
-const TEST_ROOT = '/private/tmp/fp2-b096-household-inventory-tests';
+const TEST_ROOT = fs.mkdtempSync(path.join(tmpdir(), 'fp2-b096-household-inventory-tests-'));
 const temporaryDirectories: string[] = [];
+
+after(() => {
+  fs.rmSync(TEST_ROOT, { recursive: true, force: true });
+});
 
 afterEach(() => {
   for (const directory of temporaryDirectories.splice(0)) {
@@ -374,6 +379,8 @@ describe('Household Inventory user surface and launcher route', () => {
       port: 0,
       housekeepingDatabaseFilePath: path.join(directory, 'housekeeping.sqlite'),
       householdInventoryDatabaseFilePath: path.join(directory, 'inventory.sqlite'),
+      householdShoppingListDatabaseFilePath: path.join(directory, 'shopping-list.sqlite'),
+      inventoryShoppingDatabaseFilePath: path.join(directory, 'inventory-shopping.sqlite'),
       galleryDatabaseFilePath: path.join(directory, 'gallery.sqlite'),
       galleryObjectRootPath: path.join(directory, 'gallery-objects'),
       resolveHouseholdInventoryTrustedContext: resolverFor(actor('household-launcher')),

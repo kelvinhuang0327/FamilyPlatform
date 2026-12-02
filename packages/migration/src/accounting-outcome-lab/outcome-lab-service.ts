@@ -42,6 +42,7 @@ import {
   computeUnifiedControlCenterResult,
   renderUnifiedControlCenterHtml,
 } from '../unified-control-center/index.js';
+import { runSyntheticHousekeepingMigration } from '../unified-control-center/housekeeping-migration.js';
 import {
   createHousekeepingUserSurface,
   HOUSEKEEPING_USER_SURFACE_PATH,
@@ -348,6 +349,7 @@ export function createOutcomeLabServer(
         galleryData,
         galleryCommitData: galleryCommitData1,
         galleryCommitCompletion,
+        housekeepingMigrationChecks: runSyntheticHousekeepingMigration(),
         host,
         isLoopbackOnly: host === '127.0.0.1',
       });

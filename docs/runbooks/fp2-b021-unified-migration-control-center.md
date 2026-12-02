@@ -2,7 +2,7 @@
 
 ## Overview
 
-This runbook guides engineers and evaluators through a deterministic 3–5 minute demonstration of the **Unified Family Migration Control Center**, including the **B023 Unified Migration Readiness Decision Panel**. The Control Center aggregates completed capabilities across Accounting and Gallery domains into a single landing page (`/demo`) and JSON API endpoint (`/demo/status.json`).
+This runbook guides engineers and evaluators through a deterministic 3–5 minute demonstration of the **Unified Family Migration Control Center**, including the **B023 Unified Migration Readiness Decision Panel**. The Control Center reports Accounting, Gallery, and Housekeeping capabilities on `/demo` and `/demo/status.json`.
 
 ---
 
@@ -59,6 +59,8 @@ JSON Gallery Import URL: http://127.0.0.1:<PORT>/demo/gallery-import.json
 
 The Control Center contains a deterministic readiness decision surface near the top of `/demo` and within `/demo/status.json`:
 
+The readiness decision evaluates Accounting and Gallery. The capability matrix also reports five Housekeeping checks executed against a temporary synthetic SQLite database. A Housekeeping failure lowers implemented-scope completion and appears in `missingOrFailedChecks`.
+
 ### Decision States
 - **`READY`**: All implemented-scope automated checks pass. No required data missing; no privacy, safety, restart, or replay boundary failed.
 - **`BLOCKED`**: One or more `BLOCKER` findings exist. Migration execution cannot proceed safely.
@@ -104,7 +106,7 @@ Follow these steps during the demonstration:
 
 1. **Start the Launcher**: Execute `npm run demo:accounting-outcomes` and verify startup logs.
 2. **Open Control Center**: Navigate browser or HTTP client to `http://127.0.0.1:<PORT>/demo`.
-3. **Inspect Readiness Panel**: View the prominent readiness decision header (e.g., `[REVIEW REQUIRED] OPERATOR REVIEW NEEDED`), blocker/warning counts, and specific findings with concrete next actions.
+3. **Inspect Readiness Panel** to confirm `[READY] READY TO PROCEED` on the default synthetic data and locate findings and next actions for other outcomes.
 4. **Explain Executive Summary**: Point out the distinction between **Implemented-Scope Completion** and **Declared-Roadmap Completion**, noting that readiness does not authorize production deployment or imply 100% roadmap completion.
 5. **Explain Accounting Migration**: Review accepted vs rejected transactions and SQLite committed ledger rows.
 6. **Explain Accounting Forecast**: Present selected exponential smoothing grid alpha, forecast MAE, and sMAPE.
@@ -123,22 +125,20 @@ Follow these steps during the demonstration:
 
 ## 6. Expected Key Metrics
 
-Derived from runtime synthetic evaluation:
-- **Readiness Decision**: `REVIEW_REQUIRED` (0 blockers, 1 review warning on synthetic model retraining MAE regression)
-- **Accounting Accepted Transactions**: 20
-- **Accounting Forecast Selected Alpha**: 0.30
-- **Retraining Classification**: `IMPROVED`
-- **Gallery Total Media**: 15
-- **Gallery Accepted Media**: 12
-- **Gallery Import Unique Objects**: 12
-- **Implemented Scope Completion**: ~86.8% (33/38 checks)
-- **Declared Roadmap Completion**: 63.6% (7/11 capabilities)
+The default synthetic evaluation produces these results.
+
+- Readiness is `READY` with 0 blockers and 0 warnings.
+- Accounting accepts 3 transactions, selects forecast alpha 0.70, and classifies retraining as `equal`.
+- Gallery previews 10 items, accepts 5, and imports 4 unique objects.
+- Housekeeping passes 5/5 checks covering preview, commit and readback, restart, replay, and session image exclusion.
+- Implemented-scope completion is 100% (63/63 checks).
+- Declared roadmap completion is 72.7% (8/11 capabilities).
 
 ---
 
 ## 7. Synthetic Data & Privacy Warning
 
-> **Notice**: All inputs, accounts, media files, and hashes rendered in this Control Center are 100% synthetically generated in-memory. No real user data, financial credentials, personal photos, face descriptors, GPS coordinates, or filesystem roots are accessed or exposed.
+> The Control Center uses generated fixtures, including temporary databases and files for persistence checks. The reports exclude real user data, financial credentials, personal photos, face descriptors, GPS coordinates, and filesystem paths.
 
 ---
 
@@ -239,7 +239,7 @@ Operators can run a single command from the repository root to execute a complet
 ```bash
 npm run migration:rehearse -- --check
 ```
-Evaluates live readiness (`READY` required), initializes an isolated task-owned sandbox, executes Accounting and Gallery migrations, verifies restart persistence, replay idempotency, rollback restoration, and cleanup.
+Evaluates live readiness (`READY` required), initializes an isolated task-owned sandbox, executes Accounting and Gallery migrations, verifies restart persistence, replay idempotency, rollback restoration, and cleanup. It also runs five Housekeeping migration checks against a synthetic Backup v2 in a private temporary SQLite database. A failed Housekeeping check makes the rehearsal fail and returns exit code `9`.
 
 ### JSON Output Mode
 ```bash
@@ -262,3 +262,4 @@ The summary of the latest rehearsal is written atomically to:
 - `6`: Replay / idempotency failure
 - `7`: Rollback / restart persistence failure
 - `8`: Cleanup / report / internal failure
+- `9`: Housekeeping rehearsal failure

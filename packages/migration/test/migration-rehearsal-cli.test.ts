@@ -57,6 +57,16 @@ describe('Migration Rehearsal CLI Module', () => {
         contentHashPassed: true,
         privacyBoundaryPassed: true,
       },
+      housekeeping: {
+        migrationPassed: true,
+        previewPassed: true,
+        commitReadbackPassed: true,
+        restartPassed: true,
+        replayPassed: true,
+        sessionImageExcluded: true,
+        passedCheckCount: 5,
+        totalCheckCount: 5,
+      },
       sourceInvariantPassed: true,
       cleanupPassed: true,
       stages: [
@@ -78,5 +88,9 @@ describe('Migration Rehearsal CLI Module', () => {
     assert.equal(parsed.readiness.decision, 'READY');
     assert.equal(parsed.accounting.migrationPassed, true);
     assert.equal(parsed.gallery.migrationPassed, true);
+    assert.equal(parsed.housekeeping.migrationPassed, true);
+    assert.equal(parsed.housekeeping.passedCheckCount, 5);
+    assert.equal(parsed.housekeeping.totalCheckCount, 5);
+    assert.match(humanOutput, /Checks Passed:\s+5\/5/);
   });
 });

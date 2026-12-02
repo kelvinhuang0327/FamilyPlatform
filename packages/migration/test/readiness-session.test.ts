@@ -1,6 +1,8 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
+import { DatabaseSync } from 'node:sqlite';
+import { tmpdir } from 'node:os';
 import path from 'node:path';
 import {
   runReadinessSession,
@@ -12,6 +14,26 @@ import {
   type ReadinessSessionSnapshot,
 } from '../src/unified-control-center/readiness-session.js';
 import { startAccountingOutcomeLabDemoLauncher } from '../src/accounting-outcome-lab/demo-launcher.js';
+
+const createTestOutputRoot = (prefix: string): string => {
+  const directory = fs.mkdtempSync(path.join(tmpdir(), prefix));
+  if (process.env.FP2_TEST_TMP_TRACE === '1') {
+    process.stderr.write(`FP2_TEST_TMP_DIR=${directory}\n`);
+  }
+  return directory;
+};
+
+function assertInventoryDatabaseReadable(databaseFilePath: string): void {
+  const database = new DatabaseSync(databaseFilePath, { readOnly: true });
+  try {
+    const result = database.prepare('PRAGMA quick_check').get();
+    if (!result || Object.values(result)[0] !== 'ok') {
+      throw new Error('The isolated Inventory & Shopping database failed its read-only integrity check.');
+    }
+  } finally {
+    database.close();
+  }
+}
 
 test('isNodeVersionCompatible returns true for Node v24.18.0 and compatible ranges', () => {
   assert.equal(isNodeVersionCompatible('v24.18.0'), true);
@@ -129,7 +151,7 @@ test('runReadinessSession handles route verification failure', async () => {
 });
 
 test('writeReadinessSnapshotAtomic writes snapshot file atomically without absolute user paths', async () => {
-  const tmpDir = path.join('.runtime', `test-snapshot-${Date.now()}`);
+  const tmpDir = createTestOutputRoot('fp2-readiness-snapshot-');
   const snapshot: ReadinessSessionSnapshot = {
     session: {
       timestamp: '2026-08-04T20:40:00.000Z',
@@ -148,7 +170,7 @@ test('writeReadinessSnapshotAtomic writes snapshot file atomically without absol
   };
 
   const repoRoot = getRepositoryRoot();
-  let absTargetDir = path.resolve(repoRoot, tmpDir);
+  const absTargetDir = tmpDir;
   try {
     const relativePath = await writeReadinessSnapshotAtomic(tmpDir, snapshot);
     const fullPath = path.resolve(repoRoot, relativePath);
@@ -215,14 +237,53 @@ test('verifyEightRoutes validates all eight routes successfully', async () => {
 });
 
 test('check mode with real launcher validates readiness decision exit codes', async () => {
-  const tmpOutDir = path.join('.runtime', `test-check-mode-${Date.now()}`);
+  const tmpOutDir = createTestOutputRoot('fp2-readiness-check-mode-');
   const repoRoot = getRepositoryRoot();
+  const housekeepingDatabaseFilePath = path.join(tmpOutDir, 'housekeeping.sqlite');
+  const householdInventoryDatabaseFilePath = path.join(tmpOutDir, 'household-inventory.sqlite');
+  const householdShoppingListDatabaseFilePath = path.join(tmpOutDir, 'household-shopping-list.sqlite');
+  const galleryDatabaseFilePath = path.join(tmpOutDir, 'gallery.sqlite');
+  const galleryObjectRootPath = path.join(tmpOutDir, 'gallery-objects');
+  const inventoryShoppingDatabaseFilePath = path.join(tmpOutDir, 'inventory-shopping.sqlite');
+
   try {
     const result = await runReadinessSession({
       check: true,
       nodeVersion: 'v24.18.0',
       databaseSyncAvailable: true,
       outputRoot: tmpOutDir,
+      launcherFn: async launcherOptions => {
+        if (process.env.FP2_TEST_TMP_TRACE === '1') {
+          process.stderr.write('FP2_TEST_LAUNCHER_DB_PATHS=' + JSON.stringify({
+            testRoot: tmpOutDir,
+            housekeepingDatabaseFilePath,
+            householdInventoryDatabaseFilePath,
+            householdShoppingListDatabaseFilePath,
+            galleryDatabaseFilePath,
+            galleryObjectRootPath,
+            inventoryShoppingDatabaseFilePath,
+          }) + '\n');
+        }
+
+        const startedLauncher = await startAccountingOutcomeLabDemoLauncher({
+          host: launcherOptions.host ?? '127.0.0.1',
+          port: launcherOptions.port ?? 0,
+          silent: launcherOptions.silent ?? true,
+          housekeepingDatabaseFilePath,
+          householdInventoryDatabaseFilePath,
+          householdShoppingListDatabaseFilePath,
+          galleryDatabaseFilePath,
+          galleryObjectRootPath,
+          inventoryShoppingDatabaseFilePath,
+        });
+        return {
+          ...startedLauncher,
+          stop: async () => {
+            await startedLauncher.stop();
+            assertInventoryDatabaseReadable(inventoryShoppingDatabaseFilePath);
+          },
+        };
+      },
     });
 
     assert.equal(result.runtime.compatible, true);
@@ -239,7 +300,7 @@ test('check mode with real launcher validates readiness decision exit codes', as
     const absoluteSnapshotPath = path.resolve(repoRoot, result.snapshotPath);
     assert.equal(fs.existsSync(absoluteSnapshotPath), true);
   } finally {
-    const absDir = path.resolve(repoRoot, tmpOutDir);
+    const absDir = tmpOutDir;
     if (fs.existsSync(absDir)) {
       fs.rmSync(absDir, { recursive: true, force: true });
     }
@@ -247,7 +308,7 @@ test('check mode with real launcher validates readiness decision exit codes', as
 });
 
 test('check mode with strict flag returns exit code 5 for REVIEW_REQUIRED', async () => {
-  const tmpOutDir = path.join('.runtime', `test-strict-mode-${Date.now()}`);
+  const tmpOutDir = createTestOutputRoot('fp2-readiness-strict-mode-');
   try {
     const result = await runReadinessSession({
       check: true,
@@ -299,7 +360,7 @@ test('check mode with strict flag returns exit code 5 for REVIEW_REQUIRED', asyn
     assert.equal(result.readiness?.decision, 'REVIEW_REQUIRED');
     assert.equal(result.exitCode, 5);
   } finally {
-    const absDir = path.resolve(process.cwd(), tmpOutDir);
+    const absDir = tmpOutDir;
     if (fs.existsSync(absDir)) {
       fs.rmSync(absDir, { recursive: true, force: true });
     }

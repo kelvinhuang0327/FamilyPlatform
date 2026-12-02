@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
+import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { afterEach, test } from 'node:test';
 import {
@@ -7,9 +8,17 @@ import {
 } from '../src/index.js';
 import { renderFamilyHomePage } from '../src/family-home.js';
 
-const runtimeRoot = path.join(process.cwd(), '.runtime');
 const temporaryRuntimeDirectories: string[] = [];
-fs.mkdirSync(runtimeRoot, { recursive: true });
+
+const traceTestDirectory = (directory: string): string => {
+  if (process.env.FP2_TEST_TMP_TRACE === '1') {
+    const stats = fs.statSync(directory);
+    process.stderr.write(
+      `FP2_TEST_TMP_DIR=${directory} MODE=${(stats.mode & 0o777).toString(8)} UID=${stats.uid}\n`,
+    );
+  }
+  return directory;
+};
 
 afterEach(() => {
   for (const directory of temporaryRuntimeDirectories.splice(0)) {
@@ -18,7 +27,9 @@ afterEach(() => {
 });
 
 test('Family Home exposes the current product areas and every entry reaches an existing route', async () => {
-  const directory = fs.mkdtempSync(path.join(runtimeRoot, 'fp2-b043-family-home-'));
+  const directory = traceTestDirectory(
+    fs.mkdtempSync(path.join(tmpdir(), 'fp2-b043-family-home-')),
+  );
   temporaryRuntimeDirectories.push(directory);
   const server = createOutcomeLabServer({
     port: 0,

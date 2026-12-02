@@ -1,7 +1,9 @@
 import assert from 'node:assert/strict';
 import crypto from 'node:crypto';
-import { readFileSync } from 'node:fs';
-import { test } from 'node:test';
+import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { after, test } from 'node:test';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { deflateSync } from 'node:zlib';
 import { jsPDF } from 'jspdf';
 import JSZip from 'jszip';
@@ -9,7 +11,7 @@ import * as XLSX from 'xlsx';
 import {
   createAccountingTrustedSessionResolver,
   createAccountingUserSurface,
-  createOutcomeLabServer,
+  createOutcomeLabServer as createOutcomeLabServerBase,
   createAccountingXlsxBuffer,
   parseAccountingStatement,
   type AccountingStatementRow,
@@ -17,6 +19,26 @@ import {
 import { createSessionWorkflowContext } from './fixtures/accounting-session-workflow.js';
 import { createSqliteAccountingRepositoryFixture } from './fixtures/accounting-sqlite-migration-repository.js';
 import { ObservedAccountingMigrationRepository, syntheticActor } from './fixtures/accounting-authorization-service.js';
+
+const isolatedServerDirectories: string[] = [];
+const createOutcomeLabServer = (options: NonNullable<Parameters<typeof createOutcomeLabServerBase>[0]> = {}) => {
+  const directory = mkdtempSync(join(tmpdir(), 'fp2-pet22-statement-import-'));
+  isolatedServerDirectories.push(directory);
+  return createOutcomeLabServerBase({
+    ...options,
+    housekeepingDatabaseFilePath: options.housekeepingDatabaseFilePath ?? join(directory, 'housekeeping.sqlite'),
+    householdInventoryDatabaseFilePath: options.householdInventoryDatabaseFilePath ?? join(directory, 'household-inventory.sqlite'),
+    householdShoppingListDatabaseFilePath: options.householdShoppingListDatabaseFilePath ?? join(directory, 'household-shopping-list.sqlite'),
+    inventoryShoppingDatabaseFilePath: options.inventoryShoppingDatabaseFilePath ?? join(directory, 'inventory-shopping.sqlite'),
+    galleryDatabaseFilePath: options.galleryDatabaseFilePath ?? join(directory, 'gallery.sqlite'),
+    galleryObjectRootPath: options.galleryObjectRootPath ?? join(directory, 'gallery-objects'),
+  });
+};
+after(() => {
+  for (const directory of isolatedServerDirectories) {
+    rmSync(directory, { recursive: true, force: true });
+  }
+});
 
 const bytes = (value: string): Uint8Array => Buffer.from(value, 'utf8');
 

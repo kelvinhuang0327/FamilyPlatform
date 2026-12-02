@@ -2,6 +2,7 @@ import { describe, test } from 'node:test';
 import assert from 'node:assert/strict';
 import * as fs from 'node:fs';
 import * as http from 'node:http';
+import { tmpdir } from 'node:os';
 import * as path from 'node:path';
 import {
   createDeterministicFakeHousekeepingOcrProvider,
@@ -137,9 +138,7 @@ describe('Housekeeping OCR server provider composition', () => {
   });
 
   test('missing Gemini credential keeps the server alive and makes zero provider calls', async () => {
-    const runtimeRoot = path.join(process.cwd(), '.runtime');
-    fs.mkdirSync(runtimeRoot, { recursive: true });
-    const directory = fs.mkdtempSync(path.join(runtimeRoot, 'fp2-b074-missing-key-'));
+    const directory = fs.mkdtempSync(path.join(tmpdir(), 'fp2-b074-missing-key-'));
     let fallbackCalls = 0;
     let fetchCalls = 0;
     const originalFetch = globalThis.fetch;
@@ -219,9 +218,7 @@ describe('Housekeeping OCR server provider composition', () => {
   });
 
   test('browser-visible surfaces cannot provide or receive provider configuration', () => {
-    const runtimeRoot = path.join(process.cwd(), '.runtime');
-    fs.mkdirSync(runtimeRoot, { recursive: true });
-    const directory = fs.mkdtempSync(path.join(runtimeRoot, 'fp2-b074-composition-'));
+    const directory = fs.mkdtempSync(path.join(tmpdir(), 'fp2-b074-composition-'));
     const surface = createHousekeepingUserSurface({
       databaseFilePath: `${directory}/housekeeping.sqlite`,
       resolveTrustedContext: async () => ({

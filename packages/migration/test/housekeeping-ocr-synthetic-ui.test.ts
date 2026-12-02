@@ -2,6 +2,7 @@ import { after, describe, test } from 'node:test';
 import assert from 'node:assert/strict';
 import * as fs from 'node:fs';
 import * as http from 'node:http';
+import * as os from 'node:os';
 import * as path from 'node:path';
 import {
   createAccountingTrustedSessionResolver,
@@ -14,8 +15,10 @@ import {
   SYNTHETIC_HOUSEKEEPING_OCR_FIXTURE_FILENAME,
 } from './fixtures/synthetic-housekeeping-ocr.js';
 
-const runtimeRoot = path.join(process.cwd(), '.runtime', 'fp2-b081-housekeeping-ocr-synthetic-ui-test');
-fs.mkdirSync(runtimeRoot, { recursive: true });
+const runtimeRoot = fs.mkdtempSync(path.join(
+  os.tmpdir(),
+  'fp2-b081-housekeeping-ocr-synthetic-ui-test-',
+));
 
 after(() => {
   fs.rmSync(runtimeRoot, { recursive: true, force: true });

@@ -39,6 +39,10 @@ import {
 import {
   SqliteGalleryContentStorage,
 } from '../gallery-migration/storage.js';
+import {
+  runSyntheticHousekeepingMigration,
+  type HousekeepingMigrationChecks,
+} from '../unified-control-center/housekeeping-migration.js';
 
 import { validAccountingBackupV2 } from '../../test/fixtures/valid-accounting-backup-v2.js';
 import { syntheticGalleryBackupV2 } from '../../test/fixtures/synthetic-gallery-backup-v2.js';
@@ -82,6 +86,16 @@ export interface MigrationRehearsalResult {
     readonly contentHashPassed: boolean;
     readonly privacyBoundaryPassed: boolean;
   };
+  readonly housekeeping: {
+    readonly migrationPassed: boolean;
+    readonly previewPassed: boolean;
+    readonly commitReadbackPassed: boolean;
+    readonly restartPassed: boolean;
+    readonly replayPassed: boolean;
+    readonly sessionImageExcluded: boolean;
+    readonly passedCheckCount: number;
+    readonly totalCheckCount: number;
+  };
   readonly sourceInvariantPassed: boolean;
   readonly cleanupPassed: boolean;
   readonly stages: readonly MigrationRehearsalStageResult[];
@@ -104,6 +118,7 @@ export interface MigrationRehearsalOptions {
     warningCount: number;
     findings: unknown[];
   }>) | undefined;
+  readonly runHousekeepingMigration?: (() => HousekeepingMigrationChecks) | undefined;
 }
 
 type RepositoryIdentity = {
@@ -642,7 +657,60 @@ export async function runMigrationRehearsal(
     });
   }
 
-  // 6. Source & Canonical Invariance Verification
+  // 6. Housekeeping Migration Rehearsal
+  const stageHousekeepingStart = Date.now();
+  let housekeepingChecks: HousekeepingMigrationChecks;
+  try {
+    housekeepingChecks = (options.runHousekeepingMigration ?? runSyntheticHousekeepingMigration)();
+  } catch {
+    housekeepingChecks = {
+      preview: false,
+      commitReadback: false,
+      restart: false,
+      replay: false,
+      sessionImageExcluded: false,
+    };
+  }
+
+  const housekeepingCheckEntries = Object.entries(housekeepingChecks);
+  const housekeepingPassedCheckCount = housekeepingCheckEntries.filter(([, passed]) => passed).length;
+  const housekeepingMigrationPassed = housekeepingCheckEntries.length === 5
+    && housekeepingPassedCheckCount === 5;
+
+  stages.push({
+    name: 'housekeeping_rehearsal',
+    status: housekeepingMigrationPassed ? 'passed' : 'failed',
+    durationMs: Date.now() - stageHousekeepingStart,
+    details: {
+      passedCheckCount: housekeepingPassedCheckCount,
+      totalCheckCount: 5,
+      checks: housekeepingChecks,
+    },
+  });
+
+  if (!housekeepingMigrationPassed) {
+    return cleanupAndReturnFailure({
+      exitCode: 9,
+      runId,
+      workDir,
+      repository,
+      options,
+      stages,
+      housekeeping: {
+        migrationPassed: false,
+        previewPassed: housekeepingChecks.preview,
+        commitReadbackPassed: housekeepingChecks.commitReadback,
+        restartPassed: housekeepingChecks.restart,
+        replayPassed: housekeepingChecks.replay,
+        sessionImageExcluded: housekeepingChecks.sessionImageExcluded,
+        passedCheckCount: housekeepingPassedCheckCount,
+        totalCheckCount: 5,
+      },
+      error: `Housekeeping rehearsal failed: ${housekeepingPassedCheckCount}/5 checks passed.`,
+    });
+  }
+
+  // 7. Source & Canonical Invariance Verification
   const sourceAccountingHashAfter = sha256Hex(JSON.stringify(validAccountingBackupV2));
   const sourceGalleryHashAfter = sha256Hex(JSON.stringify(syntheticGalleryBackupV2));
   const sourceInvariantPassed =
@@ -667,7 +735,7 @@ export async function runMigrationRehearsal(
     });
   }
 
-  // 7. Sandbox Cleanup
+  // 8. Sandbox Cleanup
   const stageCleanupStart = Date.now();
   let cleanupPassed = false;
   try {
@@ -717,6 +785,16 @@ export async function runMigrationRehearsal(
       contentHashPassed: galleryContentHashPassed,
       privacyBoundaryPassed: galleryPrivacyPassed,
     },
+    housekeeping: {
+      migrationPassed: housekeepingMigrationPassed,
+      previewPassed: housekeepingChecks.preview,
+      commitReadbackPassed: housekeepingChecks.commitReadback,
+      restartPassed: housekeepingChecks.restart,
+      replayPassed: housekeepingChecks.replay,
+      sessionImageExcluded: housekeepingChecks.sessionImageExcluded,
+      passedCheckCount: housekeepingPassedCheckCount,
+      totalCheckCount: housekeepingCheckEntries.length,
+    },
     sourceInvariantPassed: true,
     cleanupPassed,
     stages,
@@ -751,6 +829,8 @@ function createFailureResult(args: {
   repository: RepositoryIdentity;
   error: string;
   stages: MigrationRehearsalStageResult[];
+  housekeeping?: MigrationRehearsalResult['housekeeping'] | undefined;
+  cleanupPassed?: boolean | undefined;
   sandboxPath?: string | undefined;
 }): MigrationRehearsalResult {
   return {
@@ -785,8 +865,18 @@ function createFailureResult(args: {
       contentHashPassed: false,
       privacyBoundaryPassed: false,
     },
+    housekeeping: args.housekeeping ?? {
+      migrationPassed: false,
+      previewPassed: false,
+      commitReadbackPassed: false,
+      restartPassed: false,
+      replayPassed: false,
+      sessionImageExcluded: false,
+      passedCheckCount: 0,
+      totalCheckCount: 5,
+    },
     sourceInvariantPassed: true,
-    cleanupPassed: false,
+    cleanupPassed: args.cleanupPassed ?? false,
     stages: args.stages,
     ...(args.sandboxPath !== undefined ? { sandboxPath: args.sandboxPath } : {}),
     error: args.error,
@@ -800,9 +890,11 @@ function cleanupAndReturnFailure(args: {
   repository: RepositoryIdentity;
   options: MigrationRehearsalOptions;
   stages: MigrationRehearsalStageResult[];
+  housekeeping?: MigrationRehearsalResult['housekeeping'] | undefined;
   error: string;
 }): MigrationRehearsalResult {
   let sandboxPath: string | undefined = undefined;
+  let cleanupPassed = false;
   if (args.options.keepOnFailure) {
     sandboxPath = args.workDir;
   } else {
@@ -810,8 +902,9 @@ function cleanupAndReturnFailure(args: {
       if (fs.existsSync(args.workDir)) {
         fs.rmSync(args.workDir, { recursive: true, force: true });
       }
+      cleanupPassed = !fs.existsSync(args.workDir);
     } catch {
-      // ignore
+      cleanupPassed = false;
     }
   }
 
@@ -821,6 +914,8 @@ function cleanupAndReturnFailure(args: {
     repository: args.repository,
     error: args.error,
     stages: args.stages,
+    ...(args.housekeeping !== undefined ? { housekeeping: args.housekeeping } : {}),
+    cleanupPassed,
     ...(sandboxPath !== undefined ? { sandboxPath } : {}),
   });
 

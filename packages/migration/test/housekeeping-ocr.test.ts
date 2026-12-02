@@ -2,6 +2,7 @@ import { after, describe, test } from 'node:test';
 import assert from 'node:assert/strict';
 import * as fs from 'node:fs';
 import * as http from 'node:http';
+import { tmpdir } from 'node:os';
 import * as path from 'node:path';
 import {
   createAccountingTrustedSessionResolver,
@@ -17,11 +18,22 @@ import {
   SYNTHETIC_HOUSEKEEPING_OCR_FIXTURE_FILENAME,
 } from './fixtures/synthetic-housekeeping-ocr.js';
 
-const runtimeRoot = path.join(process.cwd(), '.runtime', 'fp2-b071-housekeeping-ocr-test');
-fs.mkdirSync(runtimeRoot, { recursive: true });
+const traceTestDirectory = (directory: string): string => {
+  if (process.env.FP2_TEST_TMP_TRACE === '1') {
+    const stats = fs.statSync(directory);
+    process.stderr.write(
+      `FP2_TEST_TMP_DIR=${directory} MODE=${(stats.mode & 0o777).toString(8)} UID=${stats.uid}\n`,
+    );
+  }
+  return directory;
+};
+
+const testRoot = traceTestDirectory(
+  fs.mkdtempSync(path.join(tmpdir(), 'fp2-b071-housekeeping-ocr-')),
+);
 
 after(() => {
-  fs.rmSync(runtimeRoot, { recursive: true, force: true });
+  fs.rmSync(testRoot, { recursive: true, force: true });
 });
 
 const SYNTHETIC_PNG_BASE64 = fs.readFileSync(new URL(
@@ -103,7 +115,7 @@ const createSurface = (
   name: string,
   ocrProvider: HousekeepingOcrProvider,
 ) => {
-  const directory = fs.mkdtempSync(path.join(runtimeRoot, name + '-'));
+  const directory = traceTestDirectory(fs.mkdtempSync(path.join(testRoot, name + '-')));
   const householdId = 'household-ocr';
   return {
     directory,
@@ -319,7 +331,7 @@ describe('Housekeeping OCR server boundary', () => {
   });
 
   test('a Housekeeping surface without an explicit provider does not enable a fake implicitly', async () => {
-    const directory = fs.mkdtempSync(path.join(runtimeRoot, 'provider-required-'));
+    const directory = traceTestDirectory(fs.mkdtempSync(path.join(testRoot, 'provider-required-')));
     const householdId = 'household-provider-required';
     const surface = createHousekeepingUserSurface({
       databaseFilePath: path.join(directory, 'housekeeping.sqlite'),
@@ -360,7 +372,7 @@ describe('Housekeeping OCR server boundary', () => {
   });
 
   test('provider-unavailable state returns 503, creates zero writes, does not substitute fake provider, and leaves manual entry fully usable with clear fallback guidance', async () => {
-    const directory = fs.mkdtempSync(path.join(runtimeRoot, 'provider-unavailable-fallback-'));
+    const directory = traceTestDirectory(fs.mkdtempSync(path.join(testRoot, 'provider-unavailable-fallback-')));
     const householdId = 'household-unavailable-fallback';
     const surface = createHousekeepingUserSurface({
       databaseFilePath: path.join(directory, 'housekeeping.sqlite'),

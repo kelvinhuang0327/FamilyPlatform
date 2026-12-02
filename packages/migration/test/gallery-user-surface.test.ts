@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import * as fs from 'node:fs';
+import { tmpdir } from 'node:os';
 import * as path from 'node:path';
 import { afterEach, test } from 'node:test';
 import JSZip from 'jszip';
@@ -8,9 +9,13 @@ import JSZip from 'jszip';
 import { computeObjectRelativeKey } from '../src/gallery-migration/storage.js';
 import { createOutcomeLabServer } from '../src/index.js';
 
-const runtimeRoot = path.join(process.cwd(), '.runtime');
-const temporaryRuntimeDirectories: string[] = [];
-fs.mkdirSync(runtimeRoot, { recursive: true });
+const temporaryDirectories: string[] = [];
+const traceTestDirectory = (directory: string): string => {
+  if (process.env.FP2_TEST_TMP_TRACE === '1') {
+    process.stderr.write(`FP2_TEST_TMP_DIR=${directory}\n`);
+  }
+  return directory;
+};
 
 const ONE_BY_ONE_PNG = Buffer.from(
   'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=',
@@ -126,12 +131,18 @@ const requestJson = async (
 };
 
 const createServerFixture = async () => {
-  const directory = fs.mkdtempSync(path.join(runtimeRoot, 'fp2-b046-gallery-surface-'));
-  temporaryRuntimeDirectories.push(directory);
+  const directory = traceTestDirectory(
+    fs.mkdtempSync(path.join(tmpdir(), 'fp2-b046-gallery-surface-')),
+  );
+  temporaryDirectories.push(directory);
   const databaseFilePath = path.join(directory, 'gallery.sqlite');
   const objectRootPath = path.join(directory, 'objects');
   const server = createOutcomeLabServer({
     port: 0,
+    housekeepingDatabaseFilePath: path.join(directory, 'housekeeping.sqlite'),
+    householdInventoryDatabaseFilePath: path.join(directory, 'household-inventory.sqlite'),
+    householdShoppingListDatabaseFilePath: path.join(directory, 'household-shopping-list.sqlite'),
+    inventoryShoppingDatabaseFilePath: path.join(directory, 'inventory-shopping.sqlite'),
     galleryDatabaseFilePath: databaseFilePath,
     galleryObjectRootPath: objectRootPath,
     galleryScopeId: 'trusted-b046-scope',
@@ -141,7 +152,7 @@ const createServerFixture = async () => {
 };
 
 afterEach(() => {
-  for (const directory of temporaryRuntimeDirectories.splice(0)) {
+  for (const directory of temporaryDirectories.splice(0)) {
     fs.rmSync(directory, { recursive: true, force: true });
   }
 });
@@ -278,6 +289,10 @@ test('Gallery vertical slice is empty, preview-only, explicit-commit, replayable
 
   const restarted = createOutcomeLabServer({
     port: 0,
+    housekeepingDatabaseFilePath: path.join(fixture.directory, 'housekeeping.sqlite'),
+    householdInventoryDatabaseFilePath: path.join(fixture.directory, 'household-inventory.sqlite'),
+    householdShoppingListDatabaseFilePath: path.join(fixture.directory, 'household-shopping-list.sqlite'),
+    inventoryShoppingDatabaseFilePath: path.join(fixture.directory, 'inventory-shopping.sqlite'),
     galleryDatabaseFilePath: fixture.databaseFilePath,
     galleryObjectRootPath: fixture.objectRootPath,
     galleryScopeId: 'trusted-b046-scope',
@@ -470,6 +485,10 @@ test('Gallery albums support import, CRUD, membership, restart persistence, and 
     await fixture.server.stop();
     const restarted = createOutcomeLabServer({
       port: 0,
+      housekeepingDatabaseFilePath: path.join(fixture.directory, 'housekeeping.sqlite'),
+      householdInventoryDatabaseFilePath: path.join(fixture.directory, 'household-inventory.sqlite'),
+      householdShoppingListDatabaseFilePath: path.join(fixture.directory, 'household-shopping-list.sqlite'),
+      inventoryShoppingDatabaseFilePath: path.join(fixture.directory, 'inventory-shopping.sqlite'),
       galleryDatabaseFilePath: fixture.databaseFilePath,
       galleryObjectRootPath: fixture.objectRootPath,
       galleryScopeId: 'trusted-b046-scope',

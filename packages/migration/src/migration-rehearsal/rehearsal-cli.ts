@@ -66,6 +66,7 @@ Exit Codes:
   6 = Replay / idempotency failure
   7 = Rollback / restart persistence failure
   8 = Cleanup / report / internal failure
+  9 = Housekeeping rehearsal failure
 `);
 }
 
@@ -99,6 +100,14 @@ export function formatHumanRehearsalOutput(result: MigrationRehearsalResult): st
   lines.push(`  Privacy Boundary:      ${result.gallery.privacyBoundaryPassed ? 'PASS' : 'FAIL'}`);
   lines.push(`  Source Media Count:    ${result.gallery.sourceMediaCount}`);
   lines.push(`  Migrated Media Count:  ${result.gallery.migratedMediaCount}`);
+  lines.push('');
+  lines.push('Housekeeping Subsystem Rehearsal:');
+  lines.push(`  Preview:               ${result.housekeeping.previewPassed ? 'PASS' : 'FAIL'}`);
+  lines.push(`  Commit & Readback:     ${result.housekeeping.commitReadbackPassed ? 'PASS' : 'FAIL'}`);
+  lines.push(`  Restart Persistence:   ${result.housekeeping.restartPassed ? 'PASS' : 'FAIL'}`);
+  lines.push(`  Replay Idempotency:    ${result.housekeeping.replayPassed ? 'PASS' : 'FAIL'}`);
+  lines.push(`  Session Image Excluded:${result.housekeeping.sessionImageExcluded ? 'PASS' : 'FAIL'}`);
+  lines.push(`  Checks Passed:         ${result.housekeeping.passedCheckCount}/${result.housekeeping.totalCheckCount}`);
   lines.push('');
   lines.push('System Invariance & Cleanup:');
   lines.push(`  Source Fixture Invariance: ${result.sourceInvariantPassed ? 'PASS' : 'FAIL'}`);
@@ -149,6 +158,16 @@ export function formatJsonRehearsalOutput(result: MigrationRehearsalResult): str
       migratedMediaCount: result.gallery.migratedMediaCount,
       contentHashPassed: result.gallery.contentHashPassed,
       privacyBoundaryPassed: result.gallery.privacyBoundaryPassed,
+    },
+    housekeeping: {
+      migrationPassed: result.housekeeping.migrationPassed,
+      previewPassed: result.housekeeping.previewPassed,
+      commitReadbackPassed: result.housekeeping.commitReadbackPassed,
+      restartPassed: result.housekeeping.restartPassed,
+      replayPassed: result.housekeeping.replayPassed,
+      sessionImageExcluded: result.housekeeping.sessionImageExcluded,
+      passedCheckCount: result.housekeeping.passedCheckCount,
+      totalCheckCount: result.housekeeping.totalCheckCount,
     },
     sourceInvariantPassed: result.sourceInvariantPassed,
     cleanupPassed: result.cleanupPassed,

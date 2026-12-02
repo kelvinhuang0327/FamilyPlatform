@@ -2,6 +2,7 @@ import { after, describe, test } from 'node:test';
 import assert from 'node:assert/strict';
 import * as fs from 'node:fs';
 import * as http from 'node:http';
+import { tmpdir } from 'node:os';
 import * as path from 'node:path';
 import {
   createAccountingTrustedSessionResolver,
@@ -19,15 +20,22 @@ import {
   SYNTHETIC_HOUSEKEEPING_OCR_FIXTURE_MIME,
 } from './fixtures/synthetic-housekeeping-ocr.js';
 
-const runtimeRoot = path.join(
-  process.cwd(),
-  '.runtime',
-  'fp2-b082-ocr-provider-failure-recovery-test',
+const traceTestDirectory = (directory: string): string => {
+  if (process.env.FP2_TEST_TMP_TRACE === '1') {
+    const stats = fs.statSync(directory);
+    process.stderr.write(
+      `FP2_TEST_TMP_DIR=${directory} MODE=${(stats.mode & 0o777).toString(8)} UID=${stats.uid}\n`,
+    );
+  }
+  return directory;
+};
+
+const testRoot = traceTestDirectory(
+  fs.mkdtempSync(path.join(tmpdir(), 'fp2-b082-ocr-provider-failure-recovery-')),
 );
-fs.mkdirSync(runtimeRoot, { recursive: true });
 
 after(() => {
-  fs.rmSync(runtimeRoot, { recursive: true, force: true });
+  fs.rmSync(testRoot, { recursive: true, force: true });
 });
 
 const CANONICAL_FIXTURE_BYTES = fs.readFileSync(new URL(
@@ -109,7 +117,7 @@ const startSurfaceServer = async (
 describe('FP2-B082 Housekeeping OCR Provider-Failure Recovery UX', () => {
   describe('Provider timeout failure recovery', () => {
     test('timeout terminates cleanly, performs exactly 1 provider attempt, 0 auto-retries, 0 writes, no fabricated preview, preserves manual entry and renders provider-neutral recovery guidance', async () => {
-      const directory = fs.mkdtempSync(path.join(runtimeRoot, 'timeout-test-'));
+      const directory = traceTestDirectory(fs.mkdtempSync(path.join(testRoot, 'timeout-test-')));
       const householdId = 'household-timeout-recovery';
       let providerCalls = 0;
 
@@ -187,7 +195,7 @@ describe('FP2-B082 Housekeeping OCR Provider-Failure Recovery UX', () => {
 
   describe('Rate limit (HTTP 429) & Temporary 5xx failures', () => {
     test('mocked Gemini rate-limited (429) response maps to bounded provider-neutral recovery UX, 0 provider internals leaked, 0 writes, 0 retries', async () => {
-      const directory = fs.mkdtempSync(path.join(runtimeRoot, 'ratelimit-test-'));
+      const directory = traceTestDirectory(fs.mkdtempSync(path.join(testRoot, 'ratelimit-test-')));
       const householdId = 'household-ratelimit-recovery';
       let transportCalls = 0;
 
@@ -259,7 +267,7 @@ describe('FP2-B082 Housekeeping OCR Provider-Failure Recovery UX', () => {
     });
 
     test('mocked Gemini 500/503 server error maps to provider-neutral recovery UX, leaks 0 internals, and preserves manual entry', async () => {
-      const directory = fs.mkdtempSync(path.join(runtimeRoot, 'server-error-test-'));
+      const directory = traceTestDirectory(fs.mkdtempSync(path.join(testRoot, 'server-error-test-')));
       const householdId = 'household-server-error-recovery';
       let transportCalls = 0;
 
@@ -323,7 +331,7 @@ describe('FP2-B082 Housekeeping OCR Provider-Failure Recovery UX', () => {
 
   describe('Malformed / invalid structured output rejection', () => {
     test('malformed candidate is rejected with 502 provider_invalid, creates 0 writes, 0 preview records, and renders provider-neutral recovery guidance', async () => {
-      const directory = fs.mkdtempSync(path.join(runtimeRoot, 'malformed-test-'));
+      const directory = traceTestDirectory(fs.mkdtempSync(path.join(testRoot, 'malformed-test-')));
       const householdId = 'household-malformed-recovery';
       let providerCalls = 0;
 
@@ -373,7 +381,7 @@ describe('FP2-B082 Housekeeping OCR Provider-Failure Recovery UX', () => {
 
   describe('Success & Unavailable Regressions', () => {
     test('success regression: valid OCR preview reaches review, allows correction, creates 0 writes before confirm, and persists on explicit confirm', async () => {
-      const directory = fs.mkdtempSync(path.join(runtimeRoot, 'success-regression-'));
+      const directory = traceTestDirectory(fs.mkdtempSync(path.join(testRoot, 'success-regression-')));
       const householdId = 'household-success-regression';
 
       const surface = createHousekeepingUserSurface({
@@ -433,7 +441,7 @@ describe('FP2-B082 Housekeeping OCR Provider-Failure Recovery UX', () => {
     });
 
     test('unavailable regression: preflight unavailable disables submit and prevents OCR requests; direct POST returns 503', async () => {
-      const directory = fs.mkdtempSync(path.join(runtimeRoot, 'unavailable-regression-'));
+      const directory = traceTestDirectory(fs.mkdtempSync(path.join(testRoot, 'unavailable-regression-')));
       const householdId = 'household-unavailable-regression';
 
       const surface = createHousekeepingUserSurface({
@@ -475,6 +483,7 @@ describe('FP2-B082 Housekeeping OCR Provider-Failure Recovery UX', () => {
     test('desktop and mobile (~390px) markup includes responsive layout, no horizontal overflow traps, accessible error role and provider-neutral text', async () => {
       const { surface } = {
         surface: createHousekeepingUserSurface({
+          databaseFilePath: path.join(testRoot, 'ui-checks-housekeeping.sqlite'),
           resolveTrustedContext: trustedContextFor('ui-checks'),
           seedHouseholdId: 'ui-checks',
           clock: { now: () => 1_786_032_000_000 },

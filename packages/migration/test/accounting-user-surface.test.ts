@@ -1,14 +1,37 @@
 import assert from 'node:assert/strict';
-import { test } from 'node:test';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { after, test } from 'node:test';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import {
   createAccountingTrustedSessionResolver,
   createAccountingUserSurface,
-  createOutcomeLabServer,
+  createOutcomeLabServer as createOutcomeLabServerBase,
 } from '../src/index.js';
 import { createSessionWorkflowContext } from './fixtures/accounting-session-workflow.js';
 import { ObservedAccountingMigrationRepository } from './fixtures/accounting-authorization-service.js';
 import { explicitTransactionCurrencies, fixedClock } from './fixtures/accounting-application-core.js';
 import { syntheticActor, syntheticBackup } from './fixtures/accounting-authorization-service.js';
+
+const isolatedServerDirectories: string[] = [];
+const createOutcomeLabServer = (options: NonNullable<Parameters<typeof createOutcomeLabServerBase>[0]> = {}) => {
+  const directory = mkdtempSync(join(tmpdir(), 'fp2-pet22-accounting-surface-'));
+  isolatedServerDirectories.push(directory);
+  return createOutcomeLabServerBase({
+    ...options,
+    housekeepingDatabaseFilePath: options.housekeepingDatabaseFilePath ?? join(directory, 'housekeeping.sqlite'),
+    householdInventoryDatabaseFilePath: options.householdInventoryDatabaseFilePath ?? join(directory, 'household-inventory.sqlite'),
+    householdShoppingListDatabaseFilePath: options.householdShoppingListDatabaseFilePath ?? join(directory, 'household-shopping-list.sqlite'),
+    inventoryShoppingDatabaseFilePath: options.inventoryShoppingDatabaseFilePath ?? join(directory, 'inventory-shopping.sqlite'),
+    galleryDatabaseFilePath: options.galleryDatabaseFilePath ?? join(directory, 'gallery.sqlite'),
+    galleryObjectRootPath: options.galleryObjectRootPath ?? join(directory, 'gallery-objects'),
+  });
+};
+after(() => {
+  for (const directory of isolatedServerDirectories) {
+    rmSync(directory, { recursive: true, force: true });
+  }
+});
 
 const sessionFor = (actor: { readonly subjectId: string; readonly householdId: string }) => ({
   subjectId: actor.subjectId,
