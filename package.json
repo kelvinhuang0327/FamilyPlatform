@@ -16,6 +16,7 @@
     "migration:readiness": "npm run migration:readiness --workspace @family-platform/migration --",
     "migration:rehearse": "npm run migration:rehearse --workspace @family-platform/migration --",
     "demo:accounting-outcomes": "npm run demo:accounting-outcomes --workspace @family-platform/migration",
+    "demo:mission-rewards": "tsx packages/migration/src/mission-flow/mission-local-launcher.ts",
     "typecheck": "npm run typecheck --workspaces --if-present",
     "build": "npm run build --workspaces --if-present"
   },

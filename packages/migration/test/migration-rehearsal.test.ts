@@ -51,6 +51,15 @@ describe('Migration Rehearsal Core Module', () => {
       assert.equal(res.gallery.contentHashPassed, true);
       assert.equal(res.gallery.privacyBoundaryPassed, true);
 
+      assert.equal(res.housekeeping.migrationPassed, true);
+      assert.equal(res.housekeeping.previewPassed, true);
+      assert.equal(res.housekeeping.commitReadbackPassed, true);
+      assert.equal(res.housekeeping.restartPassed, true);
+      assert.equal(res.housekeeping.replayPassed, true);
+      assert.equal(res.housekeeping.sessionImageExcluded, true);
+      assert.equal(res.housekeeping.passedCheckCount, 5);
+      assert.equal(res.housekeeping.totalCheckCount, 5);
+
       assert.equal(res.sourceInvariantPassed, true);
       assert.equal(res.cleanupPassed, true);
 
@@ -66,6 +75,50 @@ describe('Migration Rehearsal Core Module', () => {
       assert.equal(parsed.runId, 'test_run_ready');
     } finally {
       fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it('fails safely when one or all housekeeping checks fail', async () => {
+    const failingChecks = [
+      { preview: true, commitReadback: true, restart: true, replay: true, sessionImageExcluded: false },
+      { preview: false, commitReadback: false, restart: false, replay: false, sessionImageExcluded: false },
+    ];
+
+    for (const checks of failingChecks) {
+      const tmpDir = fs.mkdtempSync(path.join(tmpdir(), 'fp2-b027-test-housekeeping-failure-'));
+      const outputRoot = '.runtime/migration-rehearsal';
+      const runId = `housekeeping_failure_${Math.random().toString(36).slice(2, 8)}`;
+
+      try {
+        const res = await runMigrationRehearsal({
+          ...injectedRepositoryIdentity,
+          filesystemRoot: tmpDir,
+          outputRoot,
+          runId,
+          evaluateReadiness: async () => ({
+            decision: 'READY',
+            blockerCount: 0,
+            warningCount: 0,
+            findings: [],
+          }),
+          runHousekeepingMigration: () => checks,
+        });
+
+        assert.equal(res.status, 'failure');
+        assert.equal(res.exitCode, 9);
+        assert.equal(res.housekeeping.migrationPassed, false);
+        assert.equal(res.housekeeping.passedCheckCount, Object.values(checks).filter(Boolean).length);
+        assert.equal(res.housekeeping.totalCheckCount, 5);
+        assert.equal(res.stages.find(stage => stage.name === 'housekeeping_rehearsal')?.status, 'failed');
+        assert.equal(res.cleanupPassed, true);
+        assert.equal(fs.existsSync(path.join(tmpDir, outputRoot, 'work', runId)), false);
+
+        const output = JSON.stringify(res);
+        assert.equal(output.includes('blob:http://localhost/fp2-housekeeping-session-image'), false);
+        assert.equal(output.includes(tmpDir), false);
+      } finally {
+        fs.rmSync(tmpDir, { recursive: true, force: true });
+      }
     }
   });
 

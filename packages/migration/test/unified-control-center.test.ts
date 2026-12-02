@@ -5,7 +5,11 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { startAccountingOutcomeLabDemoLauncher as startOutcomeLabDemoLauncher } from '../src/accounting-outcome-lab/demo-launcher.js';
-import type { UnifiedControlCenterResult } from '../src/unified-control-center/aggregate-result.js';
+import { runAccountingOutcomeLab } from '../src/accounting-outcome-lab/outcome-lab-service.js';
+import { computeGalleryCommitCompletion, executeSyntheticGalleryMigrationCommitWorkflow } from '../src/gallery-migration/index.js';
+import { computeUnifiedControlCenterResult, type UnifiedControlCenterResult } from '../src/unified-control-center/aggregate-result.js';
+import { runSyntheticHousekeepingMigration } from '../src/unified-control-center/housekeeping-migration.js';
+import { renderUnifiedControlCenterHtml } from '../src/unified-control-center/html-template.js';
 
 type DemoLauncherOptions = NonNullable<Parameters<typeof startOutcomeLabDemoLauncher>[0]>;
 
@@ -193,9 +197,10 @@ describe('Unified Family Migration Control Center', () => {
       const res = await fetch(`${launcher.baseUrl}/demo/status.json`);
       const statusData = (await res.json()) as UnifiedControlCenterResult;
       const impl = statusData.completion.implementedScopeCompletion;
-      assert.ok(impl.completedChecks > 0);
-      assert.ok(impl.totalChecks >= impl.completedChecks);
-      assert.ok(impl.percentage > 80 && impl.percentage <= 100);
+      assert.equal(impl.completedChecks, 63);
+      assert.equal(impl.totalChecks, 63);
+      assert.equal(impl.percentage, 100);
+      assert.deepEqual(impl.missingOrFailedChecks, []);
     } finally {
       await launcher.stop();
     }
@@ -207,7 +212,7 @@ describe('Unified Family Migration Control Center', () => {
       const res = await fetch(`${launcher.baseUrl}/demo/status.json`);
       const statusData = (await res.json()) as UnifiedControlCenterResult;
       const unstarted = statusData.capabilities.filter(c => c.status === 'not_started');
-      assert.equal(unstarted.length, 4);
+      assert.deepEqual(unstarted.map(cap => cap.id), ['kids_migration', 'mission_migration', 'production_deployment']);
       for (const cap of unstarted) {
         assert.equal(cap.completedChecks, 0);
         assert.equal(cap.derivedPercentage, 0);
@@ -223,12 +228,10 @@ describe('Unified Family Migration Control Center', () => {
     try {
       const res = await fetch(`${launcher.baseUrl}/demo/status.json`);
       const statusData = (await res.json()) as UnifiedControlCenterResult;
-      const implPct = statusData.completion.implementedScopeCompletion.percentage;
-      const roadmapPct = statusData.completion.declaredRoadmapCompletion.percentage;
-
-      assert.notEqual(implPct, roadmapPct);
-      assert.ok(implPct > 80);
-      assert.ok(roadmapPct < 80 && roadmapPct > 50);
+      const roadmap = statusData.completion.declaredRoadmapCompletion;
+      assert.equal(roadmap.completeCapabilitiesCount, 8);
+      assert.equal(roadmap.totalCapabilitiesCount, 11);
+      assert.equal(roadmap.percentage, (8 / 11) * 100);
     } finally {
       await launcher.stop();
     }
@@ -248,8 +251,58 @@ describe('Unified Family Migration Control Center', () => {
       assert.ok(html.includes(json.galleryPreview.backupVersion));
       assert.ok(html.includes(json.galleryImport.importRunIdPrefix));
       assert.ok(html.includes('[READY] READY TO PROCEED'));
+      const housekeeping = json.capabilities.find(cap => cap.id === 'housekeeping_migration');
+      assert.equal(housekeeping?.status, 'complete');
+      assert.equal(housekeeping.completedChecks, 5);
+      assert.equal(housekeeping.totalChecks, 5);
+      assert.match(html, /<code>housekeeping_migration<\/code>[\s\S]*?status-complete">complete<\/span><\/td>\s*<td>5 \/ 5<\/td>/);
+      assert.doesNotMatch(html + JSON.stringify(json), /imageUrl|fp2-housekeeping-session-image/);
     } finally {
       await launcher.stop();
+    }
+  });
+
+  it('counts failed Housekeeping checks without changing Accounting or Gallery readiness', async () => {
+    const checks = runSyntheticHousekeepingMigration();
+    assert.deepEqual(checks, { preview: true, commitReadback: true, restart: true, replay: true, sessionImageExcluded: true });
+    const rejectedChecks = runSyntheticHousekeepingMigration({});
+    assert.deepEqual(Object.values(rejectedChecks), [false, false, false, false, false]);
+
+    const outcomeLabData = await runAccountingOutcomeLab(true);
+    const galleryCommitData = executeSyntheticGalleryMigrationCommitWorkflow();
+    const galleryCommitCompletion = computeGalleryCommitCompletion({
+      workflowResult: galleryCommitData,
+      isReproducible: true,
+      isLoopbackOnly: true,
+    });
+    const input = {
+      outcomeLabData,
+      galleryData: galleryCommitData.previewResult,
+      galleryCommitData,
+      galleryCommitCompletion,
+      host: '127.0.0.1',
+      isLoopbackOnly: true,
+    };
+    const baseline = computeUnifiedControlCenterResult(input);
+    for (const [housekeepingMigrationChecks, expectedPassed] of [
+      [{ ...checks, sessionImageExcluded: false }, 4],
+      [rejectedChecks, 0],
+    ] as const) {
+      const result = computeUnifiedControlCenterResult({ ...input, housekeepingMigrationChecks });
+      const capability = result.capabilities.find(cap => cap.id === 'housekeeping_migration');
+      assert.equal(capability?.status, 'partial');
+      assert.equal(capability.completedChecks, expectedPassed);
+      assert.equal(capability.totalChecks, 5);
+      const before = baseline.completion.implementedScopeCompletion;
+      const after = result.completion.implementedScopeCompletion;
+      assert.equal(after.completedChecks, before.completedChecks + expectedPassed);
+      assert.equal(after.totalChecks, before.totalChecks + 5);
+      assert.equal(after.missingOrFailedChecks.length, 5 - expectedPassed);
+      assert.ok(after.missingOrFailedChecks.includes('housekeeping_migration.session_image_excluded'));
+      assert.deepEqual(result.completion.declaredRoadmapCompletion.completeCapabilitiesCount,
+        baseline.completion.declaredRoadmapCompletion.completeCapabilitiesCount);
+      assert.deepEqual(result.readiness, baseline.readiness);
+      assert.match(renderUnifiedControlCenterHtml(result), /<code>housekeeping_migration<\/code>(?:(?!<\/tr>)[\s\S])*?status-partial">partial/);
     }
   });
 

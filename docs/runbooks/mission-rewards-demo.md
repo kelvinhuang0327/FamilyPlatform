@@ -23,3 +23,24 @@ Browser local storage can be edited and does not provide cross-device or
 multi-tab transaction guarantees. A production integration needs a trusted
 parent session plus a transactional server repository with a unique constraint
 on `(childId, missionId, localDate)` before it can grant authoritative XP.
+
+## Run the local SQLite demo
+
+Create a private Host JSON file with the required household, time zone, child,
+and `localParentCredentialConfig` values. Generate `passwordHash` with
+`createLocalParentPasswordHash` from
+`packages/migration/src/mission-flow/local-parent-verifier.ts`. Store only the
+scrypt hash, set the JSON file permissions to `0600`, and create the SQLite
+parent directory before launch.
+
+Run the launcher from the repository root with explicit paths:
+
+```bash
+npm run demo:mission-rewards -- --config-file /absolute/private/path/mission-host.json --database-file /absolute/private/path/mission.sqlite --port 4173
+```
+
+Open `http://127.0.0.1:4173/mission`. Use `--port 0` to let the operating
+system select an available loopback port and read the selected URL from the
+launcher output. Press Ctrl+C to stop the server. The launcher does not bind
+to a network interface, choose a default database, or enable demo-only review.
+Run `npm run demo:mission-rewards -- --help` for the supported options.

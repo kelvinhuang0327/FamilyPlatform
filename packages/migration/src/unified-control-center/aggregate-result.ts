@@ -2,6 +2,7 @@ import type { OutcomeLabResult } from '../accounting-outcome-lab/outcome-lab-ser
 import type { GalleryMigrationPreviewResult } from '../gallery-migration/preview.js';
 import type { SyntheticGalleryCommitWorkflowResult } from '../gallery-migration/actual-result.js';
 import type { GalleryCommitOverallCompletion } from '../gallery-migration/completion.js';
+import type { HousekeepingMigrationChecks } from './housekeeping-migration.js';
 import {
   evaluateMigrationReadiness,
   type MigrationReadinessSummary,
@@ -202,6 +203,7 @@ export function computeUnifiedControlCenterResult(input: {
   readonly galleryData: GalleryMigrationPreviewResult;
   readonly galleryCommitData: SyntheticGalleryCommitWorkflowResult;
   readonly galleryCommitCompletion: GalleryCommitOverallCompletion;
+  readonly housekeepingMigrationChecks?: HousekeepingMigrationChecks;
   readonly host: string;
   readonly isLoopbackOnly: boolean;
 }): UnifiedControlCenterResult {
@@ -210,6 +212,7 @@ export function computeUnifiedControlCenterResult(input: {
     galleryData,
     galleryCommitData,
     galleryCommitCompletion,
+    housekeepingMigrationChecks,
     host,
     isLoopbackOnly,
   } = input;
@@ -458,6 +461,27 @@ export function computeUnifiedControlCenterResult(input: {
     };
   };
 
+  const housekeepingChecks = housekeepingMigrationChecks ? [
+    { id: 'preview', passed: housekeepingMigrationChecks.preview },
+    { id: 'commit_readback', passed: housekeepingMigrationChecks.commitReadback },
+    { id: 'restart', passed: housekeepingMigrationChecks.restart },
+    { id: 'replay', passed: housekeepingMigrationChecks.replay },
+    { id: 'session_image_excluded', passed: housekeepingMigrationChecks.sessionImageExcluded },
+  ] : [];
+  const housekeepingFailedChecks = housekeepingChecks.filter(check => !check.passed);
+  const housekeepingCapability = makeCapabilityEntry(
+    'housekeeping_migration',
+    'Housekeeping Data Migration',
+    housekeepingChecks.length - housekeepingFailedChecks.length,
+    housekeepingChecks.length,
+    housekeepingChecks.length === 0
+      ? 'Synthetic Housekeeping migration evidence is unavailable.'
+      : housekeepingFailedChecks.length === 0
+        ? 'Synthetic preview, SQLite commit and readback, restart, replay, and session image exclusion verified.'
+        : 'Synthetic checks did not pass: ' + housekeepingFailedChecks.map(check => check.id).join(', ') + '.',
+    null,
+  );
+
   const capabilities: CapabilityRegistryEntry[] = [
     makeCapabilityEntry(
       'accounting_migration',
@@ -516,14 +540,8 @@ export function computeUnifiedControlCenterResult(input: {
       '/demo/gallery-import',
     ),
     {
-      id: 'housekeeping_migration',
-      title: 'Housekeeping Data Migration',
-      status: 'not_started',
-      completedChecks: 0,
-      totalChecks: 0,
-      derivedPercentage: 0,
-      reason: 'Housekeeping migration workflow is not yet implemented.',
-      route: null,
+      ...housekeepingCapability,
+      status: housekeepingFailedChecks.length > 0 ? 'partial' : housekeepingCapability.status,
     },
     {
       id: 'kids_migration',
@@ -570,7 +588,7 @@ export function computeUnifiedControlCenterResult(input: {
   const partialCapabilitiesCount = capabilities.filter(c => c.status === 'partial').length;
   const notStartedCapabilitiesCount = capabilities.filter(c => c.status === 'not_started').length;
 
-  const missingOrFailedChecks: string[] = [];
+  const missingOrFailedChecks = housekeepingFailedChecks.map(check => 'housekeeping_migration.' + check.id);
 
   const implementedScopeCompletion: ImplementedScopeCompletion = {
     completedChecks: totalImplementedCompletedChecks,
