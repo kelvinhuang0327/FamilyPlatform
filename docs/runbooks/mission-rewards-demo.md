@@ -26,21 +26,77 @@ on `(childId, missionId, localDate)` before it can grant authoritative XP.
 
 ## Run the local SQLite demo
 
-Create a private Host JSON file with the required household, time zone, child,
-and `localParentCredentialConfig` values. Generate `passwordHash` with
-`createLocalParentPasswordHash` from
-`packages/migration/src/mission-flow/local-parent-verifier.ts`. Store only the
-scrypt hash, set the JSON file permissions to `0600`, and create the SQLite
-parent directory before launch.
+Run these steps from the repository root in a Bash shell. They create a private
+temporary directory and a synthetic Host JSON file. The Host schema is strict
+and requires the same household and time zone at the top level and in the
+household entry. Every child must refer to one of those households.
+
+```bash
+PILOT_DIR="$(mktemp -d /private/tmp/family-platform-mission.XXXXXX)"
+chmod 700 "$PILOT_DIR"
+export MISSION_PILOT_HOST_CONFIG="$PILOT_DIR/mission-host.json"
+read -r -s -p "Synthetic parent password: " MISSION_PILOT_PASSWORD
+printf '\n'
+export MISSION_PILOT_PASSWORD
+
+node_modules/.bin/tsx --eval '
+import { open } from "node:fs/promises";
+import { createLocalParentPasswordHash } from "./packages/migration/src/mission-flow/local-parent-verifier.ts";
+
+void (async () => {
+  const password = process.env.MISSION_PILOT_PASSWORD;
+  const hostPath = process.env.MISSION_PILOT_HOST_CONFIG;
+  if (typeof password !== "string" || password.length === 0 || typeof hostPath !== "string") {
+    throw new Error("A synthetic password and Host path are required.");
+  }
+  delete process.env.MISSION_PILOT_PASSWORD;
+
+  const householdId = "synthetic-household";
+  const familyTimeZone = "Asia/Taipei";
+  const host = {
+    householdId,
+    familyTimeZone,
+    households: [{ householdId, familyTimeZone }],
+    children: [{ id: "synthetic-child", name: "Synthetic Child", householdId }],
+    localParentCredentialConfig: {
+      parentId: "synthetic-parent",
+      householdId,
+      passwordHash: await createLocalParentPasswordHash(password),
+    },
+  };
+
+  const file = await open(hostPath, "wx", 0o600);
+  try {
+    await file.writeFile(`${JSON.stringify(host, null, 2)}\n`);
+    await file.chmod(0o600);
+  } finally {
+    await file.close();
+  }
+  console.log("Created a private synthetic Mission Host JSON file with mode 0600.");
+})().catch(() => {
+  console.error("Could not create the private synthetic Mission Host JSON file.");
+  process.exitCode = 1;
+});
+'
+
+unset MISSION_PILOT_PASSWORD
+```
+
+The password is read without terminal echo and passed to the local process
+through its environment. It is not included in command arguments or output. The
+generator uses `createLocalParentPasswordHash` and writes only a scrypt record.
+It opens the Host file exclusively, so it will not overwrite an existing file.
+Keep the generated file inside the private directory and use a database path in
+that same directory.
 
 Run the launcher from the repository root with explicit paths:
 
 ```bash
-npm run demo:mission-rewards -- --config-file /absolute/private/path/mission-host.json --database-file /absolute/private/path/mission.sqlite --port 4173
+npm run demo:mission-rewards -- --config-file "$MISSION_PILOT_HOST_CONFIG" --database-file "$PILOT_DIR/mission.sqlite" --port 0
 ```
 
-Open `http://127.0.0.1:4173/mission`. Use `--port 0` to let the operating
-system select an available loopback port and read the selected URL from the
-launcher output. Press Ctrl+C to stop the server. The launcher does not bind
-to a network interface, choose a default database, or enable demo-only review.
-Run `npm run demo:mission-rewards -- --help` for the supported options.
+Read the selected loopback URL from the launcher output and open its `/mission`
+path. Confirm the page responds with HTTP 200, then press Ctrl+C to stop the
+server. The launcher does not bind to a network interface, choose a default
+database, or enable demo-only review. Run
+`npm run demo:mission-rewards -- --help` for the supported options.

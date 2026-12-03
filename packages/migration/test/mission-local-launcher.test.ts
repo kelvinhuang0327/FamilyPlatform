@@ -348,7 +348,8 @@ test('--help shows a copyable explicit launch command without credentials', asyn
   const exit = await waitForExit(processHandle);
   const output = processHandle.output.stdout + processHandle.output.stderr;
   assert.equal(exit.code, 0);
-  assert.match(output, /node_modules\/\.bin\/tsx packages\/migration\/src\/mission-flow\/mission-local-launcher\.ts --config-file/);
+  assert.match(output, /npm run demo:mission-rewards -- --config-file/);
+  assert.doesNotMatch(output, /node_modules\/\.bin\/tsx/);
   assert.match(output, /--database-file <path>/);
   assert.match(output, /No host override is supported/);
   assert.equal(output.includes(syntheticPassword), false);
