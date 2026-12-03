@@ -38,7 +38,7 @@ const HELP_TEXT = [
   'Start the trusted local Mission Server on 127.0.0.1.',
   '',
   'From the repository root, copy this command and replace both absolute paths:',
-  'node_modules/.bin/tsx packages/migration/src/mission-flow/mission-local-launcher.ts --config-file /absolute/private/path/mission-host.json --database-file /absolute/private/path/mission.sqlite --port 4173',
+  'npm run demo:mission-rewards -- --config-file /absolute/private/path/mission-host.json --database-file /absolute/private/path/mission.sqlite --port 4173',
   '',
   'Options:',
   '  --config-file <path>    Required private trusted Host JSON file (owner-only permissions).',
