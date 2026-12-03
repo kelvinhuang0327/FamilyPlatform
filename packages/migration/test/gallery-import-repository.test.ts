@@ -1,6 +1,7 @@
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import * as fs from 'node:fs';
+import * as os from 'node:os';
 import * as path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import {
@@ -13,8 +14,7 @@ import { computeObjectRelativeKey } from '../src/gallery-migration/storage.js';
 
 describe('Gallery Import SQLite Repository', () => {
   it('transactionally initializes STRICT schema with user_version = 2', () => {
-    const tmpDir = path.join('/private/tmp', `fp2-b020-test-repo-${Date.now()}`);
-    fs.mkdirSync(tmpDir, { recursive: true });
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'fp2-b020-test-repo-'));
     const dbPath = path.join(tmpDir, 'test.sqlite');
 
     try {
@@ -38,8 +38,7 @@ describe('Gallery Import SQLite Repository', () => {
   });
 
   it('reopens existing schema idempotently', () => {
-    const tmpDir = path.join('/private/tmp', `fp2-b020-test-repo-reopen-${Date.now()}`);
-    fs.mkdirSync(tmpDir, { recursive: true });
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'fp2-b020-test-repo-reopen-'));
     const dbPath = path.join(tmpDir, 'test.sqlite');
 
     try {
@@ -54,8 +53,7 @@ describe('Gallery Import SQLite Repository', () => {
   });
 
   it('fails closed on unsupported schema user_version', () => {
-    const tmpDir = path.join('/private/tmp', `fp2-b020-test-repo-badversion-${Date.now()}`);
-    fs.mkdirSync(tmpDir, { recursive: true });
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'fp2-b020-test-repo-badversion-'));
     const dbPath = path.join(tmpDir, 'test.sqlite');
 
     try {
@@ -73,8 +71,7 @@ describe('Gallery Import SQLite Repository', () => {
   });
 
   it('contains zero raw binary in SQLite database', () => {
-    const tmpDir = path.join('/private/tmp', `fp2-b020-test-repo-binary-${Date.now()}`);
-    fs.mkdirSync(tmpDir, { recursive: true });
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'fp2-b020-test-repo-binary-'));
     const dbPath = path.join(tmpDir, 'test.sqlite');
 
     try {
@@ -109,8 +106,7 @@ describe('Gallery Import SQLite Repository', () => {
   });
 
   it('upgrades a pre-album schema without fabricating metadata or losing media and objects', () => {
-    const tmpDir = path.join('/private/tmp', `fp2-b047-test-repo-upgrade-${Date.now()}`);
-    fs.mkdirSync(tmpDir, { recursive: true });
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'fp2-b047-test-repo-upgrade-'));
     const dbPath = path.join(tmpDir, 'test.sqlite');
     const objectRootPath = path.join(tmpDir, 'objects');
 

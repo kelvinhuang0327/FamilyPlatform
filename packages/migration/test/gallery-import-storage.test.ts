@@ -1,6 +1,7 @@
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import * as fs from 'node:fs';
+import * as os from 'node:os';
 import * as path from 'node:path';
 import { createHash } from 'node:crypto';
 import {
@@ -17,7 +18,7 @@ describe('Gallery Import Content Storage', () => {
   });
 
   it('verifies SHA-256 and byte length during object write', () => {
-    const tmpDir = path.join('/private/tmp', `fp2-b020-test-storage-${Date.now()}`);
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'fp2-b020-test-storage-'));
     const storage = new SqliteGalleryContentStorage(tmpDir);
 
     try {
@@ -63,7 +64,7 @@ describe('Gallery Import Content Storage', () => {
   });
 
   it('reuses existing physical object for duplicate content write without duplicating write', () => {
-    const tmpDir = path.join('/private/tmp', `fp2-b020-test-storage-dup-${Date.now()}`);
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'fp2-b020-test-storage-dup-'));
     const storage = new SqliteGalleryContentStorage(tmpDir);
 
     try {
