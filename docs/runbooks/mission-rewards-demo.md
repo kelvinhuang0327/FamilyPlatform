@@ -32,7 +32,7 @@ and requires the same household and time zone at the top level and in the
 household entry. Every child must refer to one of those households.
 
 ```bash
-PILOT_DIR="$(mktemp -d /private/tmp/family-platform-mission.XXXXXX)"
+PILOT_DIR="$(mktemp -d "${TMPDIR:-/tmp}/family-platform-mission.XXXXXX")"
 chmod 700 "$PILOT_DIR"
 export MISSION_PILOT_HOST_CONFIG="$PILOT_DIR/mission-host.json"
 read -r -s -p "Synthetic parent password: " MISSION_PILOT_PASSWORD
