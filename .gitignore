@@ -2,3 +2,16 @@ node_modules/
 coverage/
 .DS_Store
 .runtime/
+
+# Build artifacts
+dist/
+*.tsbuildinfo
+
+# Local environment / secrets (keep a committed template if one is added)
+.env
+.env.*
+!.env.example
+
+# Logs and local tool state
+*.log
+.gstack/
