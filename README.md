@@ -9,11 +9,20 @@ open browser storage, call a network, create a database, or import records.
 
 ## Commands
 
+Requires Node 24 (see `.nvmrc`; `engines` in `package.json` is `>=24 <25`).
+
 ```sh
+npm ci
 npm test
 npm run typecheck
 npm run build
 ```
+
+CI runs the same typecheck, test, and build commands on pushes to `main` and
+on pull requests (`.github/workflows/ci.yml`).
+
+See the [documentation index](docs/README.md) for package roles, architecture
+decisions (ADR), and runbooks.
 
 ## Accounting preview
 
