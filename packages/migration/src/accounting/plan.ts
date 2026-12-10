@@ -8,6 +8,15 @@ import type {
 
 export type CurrencyByTransactionLegacyId = Readonly<Record<string, string | undefined>>;
 
+/**
+ * Mapped transaction currencies must be three-letter uppercase codes, the
+ * same rule statement reconciliation applies to its scope currency. The
+ * mapping comes from free-text input, so without this check values like
+ * 'twd' or '台幣' would be persisted verbatim and never match the
+ * reconciliation scope or duplicate-detection keys.
+ */
+const TRANSACTION_CURRENCY_PATTERN = /^[A-Z]{3}$/;
+
 const migrationRunIdFor = (
   preview: AccountingMigrationPreview,
 ): string =>
@@ -52,11 +61,11 @@ export function planAccountingMigration(
 
   for (const transaction of preview.acceptedTransactions) {
     const currency = currencyByTransactionLegacyId[transaction.legacyId];
-    if (typeof currency !== 'string' || !currency.trim() || currency !== currency.trim()) {
+    if (typeof currency !== 'string' || !TRANSACTION_CURRENCY_PATTERN.test(currency)) {
       issues.push({
         code: 'TRANSACTION_CURRENCY_MISSING',
         path: `$.currencyByTransactionLegacyId.${transaction.legacyId}`,
-        message: 'An explicit non-empty currency is required for the accepted transaction.',
+        message: 'An explicit three-letter uppercase currency code (e.g. TWD) is required for the accepted transaction.',
         legacyId: transaction.legacyId,
       });
     }

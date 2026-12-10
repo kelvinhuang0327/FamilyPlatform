@@ -76,6 +76,31 @@ describe('Accounting migration resolution plan', () => {
     equal('plan' in result, false);
   });
 
+  test('blocks malformed currency codes instead of persisting them verbatim', () => {
+    for (const malformed of ['twd', 'Twd', 'TW', 'TWDD', 'NT$', '台幣', ' TWD', 'TWD ']) {
+      const result = planAccountingMigration(createSyntheticPreview(), {
+        'tx-income-1': 'USD',
+        'tx-expense-1': malformed,
+      });
+      equal(result.status, 'blocked', `currency ${JSON.stringify(malformed)} must be blocked`);
+      if (result.status !== 'blocked') return;
+      equal(result.issues.length, 1);
+      equal(result.issues[0]?.code, 'TRANSACTION_CURRENCY_MISSING');
+      equal(result.issues[0]?.legacyId, 'tx-expense-1');
+      equal('plan' in result, false);
+    }
+  });
+
+  test('accepts any three-letter uppercase currency code', () => {
+    const result = planAccountingMigration(createSyntheticPreview(), {
+      'tx-income-1': 'JPY',
+      'tx-expense-1': 'EUR',
+    });
+    equal(result.status, 'ready');
+    if (result.status !== 'ready') return;
+    deepStrictEqual(result.plan.transactions.map(item => item.currency), ['JPY', 'EUR']);
+  });
+
   test('preserves direction, positive source magnitude, exact date, and source labels', () => {
     const plan = createResolvedSyntheticPlan();
     const [income, expense] = plan.transactions;
