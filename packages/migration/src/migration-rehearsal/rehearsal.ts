@@ -119,6 +119,14 @@ export interface MigrationRehearsalOptions {
     findings: unknown[];
   }>) | undefined;
   readonly runHousekeepingMigration?: (() => HousekeepingMigrationChecks) | undefined;
+  readonly sandboxCleanup?: ((workDir: string) => void) | undefined;
+  readonly reportFileOperations?: Partial<ReportFileOperations> | undefined;
+}
+
+type ReportFileOperations = Pick<typeof fs, 'writeFileSync' | 'renameSync' | 'unlinkSync'>;
+
+interface ReportWriteResult {
+  readonly passed: boolean;
 }
 
 type RepositoryIdentity = {
@@ -740,10 +748,14 @@ export async function runMigrationRehearsal(
   let cleanupPassed = false;
   try {
     if (fs.existsSync(workDir)) {
-      fs.rmSync(workDir, { recursive: true, force: true });
+      if (options.sandboxCleanup) {
+        options.sandboxCleanup(workDir);
+      } else {
+        fs.rmSync(workDir, { recursive: true, force: true });
+      }
     }
     cleanupPassed = !fs.existsSync(workDir);
-  } catch (err) {
+  } catch {
     cleanupPassed = false;
   }
 
@@ -754,8 +766,8 @@ export async function runMigrationRehearsal(
   });
 
   const finalResult: MigrationRehearsalResult = {
-    status: 'success',
-    exitCode: 0,
+    status: cleanupPassed ? 'success' : 'failure',
+    exitCode: cleanupPassed ? 0 : 8,
     runId,
     repository: {
       head: repository.head,
@@ -795,13 +807,33 @@ export async function runMigrationRehearsal(
       passedCheckCount: housekeepingPassedCheckCount,
       totalCheckCount: housekeepingCheckEntries.length,
     },
-    sourceInvariantPassed: true,
+    sourceInvariantPassed,
     cleanupPassed,
     stages,
+    ...(!cleanupPassed ? { error: 'Sandbox cleanup failed.' } : {}),
   };
 
-  // Write atomic latest.json report
-  writeLatestReportAtomically(rehearsalRoot, finalResult);
+  stages.push({
+    name: 'report_publication',
+    status: 'passed',
+    durationMs: 0,
+  });
+
+  const reportWrite = writeLatestReportAtomically(
+    rehearsalRoot,
+    finalResult,
+    options.reportFileOperations,
+  );
+
+  if (!reportWrite.passed) {
+    return {
+      ...finalResult,
+      status: 'failure',
+      exitCode: 8,
+      error: appendReportPublicationFailure(finalResult.error),
+      stages: updateReportPublicationStage(stages, 'failed'),
+    };
+  }
 
   return finalResult;
 }
@@ -809,17 +841,31 @@ export async function runMigrationRehearsal(
 function writeLatestReportAtomically(
   rehearsalRoot: string,
   result: MigrationRehearsalResult,
-): void {
+  fileOperations: Partial<ReportFileOperations> = {},
+): ReportWriteResult {
+  const writeFileSync = fileOperations.writeFileSync ?? fs.writeFileSync;
+  const renameSync = fileOperations.renameSync ?? fs.renameSync;
+  const unlinkSync = fileOperations.unlinkSync ?? fs.unlinkSync;
+  let tmpPath: string | undefined;
+
   try {
     if (!fs.existsSync(rehearsalRoot)) {
       fs.mkdirSync(rehearsalRoot, { recursive: true });
     }
     const latestPath = path.join(rehearsalRoot, 'latest.json');
-    const tmpPath = path.join(rehearsalRoot, `latest.json.tmp.${Date.now()}`);
-    fs.writeFileSync(tmpPath, JSON.stringify(result, null, 2), 'utf8');
-    fs.renameSync(tmpPath, latestPath);
-  } catch (err) {
-    // Non-fatal error fallback
+    tmpPath = path.join(rehearsalRoot, `latest.json.tmp.${process.pid}.${Date.now()}`);
+    writeFileSync(tmpPath, JSON.stringify(result, null, 2), 'utf8');
+    renameSync(tmpPath, latestPath);
+    return { passed: true };
+  } catch {
+    if (tmpPath) {
+      try {
+        unlinkSync(tmpPath);
+      } catch {
+        // Preserve the previous report and keep filesystem details out of the result.
+      }
+    }
+    return { passed: false };
   }
 }
 
@@ -833,6 +879,8 @@ function createFailureResult(args: {
   cleanupPassed?: boolean | undefined;
   sandboxPath?: string | undefined;
 }): MigrationRehearsalResult {
+  ensureSourceInvariantStage(args.stages);
+
   return {
     status: 'failure',
     exitCode: args.exitCode,
@@ -875,7 +923,7 @@ function createFailureResult(args: {
       passedCheckCount: 0,
       totalCheckCount: 5,
     },
-    sourceInvariantPassed: true,
+    sourceInvariantPassed: isSourceInvariantPassed(args.stages),
     cleanupPassed: args.cleanupPassed ?? false,
     stages: args.stages,
     ...(args.sandboxPath !== undefined ? { sandboxPath: args.sandboxPath } : {}),
@@ -895,18 +943,31 @@ function cleanupAndReturnFailure(args: {
 }): MigrationRehearsalResult {
   let sandboxPath: string | undefined = undefined;
   let cleanupPassed = false;
+  let cleanupStatus: MigrationRehearsalStageResult['status'] = 'skipped';
   if (args.options.keepOnFailure) {
     sandboxPath = args.workDir;
   } else {
     try {
       if (fs.existsSync(args.workDir)) {
-        fs.rmSync(args.workDir, { recursive: true, force: true });
+        if (args.options.sandboxCleanup) {
+          args.options.sandboxCleanup(args.workDir);
+        } else {
+          fs.rmSync(args.workDir, { recursive: true, force: true });
+        }
       }
       cleanupPassed = !fs.existsSync(args.workDir);
     } catch {
       cleanupPassed = false;
     }
+    cleanupStatus = cleanupPassed ? 'passed' : 'failed';
   }
+
+  ensureSourceInvariantStage(args.stages);
+  args.stages.push({
+    name: 'sandbox_cleanup',
+    status: cleanupStatus,
+    durationMs: 0,
+  });
 
   const result = createFailureResult({
     exitCode: args.exitCode,
@@ -924,7 +985,53 @@ function cleanupAndReturnFailure(args: {
     repoRoot,
     args.options.outputRoot ?? '.runtime/migration-rehearsal',
   );
-  writeLatestReportAtomically(rehearsalRoot, result);
+  const resultWithReportStage: MigrationRehearsalResult = {
+    ...result,
+    stages: [...result.stages, {
+      name: 'report_publication',
+      status: 'passed',
+      durationMs: 0,
+    }],
+  };
+  const reportWrite = writeLatestReportAtomically(
+    rehearsalRoot,
+    resultWithReportStage,
+    args.options.reportFileOperations,
+  );
 
-  return result;
+  if (!reportWrite.passed) {
+    return {
+      ...resultWithReportStage,
+      error: appendReportPublicationFailure(result.error),
+      stages: updateReportPublicationStage(resultWithReportStage.stages, 'failed'),
+    };
+  }
+
+  return resultWithReportStage;
+}
+
+function ensureSourceInvariantStage(stages: MigrationRehearsalStageResult[]): void {
+  if (!stages.some(stage => stage.name === 'source_invariance')) {
+    stages.push({
+      name: 'source_invariance',
+      status: 'skipped',
+      durationMs: 0,
+    });
+  }
+}
+
+function isSourceInvariantPassed(stages: readonly MigrationRehearsalStageResult[]): boolean {
+  return stages.some(stage => stage.name === 'source_invariance' && stage.status === 'passed');
+}
+
+function updateReportPublicationStage(
+  stages: readonly MigrationRehearsalStageResult[],
+  status: MigrationRehearsalStageResult['status'],
+): MigrationRehearsalStageResult[] {
+  return stages.map(stage => stage.name === 'report_publication' ? { ...stage, status } : stage);
+}
+
+function appendReportPublicationFailure(error: string | undefined): string {
+  const message = 'Latest report publication failed.';
+  return error ? `${error} ${message}` : message;
 }

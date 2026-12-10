@@ -25,8 +25,9 @@
   "dependencies": {
     "@family-platform/domain": "0.1.0",
     "@family-platform/inventory-shopping": "0.1.0",
-    "jspdf": "3.0.4",
-    "jspdf-autotable": "5.0.2",
+    "dompurify": "3.4.17",
+    "jspdf": "4.2.1",
+    "jspdf-autotable": "5.0.9",
     "jszip": "3.10.1",
     "pdfjs-dist": "6.2.108",
     "xlsx": "file:vendor/xlsx-0.20.3.tgz"

@@ -239,7 +239,7 @@ Operators can run a single command from the repository root to execute a complet
 ```bash
 npm run migration:rehearse -- --check
 ```
-Evaluates live readiness (`READY` required), initializes an isolated task-owned sandbox, executes Accounting and Gallery migrations, verifies restart persistence, replay idempotency, rollback restoration, and cleanup. It also runs five Housekeeping migration checks against a synthetic Backup v2 in a private temporary SQLite database. A failed Housekeeping check makes the rehearsal fail and returns exit code `9`.
+Evaluates live readiness (`READY` required), initializes an isolated task-owned sandbox, executes Accounting and Gallery migrations, verifies restart persistence, replay idempotency, rollback restoration, and cleanup. It also runs five Housekeeping migration checks against a synthetic Backup v2 in a private temporary SQLite database. Exit `0` requires every rehearsal stage, source invariance, sandbox cleanup, and atomic `latest.json` publication to pass. Cleanup or report publication failure returns exit `8`. A failed Housekeeping check keeps exit `9` as the primary cause; its cleanup result is reported in a separate stage.
 
 ### JSON Output Mode
 ```bash
@@ -252,6 +252,8 @@ The summary of the latest rehearsal is written atomically to:
 ```text
 .runtime/migration-rehearsal/latest.json
 ```
+
+The result and CLI output include an `exitCode` and named stages for source invariance, sandbox cleanup, and report publication. `sourceInvariantPassed` is true only after the invariant has run and passed; the stage is `skipped` when an earlier failure prevents that check. A failed report write or rename removes the current run's temporary report and preserves the previous `latest.json`.
 
 ### Exit Codes
 - `0`: Rehearsal complete (all checks passed)

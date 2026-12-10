@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import * as fs from 'node:fs';
 import * as http from 'node:http';
+import * as os from 'node:os';
 import * as path from 'node:path';
 import { afterEach, test } from 'node:test';
 
@@ -177,7 +178,7 @@ test('Gallery Memories recover legacy grouping, labels, ordering, annual summary
 });
 
 test('Gallery Memories GETs render canonical links, empty states, and perform zero writes', async () => {
-  const directory = fs.mkdtempSync(path.join('/private/tmp', 'fp2-b058-gallery-memories-'));
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'fp2-b058-gallery-memories-'));
   temporaryRuntimeDirectories.push(directory);
   const databaseFilePath = path.join(directory, 'gallery.sqlite');
   const objectRootPath = path.join(directory, 'objects');
@@ -243,7 +244,7 @@ test('Gallery Memories GETs render canonical links, empty states, and perform ze
 });
 
 test('Gallery Memories render a clean empty Gallery state without creating storage', async () => {
-  const directory = fs.mkdtempSync(path.join('/private/tmp', 'fp2-b058-gallery-memories-empty-'));
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'fp2-b058-gallery-memories-empty-'));
   temporaryRuntimeDirectories.push(directory);
   const databaseFilePath = path.join(directory, 'gallery.sqlite');
   const objectRootPath = path.join(directory, 'objects');

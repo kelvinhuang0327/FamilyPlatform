@@ -77,6 +77,7 @@ export function formatHumanRehearsalOutput(result: MigrationRehearsalResult): st
   lines.push('============================================================');
   lines.push(`Run ID:      ${result.runId}`);
   lines.push(`Status:      ${result.status.toUpperCase()}`);
+  lines.push(`Exit Code:   ${result.exitCode}`);
   lines.push(`Repository:  HEAD=${result.repository.head.substring(0, 12)} TREE=${result.repository.tree.substring(0, 12)}`);
   lines.push(`Readiness:   ${result.readiness.decision}`);
   lines.push('');
@@ -110,8 +111,17 @@ export function formatHumanRehearsalOutput(result: MigrationRehearsalResult): st
   lines.push(`  Checks Passed:         ${result.housekeeping.passedCheckCount}/${result.housekeeping.totalCheckCount}`);
   lines.push('');
   lines.push('System Invariance & Cleanup:');
-  lines.push(`  Source Fixture Invariance: ${result.sourceInvariantPassed ? 'PASS' : 'FAIL'}`);
-  lines.push(`  Sandbox Work Directory Cleanup: ${result.cleanupPassed ? 'PASS' : 'FAIL'}`);
+  lines.push(`  Source Fixture Invariance: ${formatStageStatus(
+    result.stages.find(stage => stage.name === 'source_invariance')?.status
+      ?? (result.sourceInvariantPassed ? 'passed' : 'skipped'),
+  )}`);
+  lines.push(`  Sandbox Work Directory Cleanup: ${formatStageStatus(
+    result.stages.find(stage => stage.name === 'sandbox_cleanup')?.status
+      ?? (result.cleanupPassed ? 'passed' : 'failed'),
+  )}`);
+  lines.push(`  Latest Report Publication: ${formatStageStatus(
+    result.stages.find(stage => stage.name === 'report_publication')?.status ?? 'skipped',
+  )}`);
 
   if (result.sandboxPath) {
     lines.push(`  Retained Sandbox Path: ${result.sandboxPath}`);
@@ -127,9 +137,16 @@ export function formatHumanRehearsalOutput(result: MigrationRehearsalResult): st
   return lines.join('\n');
 }
 
+function formatStageStatus(status: 'passed' | 'failed' | 'skipped'): string {
+  if (status === 'passed') return 'PASS';
+  if (status === 'failed') return 'FAIL';
+  return 'NOT RUN';
+}
+
 export function formatJsonRehearsalOutput(result: MigrationRehearsalResult): string {
   const output: any = {
     status: result.status,
+    exitCode: result.exitCode,
     runId: result.runId,
     repository: {
       head: result.repository.head,

@@ -8,6 +8,10 @@ import {
   getRepositoryRoot as getRehearsalRepositoryRoot,
   runMigrationRehearsal,
 } from '../src/migration-rehearsal/rehearsal.js';
+import {
+  formatHumanRehearsalOutput,
+  formatJsonRehearsalOutput,
+} from '../src/migration-rehearsal/rehearsal-cli.js';
 
 const injectedRepositoryIdentity = {
   gitHead: 'test-head',
@@ -62,6 +66,9 @@ describe('Migration Rehearsal Core Module', () => {
 
       assert.equal(res.sourceInvariantPassed, true);
       assert.equal(res.cleanupPassed, true);
+      assert.equal(res.stages.find(stage => stage.name === 'source_invariance')?.status, 'passed');
+      assert.equal(res.stages.find(stage => stage.name === 'sandbox_cleanup')?.status, 'passed');
+      assert.equal(res.stages.find(stage => stage.name === 'report_publication')?.status, 'passed');
 
       // Verify work dir deleted
       const workDir = path.join(outputRoot, 'work', 'test_run_ready');
@@ -73,6 +80,8 @@ describe('Migration Rehearsal Core Module', () => {
       const parsed = JSON.parse(fs.readFileSync(latestPath, 'utf8'));
       assert.equal(parsed.status, 'success');
       assert.equal(parsed.runId, 'test_run_ready');
+      assert.deepEqual(parsed, res);
+      assert.deepEqual(JSON.parse(formatJsonRehearsalOutput(res)), parsed);
     } finally {
       fs.rmSync(tmpDir, { recursive: true, force: true });
     }
@@ -111,6 +120,9 @@ describe('Migration Rehearsal Core Module', () => {
         assert.equal(res.housekeeping.totalCheckCount, 5);
         assert.equal(res.stages.find(stage => stage.name === 'housekeeping_rehearsal')?.status, 'failed');
         assert.equal(res.cleanupPassed, true);
+        assert.equal(res.sourceInvariantPassed, false);
+        assert.equal(res.stages.find(stage => stage.name === 'source_invariance')?.status, 'skipped');
+        assert.equal(res.stages.find(stage => stage.name === 'sandbox_cleanup')?.status, 'passed');
         assert.equal(fs.existsSync(path.join(tmpDir, outputRoot, 'work', runId)), false);
 
         const output = JSON.stringify(res);
@@ -271,6 +283,136 @@ describe('Migration Rehearsal Core Module', () => {
       const rawText = fs.readFileSync(latestPath, 'utf8');
       assert.equal(rawText.includes(tmpDir), false);
       assert.equal(rawText.includes('/private/tmp'), false);
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it('returns exit 8 and identifies cleanup failure in JSON and human output', async () => {
+    const tmpDir = fs.mkdtempSync(path.join(tmpdir(), 'fp2-b027-test-cleanup-failure-'));
+    const outputRoot = '.runtime/migration-rehearsal';
+
+    try {
+      const res = await runMigrationRehearsal({
+        ...injectedRepositoryIdentity,
+        filesystemRoot: tmpDir,
+        outputRoot,
+        runId: 'test_run_cleanup_failure',
+        evaluateReadiness: async () => ({
+          decision: 'READY',
+          blockerCount: 0,
+          warningCount: 0,
+          findings: [],
+        }),
+        sandboxCleanup: () => {
+          throw new Error(`simulated cleanup failure in ${tmpDir}`);
+        },
+      });
+
+      assert.equal(res.status, 'failure');
+      assert.equal(res.exitCode, 8);
+      assert.equal(res.sourceInvariantPassed, true);
+      assert.equal(res.cleanupPassed, false);
+      assert.equal(res.stages.find(stage => stage.name === 'source_invariance')?.status, 'passed');
+      assert.equal(res.stages.find(stage => stage.name === 'sandbox_cleanup')?.status, 'failed');
+      assert.equal(res.stages.find(stage => stage.name === 'report_publication')?.status, 'passed');
+      assert.equal(res.error, 'Sandbox cleanup failed.');
+      assert.equal(res.error?.includes(tmpDir), false);
+      assert.equal(fs.existsSync(path.join(tmpDir, outputRoot, 'work', 'test_run_cleanup_failure')), true);
+
+      const jsonOutput = JSON.parse(formatJsonRehearsalOutput(res));
+      assert.equal(jsonOutput.exitCode, 8);
+      assert.equal(jsonOutput.stages.find((stage: { name: string }) => stage.name === 'sandbox_cleanup').status, 'failed');
+      const humanOutput = formatHumanRehearsalOutput(res);
+      assert.match(humanOutput, /Exit Code:\s+8/);
+      assert.match(humanOutput, /Sandbox Work Directory Cleanup: FAIL/);
+      assert.equal(humanOutput.includes(tmpDir), false);
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it('returns exit 8 on report rename failure and preserves the previous report', async () => {
+    const tmpDir = fs.mkdtempSync(path.join(tmpdir(), 'fp2-b027-test-report-failure-'));
+    const outputRoot = '.runtime/migration-rehearsal';
+    const reportDir = path.join(tmpDir, outputRoot);
+    const latestPath = path.join(reportDir, 'latest.json');
+    const previousReport = JSON.stringify({ status: 'success', runId: 'previous_valid_report' });
+
+    try {
+      fs.mkdirSync(reportDir, { recursive: true });
+      fs.writeFileSync(latestPath, previousReport, 'utf8');
+      const res = await runMigrationRehearsal({
+        ...injectedRepositoryIdentity,
+        filesystemRoot: tmpDir,
+        outputRoot,
+        runId: 'test_run_report_failure',
+        evaluateReadiness: async () => ({
+          decision: 'READY',
+          blockerCount: 0,
+          warningCount: 0,
+          findings: [],
+        }),
+        reportFileOperations: {
+          renameSync: () => {
+            throw new Error(`simulated report rename failure in ${reportDir}`);
+          },
+        },
+      });
+
+      assert.equal(res.status, 'failure');
+      assert.equal(res.exitCode, 8);
+      assert.equal(res.sourceInvariantPassed, true);
+      assert.equal(res.cleanupPassed, true);
+      assert.equal(res.stages.find(stage => stage.name === 'sandbox_cleanup')?.status, 'passed');
+      assert.equal(res.stages.find(stage => stage.name === 'report_publication')?.status, 'failed');
+      assert.match(res.error ?? '', /Latest report publication failed/);
+      assert.equal(res.error?.includes(reportDir), false);
+      assert.equal(fs.readFileSync(latestPath, 'utf8'), previousReport);
+      assert.deepEqual(fs.readdirSync(reportDir).filter(name => name.startsWith('latest.json.tmp.')), []);
+
+      const jsonOutput = JSON.parse(formatJsonRehearsalOutput(res));
+      assert.equal(jsonOutput.exitCode, 8);
+      assert.equal(jsonOutput.stages.find((stage: { name: string }) => stage.name === 'report_publication').status, 'failed');
+      assert.equal(JSON.stringify(jsonOutput).includes(reportDir), false);
+      const humanOutput = formatHumanRehearsalOutput(res);
+      assert.match(humanOutput, /Latest Report Publication: FAIL/);
+      assert.match(humanOutput, /Exit Code:\s+8/);
+      assert.equal(humanOutput.includes(reportDir), false);
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it('keeps the housekeeping exit code when cleanup also fails', async () => {
+    const tmpDir = fs.mkdtempSync(path.join(tmpdir(), 'fp2-b027-test-housekeeping-cleanup-'));
+    const checks = { preview: true, commitReadback: true, restart: true, replay: true, sessionImageExcluded: false };
+
+    try {
+      const res = await runMigrationRehearsal({
+        ...injectedRepositoryIdentity,
+        filesystemRoot: tmpDir,
+        outputRoot: '.runtime/migration-rehearsal',
+        runId: 'test_housekeeping_and_cleanup_failure',
+        evaluateReadiness: async () => ({
+          decision: 'READY',
+          blockerCount: 0,
+          warningCount: 0,
+          findings: [],
+        }),
+        runHousekeepingMigration: () => checks,
+        sandboxCleanup: () => {
+          throw new Error('simulated cleanup failure');
+        },
+      });
+
+      assert.equal(res.exitCode, 9);
+      assert.equal(res.housekeeping.passedCheckCount, 4);
+      assert.equal(res.sourceInvariantPassed, false);
+      assert.equal(res.cleanupPassed, false);
+      assert.equal(res.stages.find(stage => stage.name === 'source_invariance')?.status, 'skipped');
+      assert.equal(res.stages.find(stage => stage.name === 'sandbox_cleanup')?.status, 'failed');
+      assert.equal(res.stages.find(stage => stage.name === 'housekeeping_rehearsal')?.status, 'failed');
     } finally {
       fs.rmSync(tmpDir, { recursive: true, force: true });
     }

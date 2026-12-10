@@ -1,4 +1,5 @@
 import * as fs from 'node:fs';
+import * as os from 'node:os';
 import * as path from 'node:path';
 import { syntheticGalleryBackupV2 } from '../../test/fixtures/synthetic-gallery-backup-v2.js';
 import {
@@ -41,8 +42,7 @@ export function executeSyntheticGalleryMigrationCommitWorkflow(
   options: { keepTempFiles?: boolean; tempDirPrefix?: string } = {},
 ): SyntheticGalleryCommitWorkflowResult {
   const prefix = options.tempDirPrefix ?? `fp2-b020-${Date.now()}-${Math.random().toString(36).substring(2, 8)}`;
-  const baseTmpDir = path.join('/private/tmp', prefix);
-  fs.mkdirSync(baseTmpDir, { recursive: true });
+  const baseTmpDir = fs.mkdtempSync(path.join(os.tmpdir(), `${prefix}-`));
 
   const databaseFilePath = path.join(baseTmpDir, 'gallery-import-ledger.sqlite');
   const objectRootPath = path.join(baseTmpDir, 'object-storage');

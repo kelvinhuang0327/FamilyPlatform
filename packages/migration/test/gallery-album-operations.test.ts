@@ -2,6 +2,7 @@ import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import * as fs from 'node:fs';
+import * as os from 'node:os';
 import * as path from 'node:path';
 
 import {
@@ -14,8 +15,7 @@ import {
 } from '../src/gallery-migration/storage.js';
 
 const createRepositoryFixture = () => {
-  const directory = path.join('/private/tmp', `fp2-b047-album-repo-${Date.now()}-${Math.random().toString(36).slice(2)}`);
-  fs.mkdirSync(directory, { recursive: true });
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'fp2-b047-album-repo-'));
   const databaseFilePath = path.join(directory, 'gallery.sqlite');
   const objectRootPath = path.join(directory, 'objects');
   const repository = new SqliteGalleryImportRepository(databaseFilePath);

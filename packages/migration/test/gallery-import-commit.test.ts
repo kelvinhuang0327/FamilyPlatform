@@ -1,6 +1,7 @@
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import * as fs from 'node:fs';
+import * as os from 'node:os';
 import * as path from 'node:path';
 import { syntheticGalleryBackupV2 } from './fixtures/synthetic-gallery-backup-v2.js';
 import {
@@ -14,8 +15,7 @@ import { SqliteGalleryContentStorage } from '../src/gallery-migration/storage.js
 
 describe('Gallery Import Commit Workflow', () => {
   it('commits accepted entries only and ignores rejected, duplicate, and privacy entries', () => {
-    const tmpDir = path.join('/private/tmp', `fp2-b020-test-commit-${Date.now()}`);
-    fs.mkdirSync(tmpDir, { recursive: true });
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'fp2-b020-test-commit-'));
     const dbPath = path.join(tmpDir, 'ledger.sqlite');
     const objectRoot = path.join(tmpDir, 'objects');
 
@@ -47,8 +47,7 @@ describe('Gallery Import Commit Workflow', () => {
   });
 
   it('commits durable album metadata, source photo membership, covers, and album-only records', () => {
-    const tmpDir = path.join('/private/tmp', `fp2-b047-test-album-commit-${Date.now()}`);
-    fs.mkdirSync(tmpDir, { recursive: true });
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'fp2-b047-test-album-commit-'));
     const dbPath = path.join(tmpDir, 'ledger.sqlite');
     const objectRoot = path.join(tmpDir, 'objects');
 
@@ -120,8 +119,7 @@ describe('Gallery Import Commit Workflow', () => {
   });
 
   it('performs same-source idempotent replay with zero additional inserts', () => {
-    const tmpDir = path.join('/private/tmp', `fp2-b020-test-replay-${Date.now()}`);
-    fs.mkdirSync(tmpDir, { recursive: true });
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'fp2-b020-test-replay-'));
     const dbPath = path.join(tmpDir, 'ledger.sqlite');
     const objectRoot = path.join(tmpDir, 'objects');
 
@@ -147,8 +145,7 @@ describe('Gallery Import Commit Workflow', () => {
   });
 
   it('fails closed on conflicting-source replay with externalRequestId', () => {
-    const tmpDir = path.join('/private/tmp', `fp2-b020-test-conflict-${Date.now()}`);
-    fs.mkdirSync(tmpDir, { recursive: true });
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'fp2-b020-test-conflict-'));
     const dbPath = path.join(tmpDir, 'ledger.sqlite');
     const objectRoot = path.join(tmpDir, 'objects');
 
@@ -180,8 +177,7 @@ describe('Gallery Import Commit Workflow', () => {
   });
 
   it('supports restart persistence and rollback audit', () => {
-    const tmpDir = path.join('/private/tmp', `fp2-b020-test-restart-${Date.now()}`);
-    fs.mkdirSync(tmpDir, { recursive: true });
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'fp2-b020-test-restart-'));
     const dbPath = path.join(tmpDir, 'ledger.sqlite');
     const objectRoot = path.join(tmpDir, 'objects');
 
@@ -232,8 +228,7 @@ describe('Gallery Import Commit Workflow', () => {
   });
 
   it('retains shared objects during rollback if another run references them', () => {
-    const tmpDir = path.join('/private/tmp', `fp2-b020-test-shared-obj-${Date.now()}`);
-    fs.mkdirSync(tmpDir, { recursive: true });
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'fp2-b020-test-shared-obj-'));
     const dbPath = path.join(tmpDir, 'ledger.sqlite');
     const objectRoot = path.join(tmpDir, 'objects');
 
