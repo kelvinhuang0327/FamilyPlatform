@@ -1,0 +1,88 @@
+# Inventory & shopping: demo-to-product boundary
+
+This note records what `packages/inventory-shopping` already guarantees, what
+is still demo-only, and what must change before it is treated as a formal
+product surface. It describes the code as of Phase 5 (2026-12-10); when a
+boundary below changes, update this note and
+`packages/inventory-shopping/test/product-boundary.test.ts` in the same change.
+
+## What exists today
+
+Three related surfaces coexist, with separate domain types and separate
+SQLite files. They do not share data:
+
+| Surface | Code | Data |
+| --- | --- | --- |
+| `/inventory-shopping` | `packages/inventory-shopping` (service, SQLite repository, HTTP page) | `.runtime/inventory-shopping/inventory-shopping.sqlite` by default |
+| `/inventory` | `packages/migration/src/household-inventory` | its own SQLite file |
+| `/shopping-list` | `packages/migration/src/household-shopping-list` | its own SQLite file |
+
+The Family Home shell (`packages/migration/src/family-home.ts`) links to all
+three. Which surface is canonical is an open product decision; until it is
+made, do not assume data entered on one surface appears on another, and do
+not delete either implementation.
+
+## Already product-grade
+
+- The service layer (`src/service.ts`) validates input (name/unit length,
+  finite non-negative quantities, restock target above the low-stock
+  threshold) and scopes every read and write by `householdId`.
+- Low-stock synchronisation, product selection, and purchase-restock run in a
+  single repository transaction; a unique index allows at most one open
+  shopping request per linked inventory product.
+- The repository (`src/repository.ts`) uses schema version 2, migrates
+  version 1 in place, rejects unknown schema versions without rewriting the
+  file, and returns sanitized errors instead of raw SQLite messages.
+- The HTTP layer caps form bodies at 16 KiB, rejects cross-site form posts
+  (`sec-fetch-site` / `origin` checks), and sends `no-store`, `nosniff`,
+  `no-referrer`, and a restrictive CSP on responses.
+- Behaviour is covered by `packages/inventory-shopping/test/workflows.test.ts`
+  (low-stock flow, household isolation, persistence across restart, schema
+  v1 migration, cross-site rejection) plus the boundary pins in
+  `test/product-boundary.test.ts`.
+
+## Still demo-only (do not expose beyond the local machine)
+
+- **No authentication or authorization.** Anyone who can reach the port can
+  read and write. The server binds `127.0.0.1:4174` by default; the `host`
+  option exists for embedding/tests, not for LAN or internet exposure.
+- **One fixed household.** The HTTP surface takes a single `householdId` at
+  construction (`local-household` standalone, a demo id inside Family Home)
+  and ignores any household value in requests. There is no session, user, or
+  role concept, and no audit trail of who changed what.
+- **No CSRF token.** Write protection relies on the cross-site/origin checks
+  above, which assume a same-origin browser form and plain `http`.
+- **Local file durability only.** Data lives in a git-ignored `.runtime/`
+  SQLite file with JSON payloads. There is no backup, restore, export,
+  encryption, WAL/busy-timeout tuning, or multi-process story; deleting the
+  file deletes the data.
+- **Minimal configuration.** The standalone CLI accepts only `--port`; the
+  database path and household are fixed defaults unless a host program
+  embeds the surface with options.
+- **Incomplete lifecycle.** Inventory items cannot be deleted, purchases
+  cannot be undone, purchased items accumulate without pagination, and list
+  search/filtering happens in memory over the full household list.
+
+## Promotion checklist
+
+Before calling this a formal product, in dependency order:
+
+1. Decide the canonical surface among the three above and a data migration
+   path from the others (or an explicit decision to keep them separate).
+2. Add a trusted session that resolves the household (and actor) per
+   request, replacing the fixed household; add authorization and an audit
+   record for writes.
+3. Put the surface behind TLS with a real CSRF defence before binding
+   anything other than loopback.
+4. Define durability: backup/restore drill, export format, and schema
+   migration policy beyond the current v1→v2 step.
+5. Fill lifecycle gaps the product needs (delete/undo, pagination) with
+   tests at the service layer first.
+
+## Verify locally
+
+```sh
+npm run test --workspace @family-platform/inventory-shopping
+npm run typecheck --workspace @family-platform/inventory-shopping
+npm run demo:inventory-shopping   # http://127.0.0.1:4174/inventory-shopping
+```

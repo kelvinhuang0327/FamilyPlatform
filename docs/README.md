@@ -56,6 +56,7 @@ and on pull requests.
 - [FP2-B021 Unified Family Migration Control Center demo](runbooks/fp2-b021-unified-migration-control-center.md)
 - [Gallery migration preview](runbooks/gallery-migration-demo.md)
 - [Gallery tags and rules](runbooks/gallery-tags-and-rules.md)
+- [Inventory & shopping: demo-to-product boundary](runbooks/inventory-shopping-product-boundary.md)
 - [Mission rewards demo boundary](runbooks/mission-rewards-demo.md)
 
 ## Known open item
