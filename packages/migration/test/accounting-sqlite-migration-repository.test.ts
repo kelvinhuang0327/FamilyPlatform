@@ -546,6 +546,60 @@ describe('SQLite Accounting migration atomicity and safe failures', () => {
     equal(/constraint|not null/i.test(result.message), false);
   });
 
+  test('leaves no partial rows when the final balance write fails and the same plan retries cleanly', async t => {
+    const fixture = await createSqliteAccountingRepositoryFixture(t);
+    const repository = fixture.openRepository();
+    const plan = createResolvedSyntheticPlan();
+
+    // Fail at the last write of the commit (saveBalances), after the run and
+    // transactions have already been inserted inside the same transaction.
+    withRawDatabase(fixture.databasePath, database => {
+      database.exec(`
+        CREATE TRIGGER reject_balance_insert
+        BEFORE INSERT ON committed_balances
+        BEGIN
+          SELECT RAISE(ABORT, 'synthetic balance failure');
+        END;
+      `);
+    });
+
+    const failed = commitPlan(repository, plan);
+    equal(failed.status, 'failed');
+    if (failed.status !== 'failed') return;
+    equal(failed.code, 'ATOMIC_COMMIT_FAILED');
+
+    // Raw counts, not just the ledger view: orphan rows hidden by the
+    // run-status join would still be partial data left behind.
+    const rawCounts = () => withRawDatabase(fixture.databasePath, database => ({
+      runs: database.prepare('SELECT COUNT(*) AS n FROM migration_runs').get()?.n,
+      transactions: database.prepare('SELECT COUNT(*) AS n FROM committed_transactions').get()?.n,
+      balances: database.prepare('SELECT COUNT(*) AS n FROM committed_balances').get()?.n,
+    }));
+    deepStrictEqual(rawCounts(), { runs: 0, transactions: 0, balances: 0 });
+    const ledger = readAccountingLedger(repository, plan.householdId);
+    equal(ledger.migrationRuns.length, 0);
+    equal(ledger.transactions.length, 0);
+    equal(ledger.balances.length, 0);
+
+    // Recovery drill: once the fault clears, retrying the identical plan
+    // must commit exactly once (a leaked run row would make it 'existing').
+    withRawDatabase(fixture.databasePath, database => {
+      database.exec('DROP TRIGGER reject_balance_insert');
+    });
+    const retried = commitPlan(repository, plan);
+    equal(retried.status, 'committed');
+    equal(retried.createdTransactionCount, 2);
+    equal(retried.createdBalanceCount, 1);
+    deepStrictEqual(rawCounts(), { runs: 1, transactions: 2, balances: 1 });
+    repository.close();
+
+    const reopened = fixture.openRepository();
+    equal(reopened.listRuns(plan.householdId).length, 1);
+    equal(reopened.listActiveTransactions(plan.householdId).length, 2);
+    equal(reopened.listActiveBalances(plan.householdId).length, 1);
+    reopened.close();
+  });
+
   test('rolls back row deletion when SQLite naturally rejects the run audit update', async t => {
     const fixture = await createSqliteAccountingRepositoryFixture(t);
     const repository = fixture.openRepository();
