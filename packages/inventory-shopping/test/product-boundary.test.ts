@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
-import { copyFileSync, existsSync, mkdtempSync, readdirSync, readFileSync, rmSync } from 'node:fs';
+import { createCipheriv, createDecipheriv, randomBytes } from 'node:crypto';
+import { copyFileSync, existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
@@ -346,6 +347,104 @@ test('backup retention drill: timestamped snapshots prune to the newest two with
         backupRepository.close();
       }
     }
+  } finally {
+    liveRepository.close();
+  }
+});
+
+test('encrypted-snapshot primitive: AES-256-GCM encrypts a snapshot and tampering is detected', (t) => {
+  // Promotion checklist item 4 (durability), next minimal slice after the
+  // retention drill: pin the encryption primitive an encrypted backup or
+  // export would use. Node's stdlib AES-256-GCM turns a VACUUM INTO
+  // snapshot into ciphertext that reveals neither the SQLite header nor
+  // stored names, rejects tampered bytes, and decrypts back to an
+  // integrity-clean, restorable database. The app itself still stores
+  // plaintext, has no key management, and defines no export format; the
+  // key and iv|tag|ciphertext layout here are test fixtures, not a
+  // product format. If real encryption lands, update the runbook in the
+  // same change.
+  const directory = mkdtempSync(join(tmpdir(), 'inventory-shopping-boundary-'));
+  t.after(() => rmSync(directory, { recursive: true, force: true }));
+  const livePath = join(directory, 'inventory-shopping.sqlite');
+  const snapshotPath = join(directory, 'inventory-shopping.snapshot.sqlite');
+  const encryptedPath = join(directory, 'inventory-shopping.snapshot.sqlite.enc');
+  const restoredPath = join(directory, 'inventory-shopping.restored.sqlite');
+
+  let counter = 0;
+  const dependencies = (repository: SqliteInventoryShoppingRepository) => ({
+    repository,
+    clock: { now: () => 1_000 },
+    idGenerator: () => `encryption-item-${++counter}`,
+  });
+
+  const liveRepository = new SqliteInventoryShoppingRepository(livePath);
+  try {
+    const liveService = createInventoryShoppingService(dependencies(liveRepository));
+    liveService.createInventoryItem({
+      householdId: 'home-a', name: 'Rice', unit: 'bags', onHand: 0, lowStockAt: 1, restockTo: 3,
+    });
+    liveService.createManualShoppingItem({
+      householdId: 'home-a', name: 'Dish soap', unit: 'bottles', quantity: 1,
+    });
+    const atSnapshot = liveService.getWorkspace({ householdId: 'home-a' });
+
+    const snapshotter = new DatabaseSync(livePath);
+    try {
+      snapshotter.exec(`VACUUM INTO '${snapshotPath.replaceAll("'", "''")}'`);
+    } finally {
+      snapshotter.close();
+    }
+    const plaintext = readFileSync(snapshotPath);
+    assert.equal(plaintext.subarray(0, 16).toString('utf8'), 'SQLite format 3\0');
+
+    const key = randomBytes(32);
+    const iv = randomBytes(12);
+    const cipher = createCipheriv('aes-256-gcm', key, iv);
+    const ciphertext = Buffer.concat([cipher.update(plaintext), cipher.final()]);
+    const envelope = Buffer.concat([iv, cipher.getAuthTag(), ciphertext]);
+    writeFileSync(encryptedPath, envelope);
+
+    // Ciphertext reveals neither the SQLite header nor stored names.
+    const stored = readFileSync(encryptedPath);
+    assert.notEqual(stored.subarray(0, 16).toString('utf8'), 'SQLite format 3\0');
+    assert.notEqual(stored.subarray(28, 44).toString('utf8'), 'SQLite format 3\0');
+    assert.equal(stored.includes('Dish soap'), false);
+
+    const decrypt = (bytes: Buffer): Buffer => {
+      const decipher = createDecipheriv('aes-256-gcm', key, bytes.subarray(0, 12));
+      decipher.setAuthTag(bytes.subarray(12, 28));
+      return Buffer.concat([decipher.update(bytes.subarray(28)), decipher.final()]);
+    };
+
+    // Tampering with one ciphertext byte fails authentication.
+    const tampered = Buffer.from(stored);
+    tampered.writeUInt8(tampered.readUInt8(tampered.length - 1) ^ 0xff, tampered.length - 1);
+    assert.throws(() => decrypt(tampered));
+
+    // The untampered envelope decrypts to the exact snapshot bytes.
+    const decrypted = decrypt(stored);
+    assert.deepEqual(decrypted, plaintext);
+    writeFileSync(restoredPath, decrypted);
+
+    const integrity = new DatabaseSync(restoredPath, { readOnly: true });
+    try {
+      const row = integrity.prepare('PRAGMA integrity_check').get() as {
+        integrity_check: string;
+      };
+      assert.equal(row.integrity_check, 'ok');
+    } finally {
+      integrity.close();
+    }
+    const restoredRepository = new SqliteInventoryShoppingRepository(restoredPath);
+    try {
+      const restoredService = createInventoryShoppingService(dependencies(restoredRepository));
+      assert.deepEqual(restoredService.getWorkspace({ householdId: 'home-a' }), atSnapshot);
+    } finally {
+      restoredRepository.close();
+    }
+
+    // Encrypting a snapshot did not touch the live store.
+    assert.deepEqual(liveService.getWorkspace({ householdId: 'home-a' }), atSnapshot);
   } finally {
     liveRepository.close();
   }
