@@ -1403,3 +1403,235 @@ test('rotation crash-recovery primitive: an interrupted key rotation either roll
     liveRepository.close();
   }
 });
+
+test('directory-fsync primitive: rotation renames are followed by a directory fsync, and a failed directory sync leaves recoverable state instead of pretending success', (t) => {
+  // Promotion checklist item 4 (durability), next minimal slice after
+  // the rotation crash-recovery drill: fsyncing the staged files makes
+  // their contents durable, but the renames that commit a rotation are
+  // directory entries -- without fsyncing the directory after each
+  // rename, a power loss can resurrect the pre-rename names even though
+  // every file was synced. This pins only that ordering fixture: stage
+  // both `.next` files synced, rename the ciphertext (commit point),
+  // fsync the directory, rename the key, fsync the directory again;
+  // the rollback path likewise fsyncs the directory after discarding
+  // staged files. A directory sync that fails (injected here, since a
+  // test cannot cut power) must surface as a rotation failure and
+  // leave the staged key in place so crash recovery can still
+  // complete, never report success or discard the only new key. The
+  // app itself still stores plaintext and has no key file, rotation,
+  // or crash-recovery policy; old-key retention after commit, who runs
+  // recovery at startup, actual power-loss behaviour, and directory
+  // fsync on Windows are explicitly not covered. If real rotation
+  // lands, update the runbook in the same change.
+  const directory = mkdtempSync(join(tmpdir(), 'inventory-shopping-boundary-'));
+  t.after(() => rmSync(directory, { recursive: true, force: true }));
+  const livePath = join(directory, 'inventory-shopping.sqlite');
+  const snapshotPath = join(directory, 'inventory-shopping.snapshot.sqlite');
+  const encryptedPath = join(directory, 'inventory-shopping.snapshot.sqlite.enc');
+  const nextEncryptedPath = `${encryptedPath}.next`;
+  const restoredPath = join(directory, 'inventory-shopping.restored.sqlite');
+  const keyPath = join(directory, 'inventory-shopping.key');
+  const nextKeyPath = `${keyPath}.next`;
+
+  const events: string[] = [];
+  const writeSynced = (path: string, bytes: Buffer, mode: number): void => {
+    const fd = openSync(path, 'wx', mode);
+    try {
+      writeFileSync(fd, bytes);
+      fsyncSync(fd);
+    } finally {
+      closeSync(fd);
+    }
+  };
+  // Fixture directory sync: open the directory itself and fsync it so
+  // rename/unlink entries, not just file contents, reach stable
+  // storage. Errors propagate -- a failed sync is never swallowed.
+  const syncDirectory = (path: string = directory): void => {
+    const fd = openSync(path, 'r');
+    try {
+      fsyncSync(fd);
+    } finally {
+      closeSync(fd);
+    }
+  };
+  const encrypt = (key: Buffer, plaintext: Buffer): Buffer => {
+    const iv = randomBytes(12);
+    const cipher = createCipheriv('aes-256-gcm', key, iv);
+    const ciphertext = Buffer.concat([cipher.update(plaintext), cipher.final()]);
+    return Buffer.concat([iv, cipher.getAuthTag(), ciphertext]);
+  };
+  const decrypt = (key: Buffer, stored: Buffer): Buffer => {
+    const decipher = createDecipheriv('aes-256-gcm', key, stored.subarray(0, 12));
+    decipher.setAuthTag(stored.subarray(12, 28));
+    return Buffer.concat([decipher.update(stored.subarray(28)), decipher.final()]);
+  };
+  const stageRotation = (oldKey: Buffer, newKey: Buffer): void => {
+    const plaintext = decrypt(oldKey, readFileSync(encryptedPath));
+    writeSynced(nextEncryptedPath, encrypt(newKey, plaintext), 0o600);
+    events.push('stage-ciphertext');
+    writeSynced(nextKeyPath, newKey, 0o600);
+    events.push('stage-key');
+  };
+  // Fixture durable rotation: every rename is followed by a directory
+  // fsync before the next step, so each crash point recovers to a
+  // state the phase-16 recovery logic already handles.
+  const rotateDurably = (
+    oldKey: Buffer,
+    newKey: Buffer,
+    syncDir: () => void = () => { syncDirectory(); events.push('fsync-directory'); },
+  ): void => {
+    stageRotation(oldKey, newKey);
+    renameSync(nextEncryptedPath, encryptedPath);
+    events.push('rename-ciphertext');
+    syncDir();
+    renameSync(nextKeyPath, keyPath);
+    events.push('rename-key');
+    syncDir();
+  };
+  // Fixture recovery, as pinned in the crash-recovery drill, with the
+  // same directory-fsync discipline after its rename/unlinks.
+  const recoverDurably = (): 'clean' | 'rolled-back' | 'completed' => {
+    const stored = readFileSync(encryptedPath);
+    try {
+      decrypt(readFileSync(keyPath), stored);
+    } catch (currentError) {
+      if (!existsSync(nextKeyPath)) {
+        throw currentError;
+      }
+      decrypt(readFileSync(nextKeyPath), stored);
+      renameSync(nextKeyPath, keyPath);
+      events.push('rename-key');
+      syncDirectory();
+      events.push('fsync-directory');
+      if (existsSync(nextEncryptedPath)) {
+        unlinkSync(nextEncryptedPath);
+        syncDirectory();
+        events.push('fsync-directory');
+      }
+      return 'completed';
+    }
+    let discarded = false;
+    for (const stagedPath of [nextEncryptedPath, nextKeyPath]) {
+      if (existsSync(stagedPath)) {
+        unlinkSync(stagedPath);
+        discarded = true;
+      }
+    }
+    if (discarded) {
+      syncDirectory();
+      events.push('fsync-directory');
+      return 'rolled-back';
+    }
+    return 'clean';
+  };
+
+  let counter = 0;
+  const dependencies = (repository: SqliteInventoryShoppingRepository) => ({
+    repository,
+    clock: { now: () => 1_000 },
+    idGenerator: () => `directory-fsync-item-${++counter}`,
+  });
+
+  const liveRepository = new SqliteInventoryShoppingRepository(livePath);
+  try {
+    const liveService = createInventoryShoppingService(dependencies(liveRepository));
+    liveService.createManualShoppingItem({
+      householdId: 'home-a', name: 'Dish soap', unit: 'bottles', quantity: 2,
+    });
+    const atSnapshot = liveService.getWorkspace({ householdId: 'home-a' });
+
+    const snapshotter = new DatabaseSync(livePath);
+    try {
+      snapshotter.exec(`VACUUM INTO '${snapshotPath.replaceAll("'", "''")}'`);
+    } finally {
+      snapshotter.close();
+    }
+    const plaintext = readFileSync(snapshotPath);
+
+    const firstKey = randomBytes(32);
+    writeSynced(keyPath, firstKey, 0o600);
+    writeSynced(encryptedPath, encrypt(firstKey, plaintext), 0o600);
+    const originalCiphertext = readFileSync(encryptedPath);
+
+    // The primitive itself: syncing the real directory succeeds, and
+    // syncing a missing directory fails closed instead of being
+    // treated as durable.
+    syncDirectory();
+    assert.throws(() => syncDirectory(join(directory, 'does-not-exist')));
+
+    // Rollback path: discarding staged files is also a directory
+    // change, so recovery fsyncs the directory after the unlinks and
+    // the old pair survives byte-for-byte.
+    events.length = 0;
+    stageRotation(firstKey, randomBytes(32));
+    assert.equal(recoverDurably(), 'rolled-back');
+    assert.deepEqual(events, ['stage-ciphertext', 'stage-key', 'fsync-directory']);
+    assert.equal(existsSync(nextEncryptedPath), false);
+    assert.equal(existsSync(nextKeyPath), false);
+    assert.deepEqual(readFileSync(encryptedPath), originalCiphertext);
+    assert.deepEqual(readFileSync(keyPath), firstKey);
+
+    // Happy-path durable rotation: the exact ordering contract is
+    // stage, stage, rename-ciphertext, fsync-directory, rename-key,
+    // fsync-directory -- no rename is left without a following
+    // directory sync, and no sync is wasted before its rename.
+    const secondKey = randomBytes(32);
+    events.length = 0;
+    rotateDurably(firstKey, secondKey);
+    assert.deepEqual(events, [
+      'stage-ciphertext', 'stage-key',
+      'rename-ciphertext', 'fsync-directory',
+      'rename-key', 'fsync-directory',
+    ]);
+    assert.equal(statSync(keyPath).mode & 0o777, 0o600);
+    assert.deepEqual(readFileSync(keyPath), secondKey);
+    assert.throws(() => decrypt(firstKey, readFileSync(encryptedPath)));
+    assert.deepEqual(decrypt(secondKey, readFileSync(encryptedPath)), plaintext);
+    assert.equal(recoverDurably(), 'clean');
+
+    // Failed directory sync right after the commit rename: rotation
+    // reports failure (it must not claim durability it did not get),
+    // the staged key is left in place, and recovery completes the
+    // rotation exactly as after a crash at that point.
+    const thirdKey = randomBytes(32);
+    assert.throws(
+      () => rotateDurably(secondKey, thirdKey, () => {
+        throw new Error('injected directory fsync failure');
+      }),
+      /injected directory fsync failure/,
+    );
+    assert.equal(existsSync(nextKeyPath), true);
+    assert.deepEqual(readFileSync(keyPath), secondKey);
+    assert.throws(() => decrypt(secondKey, readFileSync(encryptedPath)));
+    events.length = 0;
+    assert.equal(recoverDurably(), 'completed');
+    assert.deepEqual(events, ['rename-key', 'fsync-directory']);
+    assert.equal(existsSync(nextKeyPath), false);
+    assert.equal(statSync(keyPath).mode & 0o777, 0o600);
+    assert.deepEqual(readFileSync(keyPath), thirdKey);
+    const decrypted = decrypt(thirdKey, readFileSync(encryptedPath));
+    assert.deepEqual(decrypted, plaintext);
+    writeFileSync(restoredPath, decrypted);
+    const integrity = new DatabaseSync(restoredPath, { readOnly: true });
+    try {
+      const row = integrity.prepare('PRAGMA integrity_check').get() as {
+        integrity_check: string;
+      };
+      assert.equal(row.integrity_check, 'ok');
+    } finally {
+      integrity.close();
+    }
+    const restoredRepository = new SqliteInventoryShoppingRepository(restoredPath);
+    try {
+      const restoredService = createInventoryShoppingService(dependencies(restoredRepository));
+      assert.deepEqual(restoredService.getWorkspace({ householdId: 'home-a' }), atSnapshot);
+    } finally {
+      restoredRepository.close();
+    }
+
+    // Durable rotation and recovery never touched the live store.
+    assert.deepEqual(liveService.getWorkspace({ householdId: 'home-a' }), atSnapshot);
+  } finally {
+    liveRepository.close();
+  }
+});

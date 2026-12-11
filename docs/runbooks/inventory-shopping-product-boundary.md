@@ -2,7 +2,7 @@
 
 This note records what `packages/inventory-shopping` already guarantees, what
 is still demo-only, and what must change before it is treated as a formal
-product surface. It describes the code as of Phase 16 (2026-12-11); when a
+product surface. It describes the code as of Phase 17 (2026-12-11); when a
 boundary below changes, update this note and
 `packages/inventory-shopping/test/product-boundary.test.ts` in the same change.
 
@@ -142,9 +142,21 @@ not delete either implementation.
   database, and state neither key can decrypt fails closed with every
   file left untouched. That is still a test-fixture drill only — the
   app itself stores plaintext, keeps no key file, and has no
-  rotation or crash-recovery policy; directory fsync (rename
-  durability across power loss), old-key retention after commit, and
-  who runs recovery at startup are not covered.
+  rotation or crash-recovery policy. The same test file also pins
+  the directory-fsync ordering that crash recovery would need next,
+  since synced file contents do not make the renames themselves
+  durable: each rotation rename (ciphertext commit, then key
+  promotion) is followed by an fsync of the directory before the
+  next step, the rollback path fsyncs the directory after discarding
+  staged files, syncing a missing directory fails closed, and an
+  injected directory-sync failure after the commit rename surfaces
+  as a rotation failure with the staged key left in place so
+  recovery still completes instead of success being pretended. That
+  is still a test-fixture drill only — the app itself stores
+  plaintext, keeps no key file, and has no rotation or
+  crash-recovery policy; old-key retention after commit, who runs
+  recovery at startup, actual power-loss behaviour, and directory
+  fsync on Windows are not covered.
 - **Minimal configuration.** The standalone CLI accepts only `--port`; the
   database path and household are fixed defaults unless a host program
   embeds the surface with options.
@@ -170,8 +182,9 @@ Before calling this a formal product, in dependency order:
    scrypt passphrase-derivation primitive, the pinned versioned
    encrypted-envelope header drill, the pinned backup-scheduler
    due-time/coalescing decision drill, the pinned key-file
-   storage drill, the pinned key-rotation drill, and the pinned
-   rotation crash-recovery drill above: enabling automated
+   storage drill, the pinned key-rotation drill, the pinned
+   rotation crash-recovery drill, and the pinned directory-fsync
+   ordering drill above: enabling automated
    backup scheduling in the app (persisted last-run state, interval and
    startup/retry policy), retention policy/off-site copy, a defined export
    format (and whether it must be encrypted), encryption at rest with
