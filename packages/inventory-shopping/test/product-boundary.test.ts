@@ -723,3 +723,208 @@ test('export-format primitive: a versioned encrypted-envelope header is authenti
     liveRepository.close();
   }
 });
+
+test('backup-scheduler primitive: due-time decision coalesces missed intervals, failure does not advance last run, timer is cancellable', (t) => {
+  // Promotion checklist item 4 (durability), next minimal slice after the
+  // versioned encrypted-envelope header drill: the VACUUM INTO and
+  // retention drills pin how a snapshot is taken and pruned, but not when
+  // an automated backup would run. This pins only the scheduler decision
+  // primitive such a job would need next, with an injected clock: not due
+  // before the interval elapses (including a backwards clock), exactly
+  // one coalesced catch-up run after many missed intervals instead of a
+  // burst, the next run anchored to the completed run, a failed snapshot
+  // leaving the last-run time unadvanced so the next tick retries, and a
+  // one-shot timer that fires once and can be cancelled. The app itself
+  // still has no scheduler, no persisted last-run state, and no chosen
+  // interval/retry policy; the interval and decision shape here are test
+  // fixtures, not product policy. If a real scheduler lands, update the
+  // runbook in the same change.
+  const directory = mkdtempSync(join(tmpdir(), 'inventory-shopping-boundary-'));
+  t.after(() => rmSync(directory, { recursive: true, force: true }));
+  const livePath = join(directory, 'inventory-shopping.sqlite');
+  const snapshotPath = join(directory, 'inventory-shopping.scheduled-snapshot.sqlite');
+
+  interface ScheduleDecision {
+    due: boolean;
+    delayMs: number;
+    nextRunAtMs: number;
+    elapsedIntervals: number;
+  }
+  // Fixture decision only; a product must choose and persist its own
+  // interval, last-run state, and startup/retry policy.
+  const decide = (input: {
+    nowMs: number;
+    lastRunAtMs: number | null;
+    intervalMs: number;
+  }): ScheduleDecision => {
+    if (!Number.isFinite(input.nowMs)
+      || (input.lastRunAtMs !== null && !Number.isFinite(input.lastRunAtMs))
+      || !Number.isFinite(input.intervalMs)
+      || input.intervalMs <= 0) {
+      throw new Error('invalid backup schedule input');
+    }
+    if (input.lastRunAtMs === null) {
+      return { due: true, delayMs: 0, nextRunAtMs: input.nowMs, elapsedIntervals: 0 };
+    }
+    const nextRunAtMs = input.lastRunAtMs + input.intervalMs;
+    if (input.nowMs < nextRunAtMs) {
+      return {
+        due: false,
+        delayMs: nextRunAtMs - input.nowMs,
+        nextRunAtMs,
+        elapsedIntervals: 0,
+      };
+    }
+    return {
+      due: true,
+      delayMs: 0,
+      // Anchored to this run, not to the missed cadence, so a long
+      // downtime coalesces into one run instead of back-to-back bursts.
+      nextRunAtMs: input.nowMs + input.intervalMs,
+      elapsedIntervals: Math.floor((input.nowMs - input.lastRunAtMs) / input.intervalMs),
+    };
+  };
+
+  const intervalMs = 60_000;
+  const t0 = 1_700_000_000_000;
+  // Never run: due immediately.
+  assert.deepEqual(
+    decide({ nowMs: t0, lastRunAtMs: null, intervalMs }),
+    { due: true, delayMs: 0, nextRunAtMs: t0, elapsedIntervals: 0 },
+  );
+  // Before the interval elapses: not due, with the exact remaining delay.
+  assert.deepEqual(
+    decide({ nowMs: t0 + intervalMs - 1, lastRunAtMs: t0, intervalMs }),
+    { due: false, delayMs: 1, nextRunAtMs: t0 + intervalMs, elapsedIntervals: 0 },
+  );
+  // A backwards clock is not due and never yields a negative delay.
+  assert.deepEqual(
+    decide({ nowMs: t0 - 5_000, lastRunAtMs: t0, intervalMs }),
+    { due: false, delayMs: intervalMs + 5_000, nextRunAtMs: t0 + intervalMs, elapsedIntervals: 0 },
+  );
+  // Ten missed intervals coalesce into one due run; the next run is one
+  // interval after this one, not immediately due again.
+  const catchUpAtMs = t0 + 10 * intervalMs;
+  assert.deepEqual(
+    decide({ nowMs: catchUpAtMs, lastRunAtMs: t0, intervalMs }),
+    {
+      due: true,
+      delayMs: 0,
+      nextRunAtMs: catchUpAtMs + intervalMs,
+      elapsedIntervals: 10,
+    },
+  );
+  // Invalid schedule inputs fail closed instead of running immediately.
+  assert.throws(
+    () => decide({ nowMs: t0, lastRunAtMs: t0, intervalMs: 0 }),
+    /invalid backup schedule input/,
+  );
+  assert.throws(
+    () => decide({ nowMs: Number.NaN, lastRunAtMs: t0, intervalMs }),
+    /invalid backup schedule input/,
+  );
+
+  let counter = 0;
+  const dependencies = (repository: SqliteInventoryShoppingRepository) => ({
+    repository,
+    clock: { now: () => 1_000 },
+    idGenerator: () => `scheduler-item-${++counter}`,
+  });
+
+  const liveRepository = new SqliteInventoryShoppingRepository(livePath);
+  try {
+    const liveService = createInventoryShoppingService(dependencies(liveRepository));
+    liveService.createManualShoppingItem({
+      householdId: 'home-a', name: 'Dish soap', unit: 'bottles', quantity: 1,
+    });
+    const atSnapshot = liveService.getWorkspace({ householdId: 'home-a' });
+
+    let lastRunAtMs: number | null = t0;
+    let snapshotCount = 0;
+    const runIfDue = (nowMs: number, targetPath: string): boolean => {
+      if (!decide({ nowMs, lastRunAtMs, intervalMs }).due) {
+        return false;
+      }
+      const snapshotter = new DatabaseSync(livePath);
+      try {
+        snapshotter.exec(`VACUUM INTO '${targetPath.replaceAll("'", "''")}'`);
+      } finally {
+        snapshotter.close();
+      }
+      // Advance only after the snapshot succeeded, so a failure is
+      // retried on the next tick instead of silently skipped.
+      snapshotCount += 1;
+      lastRunAtMs = nowMs;
+      return true;
+    };
+
+    // Not due yet: no snapshot is taken.
+    assert.equal(runIfDue(t0 + intervalMs - 1, snapshotPath), false);
+    assert.equal(existsSync(snapshotPath), false);
+    assert.equal(snapshotCount, 0);
+
+    // A failed snapshot (unwritable target directory) does not advance
+    // the last-run time, so the same due run can be retried.
+    assert.throws(() => runIfDue(catchUpAtMs, join(directory, 'missing', 'snapshot.sqlite')));
+    assert.equal(lastRunAtMs, t0);
+    assert.equal(snapshotCount, 0);
+
+    // The coalesced catch-up run takes exactly one snapshot, and an
+    // immediate re-check at the same time is not due again (no burst).
+    assert.equal(runIfDue(catchUpAtMs, snapshotPath), true);
+    assert.equal(snapshotCount, 1);
+    assert.equal(lastRunAtMs, catchUpAtMs);
+    assert.equal(runIfDue(catchUpAtMs, snapshotPath), false);
+    assert.equal(snapshotCount, 1);
+    assert.equal(
+      decide({ nowMs: catchUpAtMs, lastRunAtMs, intervalMs }).nextRunAtMs,
+      catchUpAtMs + intervalMs,
+    );
+
+    // The scheduled snapshot is integrity-clean and restorable.
+    const integrity = new DatabaseSync(snapshotPath, { readOnly: true });
+    try {
+      const row = integrity.prepare('PRAGMA integrity_check').get() as {
+        integrity_check: string;
+      };
+      assert.equal(row.integrity_check, 'ok');
+    } finally {
+      integrity.close();
+    }
+    const backupRepository = new SqliteInventoryShoppingRepository(snapshotPath);
+    try {
+      const backupService = createInventoryShoppingService(dependencies(backupRepository));
+      assert.deepEqual(backupService.getWorkspace({ householdId: 'home-a' }), atSnapshot);
+    } finally {
+      backupRepository.close();
+    }
+
+    // Scheduling a snapshot did not touch the live store.
+    assert.deepEqual(liveService.getWorkspace({ householdId: 'home-a' }), atSnapshot);
+  } finally {
+    liveRepository.close();
+  }
+
+  // One-shot timer primitive, with mock timers so this never waits on a
+  // real clock: fires exactly once at the delay, and a cancelled timer
+  // never fires (the shutdown path a real scheduler would need).
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  try {
+    let fired = 0;
+    setTimeout(() => { fired += 1; }, intervalMs);
+    t.mock.timers.tick(intervalMs - 1);
+    assert.equal(fired, 0);
+    t.mock.timers.tick(1);
+    assert.equal(fired, 1);
+    t.mock.timers.tick(intervalMs);
+    assert.equal(fired, 1);
+
+    let cancelledFired = 0;
+    const timer = setTimeout(() => { cancelledFired += 1; }, intervalMs);
+    clearTimeout(timer);
+    t.mock.timers.tick(intervalMs);
+    assert.equal(cancelledFired, 0);
+  } finally {
+    t.mock.timers.reset();
+  }
+});
