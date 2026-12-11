@@ -2,7 +2,7 @@
 
 This note records what `packages/inventory-shopping` already guarantees, what
 is still demo-only, and what must change before it is treated as a formal
-product surface. It describes the code as of Phase 17 (2026-12-11); when a
+product surface. It describes the code as of Phase 18 (2026-12-11); when a
 boundary below changes, update this note and
 `packages/inventory-shopping/test/product-boundary.test.ts` in the same change.
 
@@ -154,7 +154,24 @@ not delete either implementation.
   recovery still completes instead of success being pretended. That
   is still a test-fixture drill only — the app itself stores
   plaintext, keeps no key file, and has no rotation or
-  crash-recovery policy; old-key retention after commit, who runs
+  crash-recovery policy; who runs recovery at startup, actual
+  power-loss behaviour, and directory fsync on Windows are not
+  covered. The same test file also pins the old-key retention that
+  rotation would need next, since pre-rotation encrypted snapshots
+  are still encrypted under the retired key: exactly one previous
+  generation is retained as a `0600` `.prev` key file (a fixture
+  keep-count, not product policy), staged as `.prev.next` and
+  promoted only after the ciphertext commit and key promotion, so
+  a crash before commit rolls back without creating or replacing
+  `.prev` and a crash after commit completes the retention
+  promotion during recovery; the retained key restores the
+  pre-rotation snapshot but not the current one, loading it fails
+  closed on loose permissions, and a second rotation replaces it,
+  so snapshots older than one generation become unrestorable
+  unless re-encrypted or expired first. That is still a
+  test-fixture drill only — the app itself stores plaintext, keeps
+  no key file, and has no rotation or retention policy; how long a
+  retained key is kept, secure disposal of retired keys, who runs
   recovery at startup, actual power-loss behaviour, and directory
   fsync on Windows are not covered.
 - **Minimal configuration.** The standalone CLI accepts only `--port`; the
@@ -183,8 +200,9 @@ Before calling this a formal product, in dependency order:
    encrypted-envelope header drill, the pinned backup-scheduler
    due-time/coalescing decision drill, the pinned key-file
    storage drill, the pinned key-rotation drill, the pinned
-   rotation crash-recovery drill, and the pinned directory-fsync
-   ordering drill above: enabling automated
+   rotation crash-recovery drill, the pinned directory-fsync
+   ordering drill, and the pinned one-generation old-key retention
+   drill above: enabling automated
    backup scheduling in the app (persisted last-run state, interval and
    startup/retry policy), retention policy/off-site copy, a defined export
    format (and whether it must be encrypted), encryption at rest with

@@ -1635,3 +1635,271 @@ test('directory-fsync primitive: rotation renames are followed by a directory fs
     liveRepository.close();
   }
 });
+
+test('old-key retention primitive: rotation retains exactly one previous key generation so pre-rotation snapshots stay restorable, and recovery never promotes or discards it wrongly', (t) => {
+  // Promotion checklist item 4 (durability), next minimal slice after
+  // the directory-fsync drill: rotating the key re-encrypts the
+  // current snapshot, but older encrypted snapshots taken before the
+  // rotation are still encrypted under the old key -- deleting that
+  // key at commit would silently make those backups unrestorable,
+  // while retaining every old key forever would make rotation revoke
+  // nothing. This pins only a bounded-retention fixture: exactly one
+  // previous generation is kept as a `0600` `.prev` key file (a
+  // fixture keep-count, not product policy). The old key is staged as
+  // `.prev.next` beside the other `.next` files and promoted only
+  // after the ciphertext commit and key promotion, so a crash before
+  // commit rolls back with the existing `.prev` untouched, and a
+  // crash after commit completes the retention promotion during
+  // recovery. Recovery tells the two apart without guessing: a
+  // staged previous key equal to the current key means the rotation
+  // never committed (discard it), while one that differs means the
+  // new key is already live (promote it). A second rotation replaces
+  // `.prev`, so snapshots older than one generation become
+  // unrestorable unless re-encrypted or expired first -- that bound
+  // is pinned explicitly rather than hidden. The app itself still
+  // stores plaintext and has no key file, rotation, or retention
+  // policy; who runs recovery at startup, how long a retained key is
+  // kept, secure disposal of retired keys, actual power-loss
+  // behaviour, and directory fsync on Windows are explicitly not
+  // covered. If real rotation lands, update the runbook in the same
+  // change.
+  const directory = mkdtempSync(join(tmpdir(), 'inventory-shopping-boundary-'));
+  t.after(() => rmSync(directory, { recursive: true, force: true }));
+  const livePath = join(directory, 'inventory-shopping.sqlite');
+  const snapshotPath = join(directory, 'inventory-shopping.snapshot.sqlite');
+  const encryptedPath = join(directory, 'inventory-shopping.snapshot.sqlite.enc');
+  const nextEncryptedPath = `${encryptedPath}.next`;
+  const olderBackupPath = join(directory, 'inventory-shopping.snapshot.older.sqlite.enc');
+  const newerBackupPath = join(directory, 'inventory-shopping.snapshot.newer.sqlite.enc');
+  const restoredPath = join(directory, 'inventory-shopping.restored.sqlite');
+  const keyPath = join(directory, 'inventory-shopping.key');
+  const nextKeyPath = `${keyPath}.next`;
+  const prevKeyPath = `${keyPath}.prev`;
+  const nextPrevKeyPath = `${prevKeyPath}.next`;
+
+  const writeSynced = (path: string, bytes: Buffer, mode: number): void => {
+    const fd = openSync(path, 'wx', mode);
+    try {
+      writeFileSync(fd, bytes);
+      fsyncSync(fd);
+    } finally {
+      closeSync(fd);
+    }
+  };
+  const syncDirectory = (): void => {
+    const fd = openSync(directory, 'r');
+    try {
+      fsyncSync(fd);
+    } finally {
+      closeSync(fd);
+    }
+  };
+  const encrypt = (key: Buffer, plaintext: Buffer): Buffer => {
+    const iv = randomBytes(12);
+    const cipher = createCipheriv('aes-256-gcm', key, iv);
+    const ciphertext = Buffer.concat([cipher.update(plaintext), cipher.final()]);
+    return Buffer.concat([iv, cipher.getAuthTag(), ciphertext]);
+  };
+  const decrypt = (key: Buffer, stored: Buffer): Buffer => {
+    const decipher = createDecipheriv('aes-256-gcm', key, stored.subarray(0, 12));
+    decipher.setAuthTag(stored.subarray(12, 28));
+    return Buffer.concat([decipher.update(stored.subarray(28)), decipher.final()]);
+  };
+  // Fixture retained-key loading, with the same fail-closed checks as
+  // the key-storage drill: a retained key is still a live secret.
+  const loadPrevKey = (): Buffer => {
+    if ((statSync(prevKeyPath).mode & 0o777) !== 0o600) {
+      throw new Error('retained key file must have mode 0600');
+    }
+    const key = readFileSync(prevKeyPath);
+    if (key.length !== 32) {
+      throw new Error('retained key file must contain exactly 32 bytes');
+    }
+    return key;
+  };
+  // Fixture staging: verify under the old key before touching
+  // anything, then stage the re-encrypted ciphertext, the new key,
+  // and the old key as the next retained generation.
+  const stageRotation = (oldKey: Buffer, newKey: Buffer): void => {
+    const plaintext = decrypt(oldKey, readFileSync(encryptedPath));
+    writeSynced(nextEncryptedPath, encrypt(newKey, plaintext), 0o600);
+    writeSynced(nextKeyPath, newKey, 0o600);
+    writeSynced(nextPrevKeyPath, oldKey, 0o600);
+  };
+  // Fixture recovery: verify-then-touch. The staged retained key is
+  // promoted only once the new key is live; while the old key is
+  // still current it is discarded with the other staged files.
+  const recover = (): 'clean' | 'rolled-back' | 'completed' => {
+    const stored = readFileSync(encryptedPath);
+    try {
+      decrypt(readFileSync(keyPath), stored);
+    } catch (currentError) {
+      if (!existsSync(nextKeyPath)) {
+        throw currentError;
+      }
+      // Throws if the staged key also fails: nothing has been touched.
+      decrypt(readFileSync(nextKeyPath), stored);
+      renameSync(nextKeyPath, keyPath);
+      syncDirectory();
+      if (existsSync(nextEncryptedPath)) {
+        unlinkSync(nextEncryptedPath);
+      }
+      if (existsSync(nextPrevKeyPath)) {
+        renameSync(nextPrevKeyPath, prevKeyPath);
+        syncDirectory();
+      }
+      return 'completed';
+    }
+    if (existsSync(nextPrevKeyPath)
+      && !readFileSync(nextPrevKeyPath).equals(readFileSync(keyPath))) {
+      // The new key is already live but retention was not promoted
+      // before the crash: complete it instead of losing the old key.
+      renameSync(nextPrevKeyPath, prevKeyPath);
+      syncDirectory();
+      return 'completed';
+    }
+    let discarded = false;
+    for (const stagedPath of [nextEncryptedPath, nextKeyPath, nextPrevKeyPath]) {
+      if (existsSync(stagedPath)) {
+        unlinkSync(stagedPath);
+        discarded = true;
+      }
+    }
+    if (discarded) {
+      syncDirectory();
+      return 'rolled-back';
+    }
+    return 'clean';
+  };
+
+  let counter = 0;
+  const dependencies = (repository: SqliteInventoryShoppingRepository) => ({
+    repository,
+    clock: { now: () => 1_000 },
+    idGenerator: () => `old-key-retention-item-${++counter}`,
+  });
+
+  const liveRepository = new SqliteInventoryShoppingRepository(livePath);
+  try {
+    const liveService = createInventoryShoppingService(dependencies(liveRepository));
+    liveService.createManualShoppingItem({
+      householdId: 'home-a', name: 'Paper towels', unit: 'rolls', quantity: 3,
+    });
+    const atSnapshot = liveService.getWorkspace({ householdId: 'home-a' });
+
+    const snapshotter = new DatabaseSync(livePath);
+    try {
+      snapshotter.exec(`VACUUM INTO '${snapshotPath.replaceAll("'", "''")}'`);
+    } finally {
+      snapshotter.close();
+    }
+    const plaintext = readFileSync(snapshotPath);
+
+    const firstKey = randomBytes(32);
+    writeSynced(keyPath, firstKey, 0o600);
+    writeSynced(encryptedPath, encrypt(firstKey, plaintext), 0o600);
+    // A backup taken before any rotation: only the first key opens it.
+    writeSynced(olderBackupPath, encrypt(firstKey, plaintext), 0o600);
+    const originalCiphertext = readFileSync(encryptedPath);
+    assert.equal(existsSync(prevKeyPath), false);
+    assert.equal(recover(), 'clean');
+
+    // A rotation attempted with the wrong old key fails verification
+    // before staging, so no retained key is created or replaced.
+    assert.throws(() => stageRotation(randomBytes(32), randomBytes(32)));
+    assert.equal(existsSync(nextEncryptedPath), false);
+    assert.equal(existsSync(nextKeyPath), false);
+    assert.equal(existsSync(nextPrevKeyPath), false);
+    assert.equal(existsSync(prevKeyPath), false);
+    assert.deepEqual(readFileSync(encryptedPath), originalCiphertext);
+    assert.deepEqual(readFileSync(keyPath), firstKey);
+
+    // Crash before the commit point: the staged retained key equals
+    // the still-current key, so recovery discards every staged file
+    // and no `.prev` appears.
+    stageRotation(firstKey, randomBytes(32));
+    assert.equal(statSync(nextPrevKeyPath).mode & 0o777, 0o600);
+    assert.equal(recover(), 'rolled-back');
+    assert.equal(existsSync(nextPrevKeyPath), false);
+    assert.equal(existsSync(prevKeyPath), false);
+    assert.deepEqual(readFileSync(encryptedPath), originalCiphertext);
+    assert.deepEqual(readFileSync(keyPath), firstKey);
+
+    // Crash after the ciphertext commit but before key promotion:
+    // recovery promotes the new key and the retained old key, so the
+    // pre-rotation backup stays restorable while the current
+    // snapshot needs the new key.
+    const secondKey = randomBytes(32);
+    stageRotation(firstKey, secondKey);
+    renameSync(nextEncryptedPath, encryptedPath);
+    syncDirectory();
+    assert.equal(recover(), 'completed');
+    assert.equal(existsSync(nextKeyPath), false);
+    assert.equal(existsSync(nextPrevKeyPath), false);
+    assert.equal(statSync(keyPath).mode & 0o777, 0o600);
+    assert.equal(statSync(prevKeyPath).mode & 0o777, 0o600);
+    assert.deepEqual(readFileSync(keyPath), secondKey);
+    assert.deepEqual(loadPrevKey(), firstKey);
+    assert.deepEqual(decrypt(secondKey, readFileSync(encryptedPath)), plaintext);
+    assert.throws(() => decrypt(firstKey, readFileSync(encryptedPath)));
+    assert.deepEqual(decrypt(loadPrevKey(), readFileSync(olderBackupPath)), plaintext);
+    assert.throws(() => decrypt(secondKey, readFileSync(olderBackupPath)));
+    assert.equal(recover(), 'clean');
+
+    // A backup taken under the second key, then a second rotation
+    // that crashes after key promotion but before retention
+    // promotion: recovery completes retention, `.prev` now holds the
+    // second key, and the first key is retained nowhere -- the
+    // one-generation bound means the oldest backup is no longer
+    // openable by either remaining key.
+    writeSynced(newerBackupPath, encrypt(secondKey, plaintext), 0o600);
+    const thirdKey = randomBytes(32);
+    stageRotation(secondKey, thirdKey);
+    renameSync(nextEncryptedPath, encryptedPath);
+    syncDirectory();
+    renameSync(nextKeyPath, keyPath);
+    syncDirectory();
+    assert.deepEqual(loadPrevKey(), firstKey);
+    assert.equal(recover(), 'completed');
+    assert.equal(existsSync(nextPrevKeyPath), false);
+    assert.deepEqual(readFileSync(keyPath), thirdKey);
+    assert.deepEqual(loadPrevKey(), secondKey);
+    assert.deepEqual(decrypt(loadPrevKey(), readFileSync(newerBackupPath)), plaintext);
+    assert.throws(() => decrypt(thirdKey, readFileSync(newerBackupPath)));
+    assert.throws(() => decrypt(thirdKey, readFileSync(olderBackupPath)));
+    assert.throws(() => decrypt(loadPrevKey(), readFileSync(olderBackupPath)));
+    assert.throws(() => decrypt(loadPrevKey(), readFileSync(encryptedPath)));
+    const decrypted = decrypt(thirdKey, readFileSync(encryptedPath));
+    assert.deepEqual(decrypted, plaintext);
+    writeFileSync(restoredPath, decrypted);
+    const integrity = new DatabaseSync(restoredPath, { readOnly: true });
+    try {
+      const row = integrity.prepare('PRAGMA integrity_check').get() as {
+        integrity_check: string;
+      };
+      assert.equal(row.integrity_check, 'ok');
+    } finally {
+      integrity.close();
+    }
+    const restoredRepository = new SqliteInventoryShoppingRepository(restoredPath);
+    try {
+      const restoredService = createInventoryShoppingService(dependencies(restoredRepository));
+      assert.deepEqual(restoredService.getWorkspace({ householdId: 'home-a' }), atSnapshot);
+    } finally {
+      restoredRepository.close();
+    }
+
+    // The retained key is still a secret: loosening its permissions
+    // makes loading fail closed until they are restored.
+    chmodSync(prevKeyPath, 0o644);
+    assert.throws(() => loadPrevKey(), /mode 0600/);
+    chmodSync(prevKeyPath, 0o600);
+    assert.deepEqual(loadPrevKey(), secondKey);
+
+    // Retention staging, crashing, and recovering never touched the
+    // live store.
+    assert.deepEqual(liveService.getWorkspace({ householdId: 'home-a' }), atSnapshot);
+  } finally {
+    liveRepository.close();
+  }
+});
