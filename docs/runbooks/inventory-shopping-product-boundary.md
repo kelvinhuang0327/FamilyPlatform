@@ -2,7 +2,7 @@
 
 This note records what `packages/inventory-shopping` already guarantees, what
 is still demo-only, and what must change before it is treated as a formal
-product surface. It describes the code as of Phase 14 (2026-12-11); when a
+product surface. It describes the code as of Phase 15 (2026-12-11); when a
 boundary below changes, update this note and
 `packages/inventory-shopping/test/product-boundary.test.ts` in the same change.
 
@@ -120,7 +120,17 @@ not delete either implementation.
   a test-fixture drill only — the app itself stores plaintext, keeps
   no key file, and has no keychain/OS-store integration, key
   rotation, or recovery story; the raw-key layout and POSIX mode
-  check are fixtures, and a Windows ACL story is not covered.
+  check are fixtures, and a Windows ACL story is not covered. The same
+  test file also pins the key-rotation primitive that stored key would
+  need next: a snapshot is decrypted and verified under the old key
+  before anything is replaced, the re-encrypted ciphertext and the new
+  `0600` key file are swapped in by same-directory rename, a rotation
+  attempted with the wrong old key fails authentication and leaves both
+  files byte-for-byte intact, and after rotation the retired key no
+  longer decrypts while the new key restores an integrity-clean
+  database. That is still a test-fixture drill only — the app itself
+  stores plaintext, keeps no key file, and has no rotation, crash
+  ordering across the two renames, or old-key retention policy.
 - **Minimal configuration.** The standalone CLI accepts only `--port`; the
   database path and household are fixed defaults unless a host program
   embeds the surface with options.
@@ -145,8 +155,8 @@ Before calling this a formal product, in dependency order:
    pinned AES-256-GCM encrypted-snapshot primitive, the pinned
    scrypt passphrase-derivation primitive, the pinned versioned
    encrypted-envelope header drill, the pinned backup-scheduler
-   due-time/coalescing decision drill, and the pinned key-file
-   storage drill above: enabling automated
+   due-time/coalescing decision drill, the pinned key-file
+   storage drill, and the pinned key-rotation drill above: enabling automated
    backup scheduling in the app (persisted last-run state, interval and
    startup/retry policy), retention policy/off-site copy, a defined export
    format (and whether it must be encrypted), encryption at rest with

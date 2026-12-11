@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { createCipheriv, createDecipheriv, randomBytes, scryptSync } from 'node:crypto';
 import {
   chmodSync, closeSync, copyFileSync, existsSync, fsyncSync, linkSync, mkdtempSync,
-  openSync, readdirSync, readFileSync, rmSync, statSync, unlinkSync, writeFileSync,
+  openSync, readdirSync, readFileSync, renameSync, rmSync, statSync, unlinkSync, writeFileSync,
 } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -1084,6 +1084,133 @@ test('key-storage primitive: a 0600 key file is created atomically without overw
 
     // Storing/loading a key and encrypting a snapshot did not touch
     // the live store.
+    assert.deepEqual(liveService.getWorkspace({ householdId: 'home-a' }), atSnapshot);
+  } finally {
+    liveRepository.close();
+  }
+});
+
+test('key-rotation primitive: re-encrypting a snapshot under a new key retires the old key, and a failed rotation leaves both files untouched', (t) => {
+  // Promotion checklist item 4 (durability), next minimal slice after
+  // the key-storage drill: a stored data key eventually has to rotate
+  // (suspected exposure, staff change), and rotation must never orphan
+  // the only backup. This pins only that rotation primitive, as a test
+  // fixture: the snapshot is decrypted and verified under the old key
+  // before anything is replaced, the re-encrypted ciphertext and the
+  // new 0600 key file are each swapped in by same-directory rename, a
+  // rotation attempted with the wrong old key fails authentication and
+  // leaves the original ciphertext and key byte-for-byte intact, and
+  // after a successful rotation the old key no longer decrypts while
+  // the new key restores an integrity-clean database. The app itself
+  // still stores plaintext and has no key file or rotation; ordering
+  // across the two renames (crash between them) and old-key retention
+  // policy are explicitly not covered. If real rotation lands, update
+  // the runbook in the same change.
+  const directory = mkdtempSync(join(tmpdir(), 'inventory-shopping-boundary-'));
+  t.after(() => rmSync(directory, { recursive: true, force: true }));
+  const livePath = join(directory, 'inventory-shopping.sqlite');
+  const snapshotPath = join(directory, 'inventory-shopping.snapshot.sqlite');
+  const encryptedPath = join(directory, 'inventory-shopping.snapshot.sqlite.enc');
+  const restoredPath = join(directory, 'inventory-shopping.restored.sqlite');
+  const keyPath = join(directory, 'inventory-shopping.key');
+
+  const writeAtomically = (path: string, bytes: Buffer, mode: number): void => {
+    const tempPath = `${path}.tmp-${process.pid}`;
+    const fd = openSync(tempPath, 'wx', mode);
+    try {
+      writeFileSync(fd, bytes);
+      fsyncSync(fd);
+    } finally {
+      closeSync(fd);
+    }
+    renameSync(tempPath, path);
+  };
+  const encrypt = (key: Buffer, plaintext: Buffer): Buffer => {
+    const iv = randomBytes(12);
+    const cipher = createCipheriv('aes-256-gcm', key, iv);
+    const ciphertext = Buffer.concat([cipher.update(plaintext), cipher.final()]);
+    return Buffer.concat([iv, cipher.getAuthTag(), ciphertext]);
+  };
+  const decrypt = (key: Buffer, stored: Buffer): Buffer => {
+    const decipher = createDecipheriv('aes-256-gcm', key, stored.subarray(0, 12));
+    decipher.setAuthTag(stored.subarray(12, 28));
+    return Buffer.concat([decipher.update(stored.subarray(28)), decipher.final()]);
+  };
+  // Fixture rotation only: verify-then-replace, never replace-then-hope.
+  const rotate = (oldKey: Buffer, newKey: Buffer): void => {
+    const plaintext = decrypt(oldKey, readFileSync(encryptedPath));
+    writeAtomically(encryptedPath, encrypt(newKey, plaintext), 0o600);
+    writeAtomically(keyPath, newKey, 0o600);
+  };
+
+  let counter = 0;
+  const dependencies = (repository: SqliteInventoryShoppingRepository) => ({
+    repository,
+    clock: { now: () => 1_000 },
+    idGenerator: () => `rotation-item-${++counter}`,
+  });
+
+  const liveRepository = new SqliteInventoryShoppingRepository(livePath);
+  try {
+    const liveService = createInventoryShoppingService(dependencies(liveRepository));
+    liveService.createManualShoppingItem({
+      householdId: 'home-a', name: 'Paper towels', unit: 'rolls', quantity: 2,
+    });
+    const atSnapshot = liveService.getWorkspace({ householdId: 'home-a' });
+
+    const snapshotter = new DatabaseSync(livePath);
+    try {
+      snapshotter.exec(`VACUUM INTO '${snapshotPath.replaceAll("'", "''")}'`);
+    } finally {
+      snapshotter.close();
+    }
+    const plaintext = readFileSync(snapshotPath);
+
+    const oldKey = randomBytes(32);
+    writeAtomically(keyPath, oldKey, 0o600);
+    writeAtomically(encryptedPath, encrypt(oldKey, plaintext), 0o600);
+    const originalCiphertext = readFileSync(encryptedPath);
+
+    // Failed rotation (wrong old key): authentication fails before any
+    // replacement, so ciphertext and key survive byte-for-byte and the
+    // backup is still readable with the real old key.
+    assert.throws(() => rotate(randomBytes(32), randomBytes(32)));
+    assert.deepEqual(readFileSync(encryptedPath), originalCiphertext);
+    assert.deepEqual(readFileSync(keyPath), oldKey);
+    assert.deepEqual(decrypt(oldKey, readFileSync(encryptedPath)), plaintext);
+    assert.equal(readdirSync(directory).some((name) => name.includes('.tmp-')), false);
+
+    // Successful rotation: new key file stays 0600, ciphertext changes,
+    // the retired key no longer decrypts, the new key restores cleanly.
+    const newKey = randomBytes(32);
+    rotate(oldKey, newKey);
+    assert.equal(statSync(keyPath).mode & 0o777, 0o600);
+    assert.deepEqual(readFileSync(keyPath), newKey);
+    const rotated = readFileSync(encryptedPath);
+    assert.notDeepEqual(rotated, originalCiphertext);
+    assert.equal(rotated.includes('Paper towels'), false);
+    assert.throws(() => decrypt(oldKey, rotated));
+    const decrypted = decrypt(newKey, rotated);
+    assert.deepEqual(decrypted, plaintext);
+    writeFileSync(restoredPath, decrypted);
+    const integrity = new DatabaseSync(restoredPath, { readOnly: true });
+    try {
+      const row = integrity.prepare('PRAGMA integrity_check').get() as {
+        integrity_check: string;
+      };
+      assert.equal(row.integrity_check, 'ok');
+    } finally {
+      integrity.close();
+    }
+    const restoredRepository = new SqliteInventoryShoppingRepository(restoredPath);
+    try {
+      const restoredService = createInventoryShoppingService(dependencies(restoredRepository));
+      assert.deepEqual(restoredService.getWorkspace({ householdId: 'home-a' }), atSnapshot);
+    } finally {
+      restoredRepository.close();
+    }
+
+    // Rotation never touched the live store.
     assert.deepEqual(liveService.getWorkspace({ householdId: 'home-a' }), atSnapshot);
   } finally {
     liveRepository.close();
