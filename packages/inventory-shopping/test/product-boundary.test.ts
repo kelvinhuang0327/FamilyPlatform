@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { copyFileSync, existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { copyFileSync, existsSync, mkdtempSync, readdirSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
@@ -252,6 +252,99 @@ test('automated-backup primitive: VACUUM INTO snapshots a restorable copy while 
       assert.deepEqual(reopenedService.getWorkspace({ householdId: 'home-a' }), atBackup);
     } finally {
       reopenedBackup.close();
+    }
+  } finally {
+    liveRepository.close();
+  }
+});
+
+test('backup retention drill: timestamped snapshots prune to the newest two without touching live data', (t) => {
+  // Promotion checklist item 4 (durability), next minimal slice after the
+  // VACUUM INTO online-backup primitive: pin the retention half of an
+  // automated backup in isolation. Sortable timestamped snapshot names
+  // let a future scheduler keep the newest N and delete the rest; this
+  // drill verifies that pruning the oldest snapshot leaves the live
+  // store and the retained snapshots intact and restorable. The app
+  // still has no scheduler, retention policy, or off-site copy — the
+  // keep-count and naming here are test fixtures, not product policy.
+  const directory = mkdtempSync(join(tmpdir(), 'inventory-shopping-boundary-'));
+  t.after(() => rmSync(directory, { recursive: true, force: true }));
+  const livePath = join(directory, 'inventory-shopping.sqlite');
+  const backupDir = mkdtempSync(join(directory, 'backups-'));
+
+  let counter = 0;
+  const dependencies = (repository: SqliteInventoryShoppingRepository) => ({
+    repository,
+    clock: { now: () => 1_000 },
+    idGenerator: () => `retention-item-${++counter}`,
+  });
+
+  const liveRepository = new SqliteInventoryShoppingRepository(livePath);
+  try {
+    const liveService = createInventoryShoppingService(dependencies(liveRepository));
+    const snapshot = (stamp: string) => {
+      const path = join(backupDir, `inventory-shopping.${stamp}.sqlite`);
+      const snapshotter = new DatabaseSync(livePath);
+      try {
+        snapshotter.exec(`VACUUM INTO '${path.replaceAll("'", "''")}'`);
+      } finally {
+        snapshotter.close();
+      }
+      return path;
+    };
+
+    liveService.createManualShoppingItem({
+      householdId: 'home-a', name: 'Rice', unit: 'bags', quantity: 1,
+    });
+    const firstPath = snapshot('20261211T010000Z');
+    liveService.createManualShoppingItem({
+      householdId: 'home-a', name: 'Dish soap', unit: 'bottles', quantity: 1,
+    });
+    const secondPath = snapshot('20261211T020000Z');
+    const atSecond = liveService.getWorkspace({ householdId: 'home-a' });
+    liveService.createManualShoppingItem({
+      householdId: 'home-a', name: 'Tea', unit: 'boxes', quantity: 1,
+    });
+    const thirdPath = snapshot('20261211T030000Z');
+    const atThird = liveService.getWorkspace({ householdId: 'home-a' });
+    assert.equal(atThird.neededCount, 3);
+
+    // Retention: lexicographic order is chronological for these names,
+    // so keeping the newest two is a sort plus a slice.
+    const names = readdirSync(backupDir).sort();
+    assert.deepEqual(names, [
+      'inventory-shopping.20261211T010000Z.sqlite',
+      'inventory-shopping.20261211T020000Z.sqlite',
+      'inventory-shopping.20261211T030000Z.sqlite',
+    ]);
+    for (const name of names.slice(0, -2)) {
+      rmSync(join(backupDir, name));
+    }
+    assert.equal(existsSync(firstPath), false);
+    assert.deepEqual(readdirSync(backupDir).sort(), names.slice(-2));
+
+    // Pruning did not touch the live store.
+    assert.deepEqual(liveService.getWorkspace({ householdId: 'home-a' }), atThird);
+
+    // Both retained snapshots are integrity-clean and restore their
+    // point-in-time workspace.
+    for (const [path, expected] of [[secondPath, atSecond], [thirdPath, atThird]] as const) {
+      const integrity = new DatabaseSync(path, { readOnly: true });
+      try {
+        const row = integrity.prepare('PRAGMA integrity_check').get() as {
+          integrity_check: string;
+        };
+        assert.equal(row.integrity_check, 'ok');
+      } finally {
+        integrity.close();
+      }
+      const backupRepository = new SqliteInventoryShoppingRepository(path);
+      try {
+        const backupService = createInventoryShoppingService(dependencies(backupRepository));
+        assert.deepEqual(backupService.getWorkspace({ householdId: 'home-a' }), expected);
+      } finally {
+        backupRepository.close();
+      }
     }
   } finally {
     liveRepository.close();

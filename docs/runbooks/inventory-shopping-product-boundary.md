@@ -2,7 +2,7 @@
 
 This note records what `packages/inventory-shopping` already guarantees, what
 is still demo-only, and what must change before it is treated as a formal
-product surface. It describes the code as of Phase 8 (2026-12-11); when a
+product surface. It describes the code as of Phase 9 (2026-12-11); when a
 boundary below changes, update this note and
 `packages/inventory-shopping/test/product-boundary.test.ts` in the same change.
 
@@ -63,8 +63,12 @@ not delete either implementation.
   primitive an automated backup would use: SQLite `VACUUM INTO` from a
   second connection produces a consistent, integrity-checked,
   point-in-time copy while the store stays open (later live writes do
-  not leak into it). There is still no scheduler, retention policy, or
-  off-site copy, so automated backup itself remains unimplemented. The
+  not leak into it). The same test file also pins a retention drill:
+  sortable timestamped snapshot names prune to the newest two (a test
+  fixture keep-count, not product policy) without touching the live
+  store, and both retained snapshots stay integrity-clean and
+  restorable. There is still no scheduler, retention policy in the app,
+  or off-site copy, so automated backup itself remains unimplemented. The
   same test file also pins the current
   export/encryption status: the closed file is a plain (unencrypted)
   SQLite database whose stored payloads parse as JSON objects, so a future
@@ -89,9 +93,10 @@ Before calling this a formal product, in dependency order:
 3. Put the surface behind TLS with a real CSRF defence before binding
    anything other than loopback.
 4. Define durability beyond the verified manual file-copy backup/restore
-   drill, the pinned `VACUUM INTO` online-snapshot primitive, and the
+   drill, the pinned `VACUUM INTO` online-snapshot primitive, the pinned
+   retention drill, and the
    pinned plaintext-JSON payload status above: automated backup
-   scheduling/retention/off-site copy, a defined export format (and
+   scheduling/retention policy/off-site copy, a defined export format (and
    whether it must be encrypted), encryption at rest, and schema
    migration policy beyond the current v1→v2 step.
 5. Fill lifecycle gaps the product needs (delete/undo, pagination) with
