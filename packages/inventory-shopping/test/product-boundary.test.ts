@@ -3,6 +3,7 @@ import { createCipheriv, createDecipheriv, randomBytes, scryptSync } from 'node:
 import {
   chmodSync, closeSync, copyFileSync, existsSync, fsyncSync, linkSync, mkdtempSync,
   openSync, readdirSync, readFileSync, renameSync, rmSync, statSync, unlinkSync, writeFileSync,
+  writeSync,
 } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -1898,6 +1899,291 @@ test('old-key retention primitive: rotation retains exactly one previous key gen
 
     // Retention staging, crashing, and recovering never touched the
     // live store.
+    assert.deepEqual(liveService.getWorkspace({ householdId: 'home-a' }), atSnapshot);
+  } finally {
+    liveRepository.close();
+  }
+});
+
+test('retained-key expiry primitive: a retained previous key is disposed only after its deadline and only once no snapshot still depends on it', (t) => {
+  // Promotion checklist item 4 (durability), next minimal slice after
+  // the old-key retention drill: retaining the previous key forever
+  // would make rotation revoke nothing, but deleting it on a timer
+  // alone could silently orphan a pre-rotation snapshot that still
+  // needs it. This pins only an expiry/disposal fixture: with an
+  // injected clock the retained key is kept before its deadline
+  // (including under a backwards clock) and due at it, invalid
+  // schedule inputs fail closed, and disposal at the deadline is
+  // blocked while any inventoried snapshot still decrypts under the
+  // retained key -- it proceeds only after that snapshot is
+  // re-encrypted under the current key (expiring the snapshot would
+  // be the other way to clear the block). Disposal overwrites the
+  // key file in place, fsyncs it, unlinks it, and fsyncs the
+  // directory, in that order; a failure mid-disposal surfaces with
+  // the file still present so disposal can be retried, and a second
+  // disposal is an idempotent no-op. A retained file that turns out
+  // to hold the current key is refused untouched, since that means
+  // the key state is confused. The retention duration here is a
+  // fixture, not product policy. The app itself still stores
+  // plaintext and has no key file, rotation, retention, or disposal
+  // policy; who runs disposal at startup, the real retention
+  // duration, actual power-loss behaviour, directory fsync on
+  // Windows, and whether overwrite actually erases the key on
+  // SSD/copy-on-write/journaling filesystems or in filesystem
+  // snapshots are explicitly not covered. If real rotation lands,
+  // update the runbook in the same change.
+  const directory = mkdtempSync(join(tmpdir(), 'inventory-shopping-boundary-'));
+  t.after(() => rmSync(directory, { recursive: true, force: true }));
+  const livePath = join(directory, 'inventory-shopping.sqlite');
+  const snapshotPath = join(directory, 'inventory-shopping.snapshot.sqlite');
+  const encryptedPath = join(directory, 'inventory-shopping.snapshot.sqlite.enc');
+  const olderBackupPath = join(directory, 'inventory-shopping.snapshot.older.sqlite.enc');
+  const olderBackupNextPath = `${olderBackupPath}.next`;
+  const restoredPath = join(directory, 'inventory-shopping.restored.sqlite');
+  const keyPath = join(directory, 'inventory-shopping.key');
+  const prevKeyPath = `${keyPath}.prev`;
+
+  const writeSynced = (path: string, bytes: Buffer, mode: number): void => {
+    const fd = openSync(path, 'wx', mode);
+    try {
+      writeFileSync(fd, bytes);
+      fsyncSync(fd);
+    } finally {
+      closeSync(fd);
+    }
+  };
+  const syncDirectory = (): void => {
+    const fd = openSync(directory, 'r');
+    try {
+      fsyncSync(fd);
+    } finally {
+      closeSync(fd);
+    }
+  };
+  const encrypt = (key: Buffer, plaintext: Buffer): Buffer => {
+    const iv = randomBytes(12);
+    const cipher = createCipheriv('aes-256-gcm', key, iv);
+    const ciphertext = Buffer.concat([cipher.update(plaintext), cipher.final()]);
+    return Buffer.concat([iv, cipher.getAuthTag(), ciphertext]);
+  };
+  const decrypt = (key: Buffer, stored: Buffer): Buffer => {
+    const decipher = createDecipheriv('aes-256-gcm', key, stored.subarray(0, 12));
+    decipher.setAuthTag(stored.subarray(12, 28));
+    return Buffer.concat([decipher.update(stored.subarray(28)), decipher.final()]);
+  };
+  // Fixture expiry decision, injected clock like the scheduler drill:
+  // never dispose early, including when the clock moves backwards.
+  const disposalDecision = (input: {
+    retainedAt: number;
+    retentionMs: number;
+    now: number;
+  }): 'kept' | 'due' => {
+    const { retainedAt, retentionMs, now } = input;
+    if (!Number.isFinite(retainedAt) || !Number.isFinite(now)
+      || !Number.isFinite(retentionMs) || retentionMs <= 0) {
+      throw new Error('retained-key expiry inputs must be finite with a positive retention');
+    }
+    if (now < retainedAt) {
+      return 'kept';
+    }
+    return now - retainedAt >= retentionMs ? 'due' : 'kept';
+  };
+  // Fixture disposal: verify-then-touch. Blocked while an inventoried
+  // snapshot still opens under the retained key; otherwise overwrite,
+  // fsync, unlink, and directory-fsync, in that order.
+  const disposeRetainedKey = (
+    dependentSnapshotPaths: string[],
+    hooks: {
+      onEvent?: (event: string) => void;
+      afterOverwrite?: () => void;
+    } = {},
+  ): 'disposed' | 'absent' | 'blocked-dependent-snapshot' => {
+    if (!existsSync(prevKeyPath)) {
+      return 'absent';
+    }
+    const retainedKey = readFileSync(prevKeyPath);
+    if (retainedKey.equals(readFileSync(keyPath))) {
+      throw new Error('retained key file holds the current key; refusing disposal');
+    }
+    for (const snapshot of dependentSnapshotPaths) {
+      if (!existsSync(snapshot)) {
+        continue;
+      }
+      try {
+        decrypt(retainedKey, readFileSync(snapshot));
+      } catch {
+        continue;
+      }
+      return 'blocked-dependent-snapshot';
+    }
+    const fd = openSync(prevKeyPath, 'r+');
+    try {
+      writeSync(fd, randomBytes(retainedKey.length), 0, retainedKey.length, 0);
+      hooks.onEvent?.('overwrite');
+      hooks.afterOverwrite?.();
+      fsyncSync(fd);
+      hooks.onEvent?.('file-fsync');
+    } finally {
+      closeSync(fd);
+    }
+    unlinkSync(prevKeyPath);
+    hooks.onEvent?.('unlink');
+    syncDirectory();
+    hooks.onEvent?.('directory-fsync');
+    return 'disposed';
+  };
+
+  let counter = 0;
+  const dependencies = (repository: SqliteInventoryShoppingRepository) => ({
+    repository,
+    clock: { now: () => 1_000 },
+    idGenerator: () => `retained-key-expiry-item-${++counter}`,
+  });
+
+  const liveRepository = new SqliteInventoryShoppingRepository(livePath);
+  try {
+    const liveService = createInventoryShoppingService(dependencies(liveRepository));
+    liveService.createManualShoppingItem({
+      householdId: 'home-a', name: 'Paper towels', unit: 'rolls', quantity: 3,
+    });
+    const atSnapshot = liveService.getWorkspace({ householdId: 'home-a' });
+
+    const snapshotter = new DatabaseSync(livePath);
+    try {
+      snapshotter.exec(`VACUUM INTO '${snapshotPath.replaceAll("'", "''")}'`);
+    } finally {
+      snapshotter.close();
+    }
+    const plaintext = readFileSync(snapshotPath);
+
+    // Post-rotation state from the retention drill: the current
+    // snapshot needs the current key, the older backup still needs
+    // the retained previous key.
+    const retainedKey = randomBytes(32);
+    const currentKey = randomBytes(32);
+    writeSynced(keyPath, currentKey, 0o600);
+    writeSynced(prevKeyPath, retainedKey, 0o600);
+    writeSynced(encryptedPath, encrypt(currentKey, plaintext), 0o600);
+    writeSynced(olderBackupPath, encrypt(retainedKey, plaintext), 0o600);
+    const currentCiphertext = readFileSync(encryptedPath);
+
+    // Expiry decision: kept before the deadline and under a
+    // backwards clock, due exactly at it, invalid inputs fail closed
+    // without disposing anything.
+    const retainedAt = 1_000_000;
+    const retentionMs = 7 * 24 * 60 * 60 * 1_000;
+    assert.equal(disposalDecision({ retainedAt, retentionMs, now: retainedAt }), 'kept');
+    assert.equal(
+      disposalDecision({ retainedAt, retentionMs, now: retainedAt + retentionMs - 1 }),
+      'kept',
+    );
+    assert.equal(disposalDecision({ retainedAt, retentionMs, now: retainedAt - 1 }), 'kept');
+    assert.equal(
+      disposalDecision({ retainedAt, retentionMs, now: retainedAt + retentionMs }),
+      'due',
+    );
+    for (const invalid of [
+      { retainedAt: Number.NaN, retentionMs, now: retainedAt },
+      { retainedAt, retentionMs: 0, now: retainedAt },
+      { retainedAt, retentionMs: -1, now: retainedAt },
+      { retainedAt, retentionMs, now: Number.POSITIVE_INFINITY },
+    ]) {
+      assert.throws(() => disposalDecision(invalid), /positive retention/);
+    }
+    assert.deepEqual(readFileSync(prevKeyPath), retainedKey);
+
+    // Due, but the older backup still depends on the retained key:
+    // disposal is blocked and the retained key stays usable.
+    assert.equal(
+      disposeRetainedKey([encryptedPath, olderBackupPath]),
+      'blocked-dependent-snapshot',
+    );
+    assert.deepEqual(readFileSync(prevKeyPath), retainedKey);
+    assert.deepEqual(decrypt(retainedKey, readFileSync(olderBackupPath)), plaintext);
+    assert.deepEqual(readFileSync(encryptedPath), currentCiphertext);
+    assert.deepEqual(readFileSync(keyPath), currentKey);
+
+    // Re-encrypting the dependent backup under the current key
+    // clears the block; expiring that backup would too.
+    writeSynced(
+      olderBackupNextPath,
+      encrypt(currentKey, decrypt(retainedKey, readFileSync(olderBackupPath))),
+      0o600,
+    );
+    renameSync(olderBackupNextPath, olderBackupPath);
+    syncDirectory();
+    assert.throws(() => decrypt(retainedKey, readFileSync(olderBackupPath)));
+    assert.deepEqual(decrypt(currentKey, readFileSync(olderBackupPath)), plaintext);
+
+    // A failure after the overwrite surfaces instead of pretending
+    // disposal finished: the file is still present (its contents are
+    // already overwritten, which is safe only because no snapshot
+    // depends on it any more) and disposal can simply be retried.
+    assert.throws(
+      () => disposeRetainedKey([encryptedPath, olderBackupPath], {
+        afterOverwrite: () => {
+          throw new Error('injected disposal failure');
+        },
+      }),
+      /injected disposal failure/,
+    );
+    assert.equal(existsSync(prevKeyPath), true);
+    assert.notDeepEqual(readFileSync(prevKeyPath), retainedKey);
+    assert.deepEqual(readFileSync(keyPath), currentKey);
+    assert.deepEqual(readFileSync(encryptedPath), currentCiphertext);
+
+    // Retry completes in overwrite -> file-fsync -> unlink ->
+    // directory-fsync order, and repeating disposal is a no-op.
+    const events: string[] = [];
+    assert.equal(
+      disposeRetainedKey([encryptedPath, olderBackupPath], {
+        onEvent: (event) => events.push(event),
+      }),
+      'disposed',
+    );
+    assert.deepEqual(events, ['overwrite', 'file-fsync', 'unlink', 'directory-fsync']);
+    assert.equal(existsSync(prevKeyPath), false);
+    assert.equal(disposeRetainedKey([encryptedPath, olderBackupPath]), 'absent');
+    assert.deepEqual(readFileSync(keyPath), currentKey);
+    assert.deepEqual(readFileSync(encryptedPath), currentCiphertext);
+    assert.deepEqual(decrypt(currentKey, readFileSync(encryptedPath)), plaintext);
+    assert.deepEqual(decrypt(currentKey, readFileSync(olderBackupPath)), plaintext);
+
+    // The restored current snapshot is integrity-clean and matches
+    // the workspace at snapshot time.
+    writeFileSync(restoredPath, decrypt(currentKey, readFileSync(encryptedPath)));
+    const integrity = new DatabaseSync(restoredPath, { readOnly: true });
+    try {
+      const row = integrity.prepare('PRAGMA integrity_check').get() as {
+        integrity_check: string;
+      };
+      assert.equal(row.integrity_check, 'ok');
+    } finally {
+      integrity.close();
+    }
+    const restoredRepository = new SqliteInventoryShoppingRepository(restoredPath);
+    try {
+      const restoredService = createInventoryShoppingService(dependencies(restoredRepository));
+      assert.deepEqual(restoredService.getWorkspace({ householdId: 'home-a' }), atSnapshot);
+    } finally {
+      restoredRepository.close();
+    }
+
+    // Confused key state fails closed: a retained file holding the
+    // current key is refused untouched, while a genuinely retired
+    // key in its place disposes normally.
+    writeSynced(prevKeyPath, currentKey, 0o600);
+    assert.throws(
+      () => disposeRetainedKey([encryptedPath, olderBackupPath]),
+      /holds the current key/,
+    );
+    assert.deepEqual(readFileSync(prevKeyPath), currentKey);
+    unlinkSync(prevKeyPath);
+    writeSynced(prevKeyPath, randomBytes(32), 0o600);
+    assert.equal(disposeRetainedKey([encryptedPath, olderBackupPath]), 'disposed');
+    assert.equal(existsSync(prevKeyPath), false);
+
+    // Expiry and disposal never touched the live store.
     assert.deepEqual(liveService.getWorkspace({ householdId: 'home-a' }), atSnapshot);
   } finally {
     liveRepository.close();

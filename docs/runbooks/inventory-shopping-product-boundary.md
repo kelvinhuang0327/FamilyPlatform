@@ -2,7 +2,7 @@
 
 This note records what `packages/inventory-shopping` already guarantees, what
 is still demo-only, and what must change before it is treated as a formal
-product surface. It describes the code as of Phase 18 (2026-12-11); when a
+product surface. It describes the code as of Phase 19 (2026-12-11); when a
 boundary below changes, update this note and
 `packages/inventory-shopping/test/product-boundary.test.ts` in the same change.
 
@@ -173,7 +173,27 @@ not delete either implementation.
   no key file, and has no rotation or retention policy; how long a
   retained key is kept, secure disposal of retired keys, who runs
   recovery at startup, actual power-loss behaviour, and directory
-  fsync on Windows are not covered.
+  fsync on Windows are not covered. The same test file also pins
+  the retained-key expiry/disposal that retention would need next,
+  since keeping the previous key forever would make rotation
+  revoke nothing: with an injected clock the retained key is kept
+  before its deadline (including under a backwards clock), due at
+  it, and invalid schedule inputs fail closed; disposal at the
+  deadline is blocked while any inventoried snapshot still
+  decrypts under the retained key, and proceeds only after that
+  snapshot is re-encrypted under the current key or expired;
+  disposal overwrites the key file in place, fsyncs it, unlinks
+  it, and fsyncs the directory in that order, a mid-disposal
+  failure surfaces with the file still present so disposal can be
+  retried, repeating disposal is an idempotent no-op, and a
+  retained file holding the current key is refused untouched.
+  That is still a test-fixture drill only — the retention duration
+  is a fixture, the app itself stores plaintext, keeps no key
+  file, and has no rotation, retention, or disposal policy; who
+  runs disposal at startup, the real retention duration, actual
+  power-loss behaviour, directory fsync on Windows, and whether
+  overwrite erases the key on SSD/copy-on-write/journaling
+  filesystems or in filesystem snapshots are not covered.
 - **Minimal configuration.** The standalone CLI accepts only `--port`; the
   database path and household are fixed defaults unless a host program
   embeds the surface with options.
@@ -201,8 +221,9 @@ Before calling this a formal product, in dependency order:
    due-time/coalescing decision drill, the pinned key-file
    storage drill, the pinned key-rotation drill, the pinned
    rotation crash-recovery drill, the pinned directory-fsync
-   ordering drill, and the pinned one-generation old-key retention
-   drill above: enabling automated
+   ordering drill, the pinned one-generation old-key retention
+   drill, and the pinned retained-key expiry/disposal drill
+   above: enabling automated
    backup scheduling in the app (persisted last-run state, interval and
    startup/retry policy), retention policy/off-site copy, a defined export
    format (and whether it must be encrypted), encryption at rest with
