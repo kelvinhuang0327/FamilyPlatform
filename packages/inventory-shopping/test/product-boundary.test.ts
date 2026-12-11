@@ -553,3 +553,173 @@ test('key-management primitive: scrypt passphrase derivation unlocks an encrypte
     liveRepository.close();
   }
 });
+
+test('export-format primitive: a versioned encrypted-envelope header is authenticated and unknown versions are rejected', (t) => {
+  // Promotion checklist item 4 (durability), next minimal slice after the
+  // scrypt key-management primitive: that drill stored salt|iv|tag as raw
+  // byte offsets, which no future reader could identify or version. This
+  // pins only the export-format primitive an encrypted backup/export
+  // would need next: a self-describing JSON header (format, version,
+  // exportedAt, scrypt parameters, salt, iv) travels with the base64
+  // ciphertext, the header is bound to the ciphertext as AES-256-GCM
+  // additional authenticated data (AAD) so metadata cannot be rewritten
+  // silently, and an unknown version is rejected before any decryption
+  // is attempted. The app still stores plaintext, has no passphrase
+  // prompt, key storage/rotation, or recovery story, and adopts no
+  // product export/import format; the format name, version, parameters,
+  // and field layout here are test fixtures, not product policy. If a
+  // real export format lands, update the runbook in the same change.
+  const directory = mkdtempSync(join(tmpdir(), 'inventory-shopping-boundary-'));
+  t.after(() => rmSync(directory, { recursive: true, force: true }));
+  const livePath = join(directory, 'inventory-shopping.sqlite');
+  const snapshotPath = join(directory, 'inventory-shopping.snapshot.sqlite');
+  const envelopePath = join(directory, 'inventory-shopping.snapshot.envelope.json');
+  const restoredPath = join(directory, 'inventory-shopping.restored.sqlite');
+
+  interface EncryptedSnapshotEnvelope {
+    format: string;
+    version: number;
+    exportedAt: string;
+    kdf: { name: string; N: number; r: number; p: number; keyLength: number; salt: string };
+    cipher: { name: string; iv: string; tag: string };
+    ciphertext: string;
+  }
+  const fixtureFormat = 'family-platform.inventory-shopping.encrypted-snapshot-fixture';
+  // Canonical header bytes authenticated as AAD: every header field
+  // except the tag itself (known only after encryption) and ciphertext.
+  const headerAad = (envelope: EncryptedSnapshotEnvelope): Buffer => Buffer.from(JSON.stringify({
+    format: envelope.format,
+    version: envelope.version,
+    exportedAt: envelope.exportedAt,
+    kdf: envelope.kdf,
+    cipher: { name: envelope.cipher.name, iv: envelope.cipher.iv },
+  }), 'utf8');
+  const parseEnvelope = (text: string): EncryptedSnapshotEnvelope => {
+    const envelope = JSON.parse(text) as EncryptedSnapshotEnvelope;
+    if (envelope.format !== fixtureFormat) {
+      throw new Error(`unsupported encrypted snapshot format: ${envelope.format}`);
+    }
+    if (envelope.version !== 1) {
+      throw new Error(`unsupported encrypted snapshot version: ${envelope.version}`);
+    }
+    return envelope;
+  };
+  const decryptEnvelope = (envelope: EncryptedSnapshotEnvelope, passphrase: string): Buffer => {
+    const key = scryptSync(passphrase, Buffer.from(envelope.kdf.salt, 'base64'), envelope.kdf.keyLength, {
+      N: envelope.kdf.N, r: envelope.kdf.r, p: envelope.kdf.p,
+    });
+    const decipher = createDecipheriv('aes-256-gcm', key, Buffer.from(envelope.cipher.iv, 'base64'));
+    decipher.setAAD(headerAad(envelope));
+    decipher.setAuthTag(Buffer.from(envelope.cipher.tag, 'base64'));
+    return Buffer.concat([
+      decipher.update(Buffer.from(envelope.ciphertext, 'base64')),
+      decipher.final(),
+    ]);
+  };
+
+  let counter = 0;
+  const dependencies = (repository: SqliteInventoryShoppingRepository) => ({
+    repository,
+    clock: { now: () => 1_000 },
+    idGenerator: () => `envelope-item-${++counter}`,
+  });
+
+  const liveRepository = new SqliteInventoryShoppingRepository(livePath);
+  try {
+    const liveService = createInventoryShoppingService(dependencies(liveRepository));
+    liveService.createManualShoppingItem({
+      householdId: 'home-a', name: 'Dish soap', unit: 'bottles', quantity: 1,
+    });
+    const atSnapshot = liveService.getWorkspace({ householdId: 'home-a' });
+
+    const snapshotter = new DatabaseSync(livePath);
+    try {
+      snapshotter.exec(`VACUUM INTO '${snapshotPath.replaceAll("'", "''")}'`);
+    } finally {
+      snapshotter.close();
+    }
+    const plaintext = readFileSync(snapshotPath);
+
+    // Fixture parameters only; a product must choose and version its own.
+    const passphrase = 'correct horse battery staple (test fixture)';
+    const envelope: EncryptedSnapshotEnvelope = {
+      format: fixtureFormat,
+      version: 1,
+      exportedAt: '2026-12-11T00:00:00.000Z',
+      kdf: {
+        name: 'scrypt', N: 16384, r: 8, p: 1, keyLength: 32,
+        salt: randomBytes(16).toString('base64'),
+      },
+      cipher: { name: 'aes-256-gcm', iv: randomBytes(12).toString('base64'), tag: '' },
+      ciphertext: '',
+    };
+    const key = scryptSync(passphrase, Buffer.from(envelope.kdf.salt, 'base64'), envelope.kdf.keyLength, {
+      N: envelope.kdf.N, r: envelope.kdf.r, p: envelope.kdf.p,
+    });
+    const cipher = createCipheriv('aes-256-gcm', key, Buffer.from(envelope.cipher.iv, 'base64'));
+    cipher.setAAD(headerAad(envelope));
+    envelope.ciphertext = Buffer.concat([cipher.update(plaintext), cipher.final()]).toString('base64');
+    envelope.cipher.tag = cipher.getAuthTag().toString('base64');
+    writeFileSync(envelopePath, `${JSON.stringify(envelope, null, 2)}\n`);
+
+    // The stored envelope is self-describing JSON, yet reveals neither
+    // the passphrase, stored names, nor the SQLite header.
+    const storedText = readFileSync(envelopePath, 'utf8');
+    assert.equal(storedText.includes(passphrase), false);
+    assert.equal(storedText.includes('Dish soap'), false);
+    assert.equal(storedText.includes('SQLite format 3'), false);
+    const parsed = parseEnvelope(storedText);
+    assert.deepEqual(parsed, envelope);
+    assert.equal(parsed.version, 1);
+    assert.deepEqual(
+      { N: parsed.kdf.N, r: parsed.kdf.r, p: parsed.kdf.p, keyLength: parsed.kdf.keyLength },
+      { N: 16384, r: 8, p: 1, keyLength: 32 },
+    );
+
+    // Unknown format/version are rejected by the reader before any
+    // decryption, so a future format change fails loudly, not garbled.
+    assert.throws(
+      () => parseEnvelope(JSON.stringify({ ...envelope, format: 'something-else' })),
+      /unsupported encrypted snapshot format/,
+    );
+    assert.throws(
+      () => parseEnvelope(JSON.stringify({ ...envelope, version: 99 })),
+      /unsupported encrypted snapshot version: 99/,
+    );
+
+    // Header metadata is authenticated: rewriting exportedAt (a field
+    // decryption does not otherwise use) fails GCM authentication.
+    assert.throws(() => decryptEnvelope(
+      { ...envelope, exportedAt: '2026-12-12T00:00:00.000Z' },
+      passphrase,
+    ));
+
+    // A wrong passphrase still fails authentication.
+    assert.throws(() => decryptEnvelope(envelope, 'wrong passphrase (test fixture)'));
+
+    const decrypted = decryptEnvelope(parsed, passphrase);
+    assert.deepEqual(decrypted, plaintext);
+    writeFileSync(restoredPath, decrypted);
+    const integrity = new DatabaseSync(restoredPath, { readOnly: true });
+    try {
+      const row = integrity.prepare('PRAGMA integrity_check').get() as {
+        integrity_check: string;
+      };
+      assert.equal(row.integrity_check, 'ok');
+    } finally {
+      integrity.close();
+    }
+    const restoredRepository = new SqliteInventoryShoppingRepository(restoredPath);
+    try {
+      const restoredService = createInventoryShoppingService(dependencies(restoredRepository));
+      assert.deepEqual(restoredService.getWorkspace({ householdId: 'home-a' }), atSnapshot);
+    } finally {
+      restoredRepository.close();
+    }
+
+    // Writing an envelope did not touch the live store.
+    assert.deepEqual(liveService.getWorkspace({ householdId: 'home-a' }), atSnapshot);
+  } finally {
+    liveRepository.close();
+  }
+});
