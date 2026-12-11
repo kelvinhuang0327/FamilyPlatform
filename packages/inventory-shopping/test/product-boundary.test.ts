@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { copyFileSync, existsSync, mkdtempSync, rmSync } from 'node:fs';
+import { copyFileSync, existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
@@ -125,4 +125,62 @@ test('backup/restore drill: a copied database file restores the workspace after 
   } finally {
     restoredRepository.close();
   }
+});
+
+test('export/encryption status: stored payloads are plaintext JSON in an unencrypted SQLite file', (t) => {
+  // Promotion checklist item 4 (durability), next minimal slice after the
+  // backup/restore drill: pin the current export/encryption status. There is
+  // still no defined export format and no encryption at rest; what is
+  // verified is only that a future export can read the stored payloads as
+  // plain JSON. If encryption or a real export format lands, this test
+  // should fail and the runbook must be updated in the same change.
+  const directory = mkdtempSync(join(tmpdir(), 'inventory-shopping-boundary-'));
+  t.after(() => rmSync(directory, { recursive: true, force: true }));
+  const databaseFilePath = join(directory, 'inventory-shopping.sqlite');
+
+  let counter = 0;
+  const repository = new SqliteInventoryShoppingRepository(databaseFilePath);
+  const service = createInventoryShoppingService({
+    repository,
+    clock: { now: () => 1_000 },
+    idGenerator: () => `export-item-${++counter}`,
+  });
+  service.createInventoryItem({
+    householdId: 'home-a', name: 'Rice', unit: 'bags', onHand: 0, lowStockAt: 1, restockTo: 3,
+  });
+  service.createManualShoppingItem({
+    householdId: 'home-a', name: 'Dish soap', unit: 'bottles', quantity: 1,
+  });
+  const workspace = service.getWorkspace({ householdId: 'home-a' });
+  repository.close();
+
+  // No encryption at rest: the closed file is a plain SQLite database.
+  const header = readFileSync(databaseFilePath).subarray(0, 16).toString('utf8');
+  assert.equal(header, 'SQLite format 3\0');
+
+  // Export-readiness only: every stored payload parses as a JSON object
+  // carrying its household and name, so an export reader needs no key or
+  // proprietary decoder. This does not define an export format.
+  const readOnly = new DatabaseSync(databaseFilePath, { readOnly: true });
+  try {
+    const payloadNames = (table: string): string[] => readOnly
+      .prepare(`SELECT payload FROM ${table} ORDER BY entry_order`)
+      .all()
+      .map((row) => {
+        const payload = JSON.parse((row as { payload: string }).payload) as {
+          householdId?: unknown;
+          name?: unknown;
+        };
+        assert.equal(payload.householdId, 'home-a');
+        assert.equal(typeof payload.name, 'string');
+        return payload.name as string;
+      });
+    assert.deepEqual(payloadNames('pantry_inventory_items'), ['Rice']);
+    assert.deepEqual(payloadNames('shopping_list_items'), ['Rice', 'Dish soap']);
+  } finally {
+    readOnly.close();
+  }
+
+  // The workspace view itself is JSON round-trippable without loss.
+  assert.deepEqual(JSON.parse(JSON.stringify(workspace)), workspace);
 });
