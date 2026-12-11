@@ -2,7 +2,7 @@
 
 This note records what `packages/inventory-shopping` already guarantees, what
 is still demo-only, and what must change before it is treated as a formal
-product surface. It describes the code as of Phase 11 (2026-12-11); when a
+product surface. It describes the code as of Phase 12 (2026-12-11); when a
 boundary below changes, update this note and
 `packages/inventory-shopping/test/product-boundary.test.ts` in the same change.
 
@@ -87,7 +87,17 @@ not delete either implementation.
   passphrase restores an integrity-clean database, and a wrong
   passphrase fails authentication. That is still a test-fixture drill
   only — there is no passphrase prompt, key storage/rotation, or
-  recovery story, and no encrypted file format is defined.
+  recovery story, and no encrypted file format is defined. The same
+  test file also pins the export-format primitive that would replace
+  that drill's raw `salt|iv|tag` byte offsets: a self-describing JSON
+  envelope header (format, version, `exportedAt`, scrypt parameters,
+  salt, iv) travels with the base64 ciphertext, the header is bound to
+  the ciphertext as AES-256-GCM additional authenticated data so
+  metadata such as `exportedAt` cannot be rewritten silently, and an
+  unknown format or version is rejected before decryption is
+  attempted. That is still a test-fixture drill only — the app itself
+  still stores plaintext, adopts no product export/import format, and
+  has no passphrase prompt, key storage/rotation, or recovery story.
 - **Minimal configuration.** The standalone CLI accepts only `--port`; the
   database path and household are fixed defaults unless a host program
   embeds the surface with options.
@@ -109,8 +119,9 @@ Before calling this a formal product, in dependency order:
 4. Define durability beyond the verified manual file-copy backup/restore
    drill, the pinned `VACUUM INTO` online-snapshot primitive, the pinned
    retention drill, the pinned plaintext-JSON payload status, and the
-   pinned AES-256-GCM encrypted-snapshot primitive, and the pinned
-   scrypt passphrase-derivation primitive above: automated
+   pinned AES-256-GCM encrypted-snapshot primitive, the pinned
+   scrypt passphrase-derivation primitive, and the pinned versioned
+   encrypted-envelope header drill above: automated
    backup scheduling/retention policy/off-site copy, a defined export
    format (and whether it must be encrypted), encryption at rest with
    key management, and schema migration policy beyond the current
