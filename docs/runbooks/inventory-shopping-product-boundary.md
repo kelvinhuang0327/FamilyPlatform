@@ -2,7 +2,7 @@
 
 This note records what `packages/inventory-shopping` already guarantees, what
 is still demo-only, and what must change before it is treated as a formal
-product surface. It describes the code as of Phase 6 (2026-12-11); when a
+product surface. It describes the code as of Phase 7 (2026-12-11); when a
 boundary below changes, update this note and
 `packages/inventory-shopping/test/product-boundary.test.ts` in the same change.
 
@@ -59,7 +59,11 @@ not delete either implementation.
   server (close the store), copy the SQLite file as a backup, and copy it
   back to restore — pinned by the backup/restore drill in
   `test/product-boundary.test.ts`. Copying the file while the server is
-  running is not verified.
+  running is not verified. The same test file also pins the current
+  export/encryption status: the closed file is a plain (unencrypted)
+  SQLite database whose stored payloads parse as JSON objects, so a future
+  export reader needs no key or proprietary decoder — but no export format
+  is defined yet, and anyone with the file can read its contents.
 - **Minimal configuration.** The standalone CLI accepts only `--port`; the
   database path and household are fixed defaults unless a host program
   embeds the surface with options.
@@ -79,8 +83,10 @@ Before calling this a formal product, in dependency order:
 3. Put the surface behind TLS with a real CSRF defence before binding
    anything other than loopback.
 4. Define durability beyond the verified manual file-copy backup/restore
-   drill above: automated backup, export format, and schema migration
-   policy beyond the current v1→v2 step.
+   drill and the pinned plaintext-JSON payload status above: automated
+   backup, a defined export format (and whether it must be encrypted),
+   encryption at rest, and schema migration policy beyond the current
+   v1→v2 step.
 5. Fill lifecycle gaps the product needs (delete/undo, pagination) with
    tests at the service layer first.
 
