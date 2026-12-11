@@ -184,3 +184,76 @@ test('export/encryption status: stored payloads are plaintext JSON in an unencry
   // The workspace view itself is JSON round-trippable without loss.
   assert.deepEqual(JSON.parse(JSON.stringify(workspace)), workspace);
 });
+
+test('automated-backup primitive: VACUUM INTO snapshots a restorable copy while the store stays open', (t) => {
+  // Promotion checklist item 4 (durability), next minimal slice after the
+  // closed-file backup/restore drill and the plaintext-JSON pin: an
+  // automated backup job would need a consistent copy without stopping
+  // the server. This pins only that SQLite's VACUUM INTO provides one
+  // while the repository connection is open; the app still has no
+  // scheduler, retention, or off-site copy.
+  const directory = mkdtempSync(join(tmpdir(), 'inventory-shopping-boundary-'));
+  t.after(() => rmSync(directory, { recursive: true, force: true }));
+  const livePath = join(directory, 'inventory-shopping.sqlite');
+  const backupPath = join(directory, 'inventory-shopping.online-backup.sqlite');
+
+  let counter = 0;
+  const dependencies = (repository: SqliteInventoryShoppingRepository) => ({
+    repository,
+    clock: { now: () => 1_000 },
+    idGenerator: () => `online-backup-item-${++counter}`,
+  });
+
+  const liveRepository = new SqliteInventoryShoppingRepository(livePath);
+  try {
+    const liveService = createInventoryShoppingService(dependencies(liveRepository));
+    liveService.createInventoryItem({
+      householdId: 'home-a', name: 'Rice', unit: 'bags', onHand: 0, lowStockAt: 1, restockTo: 3,
+    });
+    liveService.createManualShoppingItem({
+      householdId: 'home-a', name: 'Dish soap', unit: 'bottles', quantity: 1,
+    });
+    const atBackup = liveService.getWorkspace({ householdId: 'home-a' });
+
+    // Snapshot from a second connection; the live store is never closed.
+    const snapshotter = new DatabaseSync(livePath);
+    try {
+      snapshotter.exec(`VACUUM INTO '${backupPath.replaceAll("'", "''")}'`);
+    } finally {
+      snapshotter.close();
+    }
+
+    const integrity = new DatabaseSync(backupPath, { readOnly: true });
+    try {
+      const row = integrity.prepare('PRAGMA integrity_check').get() as {
+        integrity_check: string;
+      };
+      assert.equal(row.integrity_check, 'ok');
+    } finally {
+      integrity.close();
+    }
+
+    const backupRepository = new SqliteInventoryShoppingRepository(backupPath);
+    try {
+      const backupService = createInventoryShoppingService(dependencies(backupRepository));
+      assert.deepEqual(backupService.getWorkspace({ householdId: 'home-a' }), atBackup);
+    } finally {
+      backupRepository.close();
+    }
+
+    // Point-in-time, not a live view: later live writes do not leak in.
+    liveService.createManualShoppingItem({
+      householdId: 'home-a', name: 'Tea', unit: 'boxes', quantity: 1,
+    });
+    assert.equal(liveService.getWorkspace({ householdId: 'home-a' }).neededCount, 3);
+    const reopenedBackup = new SqliteInventoryShoppingRepository(backupPath);
+    try {
+      const reopenedService = createInventoryShoppingService(dependencies(reopenedBackup));
+      assert.deepEqual(reopenedService.getWorkspace({ householdId: 'home-a' }), atBackup);
+    } finally {
+      reopenedBackup.close();
+    }
+  } finally {
+    liveRepository.close();
+  }
+});
