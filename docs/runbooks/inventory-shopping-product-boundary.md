@@ -2,7 +2,7 @@
 
 This note records what `packages/inventory-shopping` already guarantees, what
 is still demo-only, and what must change before it is treated as a formal
-product surface. It describes the code as of Phase 15 (2026-12-11); when a
+product surface. It describes the code as of Phase 16 (2026-12-11); when a
 boundary below changes, update this note and
 `packages/inventory-shopping/test/product-boundary.test.ts` in the same change.
 
@@ -130,7 +130,21 @@ not delete either implementation.
   longer decrypts while the new key restores an integrity-clean
   database. That is still a test-fixture drill only — the app itself
   stores plaintext, keeps no key file, and has no rotation, crash
-  ordering across the two renames, or old-key retention policy.
+  ordering across the two renames, or old-key retention policy. The
+  same test file also pins the crash-ordering fixture that rotation
+  would need next, since no single rename swaps ciphertext and key
+  together: the re-encrypted ciphertext and the new `0600` key are
+  staged as fsynced `.next` files, the ciphertext rename is the commit
+  point, and recovery verifies before touching anything — a crash
+  before commit rolls back by discarding the staged files with the
+  old pair byte-for-byte intact, a crash after commit completes by
+  promoting the staged key so the new key restores an integrity-clean
+  database, and state neither key can decrypt fails closed with every
+  file left untouched. That is still a test-fixture drill only — the
+  app itself stores plaintext, keeps no key file, and has no
+  rotation or crash-recovery policy; directory fsync (rename
+  durability across power loss), old-key retention after commit, and
+  who runs recovery at startup are not covered.
 - **Minimal configuration.** The standalone CLI accepts only `--port`; the
   database path and household are fixed defaults unless a host program
   embeds the surface with options.
@@ -156,7 +170,8 @@ Before calling this a formal product, in dependency order:
    scrypt passphrase-derivation primitive, the pinned versioned
    encrypted-envelope header drill, the pinned backup-scheduler
    due-time/coalescing decision drill, the pinned key-file
-   storage drill, and the pinned key-rotation drill above: enabling automated
+   storage drill, the pinned key-rotation drill, and the pinned
+   rotation crash-recovery drill above: enabling automated
    backup scheduling in the app (persisted last-run state, interval and
    startup/retry policy), retention policy/off-site copy, a defined export
    format (and whether it must be encrypted), encryption at rest with

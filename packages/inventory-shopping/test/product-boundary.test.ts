@@ -1216,3 +1216,190 @@ test('key-rotation primitive: re-encrypting a snapshot under a new key retires t
     liveRepository.close();
   }
 });
+
+test('rotation crash-recovery primitive: an interrupted key rotation either rolls back or completes, and unrecoverable state fails closed untouched', (t) => {
+  // Promotion checklist item 4 (durability), next minimal slice after
+  // the key-rotation drill: rotation swaps two files (ciphertext and
+  // key) and no single rename swaps both, so a crash between the two
+  // renames would leave a mismatched, undecryptable pair. This pins
+  // only a crash-ordering fixture that makes every interruption point
+  // recoverable: the re-encrypted ciphertext and the new 0600 key are
+  // first staged as fsynced `.next` files beside the live pair, the
+  // ciphertext rename is the commit point, and recovery verifies
+  // before touching anything -- if the current pair still decrypts,
+  // the rotation never committed and the staged files are discarded
+  // (roll back); if it does not but the staged key decrypts, recovery
+  // promotes the staged key (complete); if neither key decrypts,
+  // recovery fails closed and leaves every file byte-for-byte intact
+  // for manual intervention. The app itself still stores plaintext
+  // and has no key file, rotation, or crash-recovery policy; directory
+  // fsync (rename durability across power loss), old-key retention
+  // after commit, and who runs recovery at startup are explicitly not
+  // covered. If real rotation lands, update the runbook in the same
+  // change.
+  const directory = mkdtempSync(join(tmpdir(), 'inventory-shopping-boundary-'));
+  t.after(() => rmSync(directory, { recursive: true, force: true }));
+  const livePath = join(directory, 'inventory-shopping.sqlite');
+  const snapshotPath = join(directory, 'inventory-shopping.snapshot.sqlite');
+  const encryptedPath = join(directory, 'inventory-shopping.snapshot.sqlite.enc');
+  const nextEncryptedPath = `${encryptedPath}.next`;
+  const restoredPath = join(directory, 'inventory-shopping.restored.sqlite');
+  const keyPath = join(directory, 'inventory-shopping.key');
+  const nextKeyPath = `${keyPath}.next`;
+
+  const writeSynced = (path: string, bytes: Buffer, mode: number): void => {
+    const fd = openSync(path, 'wx', mode);
+    try {
+      writeFileSync(fd, bytes);
+      fsyncSync(fd);
+    } finally {
+      closeSync(fd);
+    }
+  };
+  const encrypt = (key: Buffer, plaintext: Buffer): Buffer => {
+    const iv = randomBytes(12);
+    const cipher = createCipheriv('aes-256-gcm', key, iv);
+    const ciphertext = Buffer.concat([cipher.update(plaintext), cipher.final()]);
+    return Buffer.concat([iv, cipher.getAuthTag(), ciphertext]);
+  };
+  const decrypt = (key: Buffer, stored: Buffer): Buffer => {
+    const decipher = createDecipheriv('aes-256-gcm', key, stored.subarray(0, 12));
+    decipher.setAuthTag(stored.subarray(12, 28));
+    return Buffer.concat([decipher.update(stored.subarray(28)), decipher.final()]);
+  };
+  // Fixture rotation, split at its crash points: stage both `.next`
+  // files (verifying under the old key first), then commit by renaming
+  // the ciphertext, then promote the staged key.
+  const stageRotation = (oldKey: Buffer, newKey: Buffer): void => {
+    const plaintext = decrypt(oldKey, readFileSync(encryptedPath));
+    writeSynced(nextEncryptedPath, encrypt(newKey, plaintext), 0o600);
+    writeSynced(nextKeyPath, newKey, 0o600);
+  };
+  // Fixture recovery: verify-then-touch, never guess which side of the
+  // commit point the crash happened on.
+  const recover = (): 'clean' | 'rolled-back' | 'completed' => {
+    const stored = readFileSync(encryptedPath);
+    try {
+      decrypt(readFileSync(keyPath), stored);
+    } catch (currentError) {
+      if (!existsSync(nextKeyPath)) {
+        throw currentError;
+      }
+      // Throws if the staged key also fails: nothing has been touched.
+      decrypt(readFileSync(nextKeyPath), stored);
+      renameSync(nextKeyPath, keyPath);
+      if (existsSync(nextEncryptedPath)) {
+        unlinkSync(nextEncryptedPath);
+      }
+      return 'completed';
+    }
+    let discarded = false;
+    for (const stagedPath of [nextEncryptedPath, nextKeyPath]) {
+      if (existsSync(stagedPath)) {
+        unlinkSync(stagedPath);
+        discarded = true;
+      }
+    }
+    return discarded ? 'rolled-back' : 'clean';
+  };
+
+  let counter = 0;
+  const dependencies = (repository: SqliteInventoryShoppingRepository) => ({
+    repository,
+    clock: { now: () => 1_000 },
+    idGenerator: () => `crash-recovery-item-${++counter}`,
+  });
+
+  const liveRepository = new SqliteInventoryShoppingRepository(livePath);
+  try {
+    const liveService = createInventoryShoppingService(dependencies(liveRepository));
+    liveService.createManualShoppingItem({
+      householdId: 'home-a', name: 'Laundry detergent', unit: 'bottles', quantity: 1,
+    });
+    const atSnapshot = liveService.getWorkspace({ householdId: 'home-a' });
+
+    const snapshotter = new DatabaseSync(livePath);
+    try {
+      snapshotter.exec(`VACUUM INTO '${snapshotPath.replaceAll("'", "''")}'`);
+    } finally {
+      snapshotter.close();
+    }
+    const plaintext = readFileSync(snapshotPath);
+
+    const oldKey = randomBytes(32);
+    writeSynced(keyPath, oldKey, 0o600);
+    writeSynced(encryptedPath, encrypt(oldKey, plaintext), 0o600);
+    const originalCiphertext = readFileSync(encryptedPath);
+
+    // No interruption: recovery is a no-op verification.
+    assert.equal(recover(), 'clean');
+    assert.deepEqual(readFileSync(encryptedPath), originalCiphertext);
+    assert.deepEqual(readFileSync(keyPath), oldKey);
+
+    // Crash before the commit point (both `.next` files staged, no
+    // rename yet): the current pair still decrypts, so recovery rolls
+    // back by discarding the staged files and the old pair survives
+    // byte-for-byte.
+    stageRotation(oldKey, randomBytes(32));
+    assert.equal(statSync(nextKeyPath).mode & 0o777, 0o600);
+    assert.equal(recover(), 'rolled-back');
+    assert.equal(existsSync(nextEncryptedPath), false);
+    assert.equal(existsSync(nextKeyPath), false);
+    assert.deepEqual(readFileSync(encryptedPath), originalCiphertext);
+    assert.deepEqual(readFileSync(keyPath), oldKey);
+    assert.deepEqual(decrypt(oldKey, readFileSync(encryptedPath)), plaintext);
+
+    // Crash after the commit point (ciphertext renamed, key not yet
+    // promoted): the pair on disk is genuinely mismatched, and
+    // recovery completes the rotation by promoting the staged key.
+    const newKey = randomBytes(32);
+    stageRotation(oldKey, newKey);
+    renameSync(nextEncryptedPath, encryptedPath);
+    assert.throws(() => decrypt(readFileSync(keyPath), readFileSync(encryptedPath)));
+    assert.equal(recover(), 'completed');
+    assert.equal(existsSync(nextKeyPath), false);
+    assert.equal(statSync(keyPath).mode & 0o777, 0o600);
+    assert.deepEqual(readFileSync(keyPath), newKey);
+    assert.throws(() => decrypt(oldKey, readFileSync(encryptedPath)));
+    const decrypted = decrypt(newKey, readFileSync(encryptedPath));
+    assert.deepEqual(decrypted, plaintext);
+    writeFileSync(restoredPath, decrypted);
+    const integrity = new DatabaseSync(restoredPath, { readOnly: true });
+    try {
+      const row = integrity.prepare('PRAGMA integrity_check').get() as {
+        integrity_check: string;
+      };
+      assert.equal(row.integrity_check, 'ok');
+    } finally {
+      integrity.close();
+    }
+    const restoredRepository = new SqliteInventoryShoppingRepository(restoredPath);
+    try {
+      const restoredService = createInventoryShoppingService(dependencies(restoredRepository));
+      assert.deepEqual(restoredService.getWorkspace({ householdId: 'home-a' }), atSnapshot);
+    } finally {
+      restoredRepository.close();
+    }
+
+    // Unrecoverable state (committed ciphertext tampered after the
+    // crash, so neither the current nor the staged key decrypts):
+    // recovery fails closed and leaves ciphertext, key, and staged
+    // key byte-for-byte intact instead of discarding evidence.
+    stageRotation(newKey, randomBytes(32));
+    renameSync(nextEncryptedPath, encryptedPath);
+    const tampered = readFileSync(encryptedPath);
+    tampered.writeUInt8(tampered.readUInt8(tampered.length - 1) ^ 0xff, tampered.length - 1);
+    writeFileSync(encryptedPath, tampered);
+    const keyBefore = readFileSync(keyPath);
+    const stagedKeyBefore = readFileSync(nextKeyPath);
+    assert.throws(() => recover());
+    assert.deepEqual(readFileSync(encryptedPath), tampered);
+    assert.deepEqual(readFileSync(keyPath), keyBefore);
+    assert.deepEqual(readFileSync(nextKeyPath), stagedKeyBefore);
+
+    // Staging, crashing, and recovering never touched the live store.
+    assert.deepEqual(liveService.getWorkspace({ householdId: 'home-a' }), atSnapshot);
+  } finally {
+    liveRepository.close();
+  }
+});
