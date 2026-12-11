@@ -2,7 +2,7 @@
 
 This note records what `packages/inventory-shopping` already guarantees, what
 is still demo-only, and what must change before it is treated as a formal
-product surface. It describes the code as of Phase 5 (2026-12-10); when a
+product surface. It describes the code as of Phase 6 (2026-12-11); when a
 boundary below changes, update this note and
 `packages/inventory-shopping/test/product-boundary.test.ts` in the same change.
 
@@ -53,9 +53,13 @@ not delete either implementation.
 - **No CSRF token.** Write protection relies on the cross-site/origin checks
   above, which assume a same-origin browser form and plain `http`.
 - **Local file durability only.** Data lives in a git-ignored `.runtime/`
-  SQLite file with JSON payloads. There is no backup, restore, export,
+  SQLite file with JSON payloads. There is no automated backup, export,
   encryption, WAL/busy-timeout tuning, or multi-process story; deleting the
-  file deletes the data.
+  file deletes the data. The one verified recovery path is manual: stop the
+  server (close the store), copy the SQLite file as a backup, and copy it
+  back to restore — pinned by the backup/restore drill in
+  `test/product-boundary.test.ts`. Copying the file while the server is
+  running is not verified.
 - **Minimal configuration.** The standalone CLI accepts only `--port`; the
   database path and household are fixed defaults unless a host program
   embeds the surface with options.
@@ -74,8 +78,9 @@ Before calling this a formal product, in dependency order:
    record for writes.
 3. Put the surface behind TLS with a real CSRF defence before binding
    anything other than loopback.
-4. Define durability: backup/restore drill, export format, and schema
-   migration policy beyond the current v1→v2 step.
+4. Define durability beyond the verified manual file-copy backup/restore
+   drill above: automated backup, export format, and schema migration
+   policy beyond the current v1→v2 step.
 5. Fill lifecycle gaps the product needs (delete/undo, pagination) with
    tests at the service layer first.
 
