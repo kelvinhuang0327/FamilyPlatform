@@ -1,6 +1,9 @@
 import assert from 'node:assert/strict';
 import { createCipheriv, createDecipheriv, randomBytes, scryptSync } from 'node:crypto';
-import { copyFileSync, existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import {
+  chmodSync, closeSync, copyFileSync, existsSync, fsyncSync, linkSync, mkdtempSync,
+  openSync, readdirSync, readFileSync, rmSync, statSync, unlinkSync, writeFileSync,
+} from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
@@ -926,5 +929,163 @@ test('backup-scheduler primitive: due-time decision coalesces missed intervals, 
     assert.equal(cancelledFired, 0);
   } finally {
     t.mock.timers.reset();
+  }
+});
+
+test('key-storage primitive: a 0600 key file is created atomically without overwrite, loose permissions and truncated keys fail closed, and a reloaded key restores an encrypted snapshot', (t) => {
+  // Promotion checklist item 4 (durability), next minimal slice after the
+  // backup-scheduler drill: the scrypt/envelope drills derive a key from
+  // a passphrase, but an automated backup cannot prompt for one, so a
+  // product would need somewhere to keep a data key between runs. This
+  // pins only that key-storage primitive, as a test fixture: a random
+  // 32-byte key is written to a same-directory temp file with mode 0600,
+  // fsynced, and hard-linked into place so creation is atomic and never
+  // overwrites an existing key; loading refuses group/world-accessible
+  // permissions and any length other than 32 bytes (fail closed, never
+  // pad or truncate silently); and a key reloaded from disk (the
+  // restart path) decrypts a snapshot encrypted before the reload,
+  // while a different key file fails authentication. The app itself
+  // still stores plaintext and has no key file, keychain/OS-store
+  // integration, rotation, or recovery story; the raw-key file layout
+  // and POSIX mode check here are fixtures, not product policy (a
+  // Windows ACL story is explicitly not covered). If real key storage
+  // lands, update the runbook in the same change.
+  const directory = mkdtempSync(join(tmpdir(), 'inventory-shopping-boundary-'));
+  t.after(() => rmSync(directory, { recursive: true, force: true }));
+  const livePath = join(directory, 'inventory-shopping.sqlite');
+  const snapshotPath = join(directory, 'inventory-shopping.snapshot.sqlite');
+  const encryptedPath = join(directory, 'inventory-shopping.snapshot.sqlite.enc');
+  const restoredPath = join(directory, 'inventory-shopping.restored.sqlite');
+  const keyPath = join(directory, 'inventory-shopping.key');
+
+  // Fixture key-file writer/reader only; a product must choose and
+  // version its own storage (keychain, passphrase wrap, or this shape).
+  const createKeyFile = (path: string, key: Buffer): void => {
+    const tempPath = `${path}.tmp-${process.pid}`;
+    const fd = openSync(tempPath, 'wx', 0o600);
+    try {
+      writeFileSync(fd, key);
+      fsyncSync(fd);
+    } finally {
+      closeSync(fd);
+    }
+    try {
+      // link(2) fails if the destination exists, so an existing key is
+      // never silently replaced; the temp name is then dropped.
+      linkSync(tempPath, path);
+    } finally {
+      unlinkSync(tempPath);
+    }
+  };
+  const loadKeyFile = (path: string): Buffer => {
+    const mode = statSync(path).mode & 0o777;
+    if ((mode & 0o077) !== 0) {
+      throw new Error(`key file permissions too open: ${mode.toString(8)}`);
+    }
+    const key = readFileSync(path);
+    if (key.length !== 32) {
+      throw new Error(`key file must hold exactly 32 bytes, got ${key.length}`);
+    }
+    return key;
+  };
+
+  let counter = 0;
+  const dependencies = (repository: SqliteInventoryShoppingRepository) => ({
+    repository,
+    clock: { now: () => 1_000 },
+    idGenerator: () => `keystore-item-${++counter}`,
+  });
+
+  const liveRepository = new SqliteInventoryShoppingRepository(livePath);
+  try {
+    const liveService = createInventoryShoppingService(dependencies(liveRepository));
+    liveService.createManualShoppingItem({
+      householdId: 'home-a', name: 'Dish soap', unit: 'bottles', quantity: 1,
+    });
+    const atSnapshot = liveService.getWorkspace({ householdId: 'home-a' });
+
+    const snapshotter = new DatabaseSync(livePath);
+    try {
+      snapshotter.exec(`VACUUM INTO '${snapshotPath.replaceAll("'", "''")}'`);
+    } finally {
+      snapshotter.close();
+    }
+    const plaintext = readFileSync(snapshotPath);
+
+    // Create: owner-only mode, exact bytes round-trip, no temp left.
+    const key = randomBytes(32);
+    createKeyFile(keyPath, key);
+    assert.equal(statSync(keyPath).mode & 0o777, 0o600);
+    assert.deepEqual(loadKeyFile(keyPath), key);
+    assert.equal(readdirSync(directory).some((name) => name.includes('.tmp-')), false);
+
+    // No overwrite: a second create fails and the original key survives
+    // byte-for-byte, so a stray re-init cannot orphan old backups.
+    assert.throws(() => createKeyFile(keyPath, randomBytes(32)));
+    assert.deepEqual(loadKeyFile(keyPath), key);
+
+    // Fail closed on loose permissions, then recover once tightened.
+    chmodSync(keyPath, 0o644);
+    assert.throws(() => loadKeyFile(keyPath), /permissions too open: 644/);
+    chmodSync(keyPath, 0o600);
+    assert.deepEqual(loadKeyFile(keyPath), key);
+
+    // Fail closed on truncated/oversized key material instead of
+    // deriving a weaker or shifted key from it.
+    const truncatedPath = join(directory, 'truncated.key');
+    writeFileSync(truncatedPath, key.subarray(0, 16), { mode: 0o600 });
+    assert.throws(() => loadKeyFile(truncatedPath), /exactly 32 bytes, got 16/);
+    const oversizedPath = join(directory, 'oversized.key');
+    writeFileSync(oversizedPath, Buffer.concat([key, key]), { mode: 0o600 });
+    assert.throws(() => loadKeyFile(oversizedPath), /exactly 32 bytes, got 64/);
+
+    // Encrypt with the in-memory key; the stored ciphertext carries
+    // neither the key bytes nor stored names.
+    const iv = randomBytes(12);
+    const cipher = createCipheriv('aes-256-gcm', key, iv);
+    const ciphertext = Buffer.concat([cipher.update(plaintext), cipher.final()]);
+    writeFileSync(encryptedPath, Buffer.concat([iv, cipher.getAuthTag(), ciphertext]));
+    const stored = readFileSync(encryptedPath);
+    assert.equal(stored.includes(key), false);
+    assert.equal(stored.includes('Dish soap'), false);
+
+    const decryptWith = (candidate: Buffer): Buffer => {
+      const decipher = createDecipheriv('aes-256-gcm', candidate, stored.subarray(0, 12));
+      decipher.setAuthTag(stored.subarray(12, 28));
+      return Buffer.concat([decipher.update(stored.subarray(28)), decipher.final()]);
+    };
+
+    // A different (well-formed) key file fails authentication.
+    const otherKeyPath = join(directory, 'other.key');
+    createKeyFile(otherKeyPath, randomBytes(32));
+    assert.throws(() => decryptWith(loadKeyFile(otherKeyPath)));
+
+    // Restart path: the key reloaded from disk decrypts the snapshot,
+    // and the restored database is integrity-clean and readable.
+    const decrypted = decryptWith(loadKeyFile(keyPath));
+    assert.deepEqual(decrypted, plaintext);
+    writeFileSync(restoredPath, decrypted);
+    const integrity = new DatabaseSync(restoredPath, { readOnly: true });
+    try {
+      const row = integrity.prepare('PRAGMA integrity_check').get() as {
+        integrity_check: string;
+      };
+      assert.equal(row.integrity_check, 'ok');
+    } finally {
+      integrity.close();
+    }
+    const restoredRepository = new SqliteInventoryShoppingRepository(restoredPath);
+    try {
+      const restoredService = createInventoryShoppingService(dependencies(restoredRepository));
+      assert.deepEqual(restoredService.getWorkspace({ householdId: 'home-a' }), atSnapshot);
+    } finally {
+      restoredRepository.close();
+    }
+
+    // Storing/loading a key and encrypting a snapshot did not touch
+    // the live store.
+    assert.deepEqual(liveService.getWorkspace({ householdId: 'home-a' }), atSnapshot);
+  } finally {
+    liveRepository.close();
   }
 });
