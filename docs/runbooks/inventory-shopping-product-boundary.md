@@ -2,7 +2,7 @@
 
 This note records what `packages/inventory-shopping` already guarantees, what
 is still demo-only, and what must change before it is treated as a formal
-product surface. It describes the code as of Phase 10 (2026-12-11); when a
+product surface. It describes the code as of Phase 11 (2026-12-11); when a
 boundary below changes, update this note and
 `packages/inventory-shopping/test/product-boundary.test.ts` in the same change.
 
@@ -80,7 +80,14 @@ not delete either implementation.
   stored names, tampered bytes fail authentication, and decryption
   restores an integrity-clean database. That is a test-fixture drill
   only — the app still stores plaintext, has no key management, and
-  defines no encrypted file format.
+  defines no encrypted file format. The same test file also pins the
+  key-management primitive that would replace that drill's raw random
+  key: Node stdlib scrypt derives the AES-256 key from a passphrase plus
+  a random per-file salt stored with the envelope, the correct
+  passphrase restores an integrity-clean database, and a wrong
+  passphrase fails authentication. That is still a test-fixture drill
+  only — there is no passphrase prompt, key storage/rotation, or
+  recovery story, and no encrypted file format is defined.
 - **Minimal configuration.** The standalone CLI accepts only `--port`; the
   database path and household are fixed defaults unless a host program
   embeds the surface with options.
@@ -102,7 +109,8 @@ Before calling this a formal product, in dependency order:
 4. Define durability beyond the verified manual file-copy backup/restore
    drill, the pinned `VACUUM INTO` online-snapshot primitive, the pinned
    retention drill, the pinned plaintext-JSON payload status, and the
-   pinned AES-256-GCM encrypted-snapshot primitive above: automated
+   pinned AES-256-GCM encrypted-snapshot primitive, and the pinned
+   scrypt passphrase-derivation primitive above: automated
    backup scheduling/retention policy/off-site copy, a defined export
    format (and whether it must be encrypted), encryption at rest with
    key management, and schema migration policy beyond the current

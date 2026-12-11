@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { createCipheriv, createDecipheriv, randomBytes } from 'node:crypto';
+import { createCipheriv, createDecipheriv, randomBytes, scryptSync } from 'node:crypto';
 import { copyFileSync, existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -444,6 +444,110 @@ test('encrypted-snapshot primitive: AES-256-GCM encrypts a snapshot and tamperin
     }
 
     // Encrypting a snapshot did not touch the live store.
+    assert.deepEqual(liveService.getWorkspace({ householdId: 'home-a' }), atSnapshot);
+  } finally {
+    liveRepository.close();
+  }
+});
+
+test('key-management primitive: scrypt passphrase derivation unlocks an encrypted snapshot, wrong passphrase fails', (t) => {
+  // Promotion checklist item 4 (durability), next minimal slice after the
+  // AES-256-GCM encrypted-snapshot primitive: that drill used a raw random
+  // key, which a product cannot ask a user to store. This pins only the
+  // key-management primitive an encrypted backup/export would need next:
+  // Node stdlib scrypt derives the 32-byte AES key from a passphrase plus
+  // a random per-file salt, so the correct passphrase decrypts the
+  // snapshot and a wrong one fails GCM authentication. The app still
+  // stores plaintext, has no passphrase prompt, key storage/rotation, or
+  // recovery story, and defines no encrypted file format; the salt|iv|tag|
+  // ciphertext layout and scrypt parameters here are test fixtures, not
+  // product policy. If real key management lands, update the runbook in
+  // the same change.
+  const directory = mkdtempSync(join(tmpdir(), 'inventory-shopping-boundary-'));
+  t.after(() => rmSync(directory, { recursive: true, force: true }));
+  const livePath = join(directory, 'inventory-shopping.sqlite');
+  const snapshotPath = join(directory, 'inventory-shopping.snapshot.sqlite');
+  const encryptedPath = join(directory, 'inventory-shopping.snapshot.sqlite.enc');
+  const restoredPath = join(directory, 'inventory-shopping.restored.sqlite');
+
+  let counter = 0;
+  const dependencies = (repository: SqliteInventoryShoppingRepository) => ({
+    repository,
+    clock: { now: () => 1_000 },
+    idGenerator: () => `keymgmt-item-${++counter}`,
+  });
+
+  const liveRepository = new SqliteInventoryShoppingRepository(livePath);
+  try {
+    const liveService = createInventoryShoppingService(dependencies(liveRepository));
+    liveService.createManualShoppingItem({
+      householdId: 'home-a', name: 'Dish soap', unit: 'bottles', quantity: 1,
+    });
+    const atSnapshot = liveService.getWorkspace({ householdId: 'home-a' });
+
+    const snapshotter = new DatabaseSync(livePath);
+    try {
+      snapshotter.exec(`VACUUM INTO '${snapshotPath.replaceAll("'", "''")}'`);
+    } finally {
+      snapshotter.close();
+    }
+    const plaintext = readFileSync(snapshotPath);
+
+    // Fixture parameters only; a product must choose and version its own.
+    const deriveKey = (passphrase: string, salt: Buffer): Buffer =>
+      scryptSync(passphrase, salt, 32, { N: 16384, r: 8, p: 1 });
+    const passphrase = 'correct horse battery staple (test fixture)';
+    const salt = randomBytes(16);
+    const iv = randomBytes(12);
+    const cipher = createCipheriv('aes-256-gcm', deriveKey(passphrase, salt), iv);
+    const ciphertext = Buffer.concat([cipher.update(plaintext), cipher.final()]);
+    // Only salt/iv/tag travel with the ciphertext; neither the passphrase
+    // nor the derived key is written anywhere.
+    const envelope = Buffer.concat([salt, iv, cipher.getAuthTag(), ciphertext]);
+    writeFileSync(encryptedPath, envelope);
+    const stored = readFileSync(encryptedPath);
+    assert.equal(stored.includes(passphrase), false);
+    assert.equal(stored.includes('Dish soap'), false);
+
+    const decryptWith = (candidate: string): Buffer => {
+      const decipher = createDecipheriv(
+        'aes-256-gcm',
+        deriveKey(candidate, stored.subarray(0, 16)),
+        stored.subarray(16, 28),
+      );
+      decipher.setAuthTag(stored.subarray(28, 44));
+      return Buffer.concat([decipher.update(stored.subarray(44)), decipher.final()]);
+    };
+
+    // A wrong passphrase derives a different key and fails authentication
+    // instead of yielding garbled plaintext.
+    assert.throws(() => decryptWith('wrong passphrase (test fixture)'));
+
+    // Same passphrase with a different salt also derives a different key,
+    // so salts must be per-file and stored with the envelope.
+    assert.notDeepEqual(deriveKey(passphrase, randomBytes(16)), deriveKey(passphrase, salt));
+
+    const decrypted = decryptWith(passphrase);
+    assert.deepEqual(decrypted, plaintext);
+    writeFileSync(restoredPath, decrypted);
+    const integrity = new DatabaseSync(restoredPath, { readOnly: true });
+    try {
+      const row = integrity.prepare('PRAGMA integrity_check').get() as {
+        integrity_check: string;
+      };
+      assert.equal(row.integrity_check, 'ok');
+    } finally {
+      integrity.close();
+    }
+    const restoredRepository = new SqliteInventoryShoppingRepository(restoredPath);
+    try {
+      const restoredService = createInventoryShoppingService(dependencies(restoredRepository));
+      assert.deepEqual(restoredService.getWorkspace({ householdId: 'home-a' }), atSnapshot);
+    } finally {
+      restoredRepository.close();
+    }
+
+    // Deriving keys and encrypting a snapshot did not touch the live store.
     assert.deepEqual(liveService.getWorkspace({ householdId: 'home-a' }), atSnapshot);
   } finally {
     liveRepository.close();
