@@ -4,7 +4,7 @@ import { DatabaseSync } from 'node:sqlite';
 import type { PantryInventoryItem, ShoppingListItem } from '@family-platform/domain';
 import { InventoryShoppingError } from './errors.js';
 
-const SCHEMA_VERSION = 2;
+export const SCHEMA_VERSION = 2;
 const OPERATION_FAILURE = 'The inventory and shopping list store could not complete the operation.';
 const INCOMPATIBLE_SCHEMA = 'The inventory and shopping list store has an incompatible schema.';
 const MALFORMED_RECORD = 'Stored inventory or shopping list data is malformed.';
