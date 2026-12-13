@@ -37,5 +37,9 @@ jobs:
         run: npm run typecheck
       - name: Test
         run: npm test
+      - name: Tests must not change the working tree
+        run: |
+          git status --porcelain
+          test -z "$(git status --porcelain)"
       - name: Build
         run: npm run build
