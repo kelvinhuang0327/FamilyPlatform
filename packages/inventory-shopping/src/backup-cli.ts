@@ -4,7 +4,8 @@ import { backupInventoryShoppingStore, DEFAULT_BACKUP_KEEP, restoreInventoryShop
 const RUNTIME = fileURLToPath(new URL('../../../.runtime/inventory-shopping/', import.meta.url));
 const USAGE = [
   'Usage:',
-  '  backup [--db <store.sqlite>] [--dir <backups>] [--keep <n>]',
+  '  backup [--db <store.sqlite>] [--dir <backups>] [--keep <n>] [--mirror <dir>]',
+  '    --mirror defaults to $INVENTORY_SHOPPING_BACKUP_MIRROR when set.',
   '  restore <snapshot.sqlite> <new-store.sqlite>',
 ].join('\n');
 
@@ -21,9 +22,10 @@ try {
     const result = backupInventoryShoppingStore(
       option(args, '--db') ?? `${RUNTIME}inventory-shopping.sqlite`,
       option(args, '--dir') ?? `${RUNTIME}backups`,
-      { keep },
+      { keep, mirrorDirectory: option(args, '--mirror') ?? (process.env.INVENTORY_SHOPPING_BACKUP_MIRROR || undefined) },
     );
     console.log(`Snapshot: ${result.snapshotPath}`);
+    if (result.mirrorSnapshotPath !== undefined) console.log(`Mirror: ${result.mirrorSnapshotPath}`);
     for (const removed of result.removedSnapshots) console.log(`Removed: ${removed}`);
   } else if (command === 'restore' && args.length === 2) {
     restoreInventoryShoppingSnapshot(args[0]!, args[1]!);

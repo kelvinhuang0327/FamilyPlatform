@@ -1,5 +1,5 @@
 import { constants, copyFileSync, existsSync, mkdirSync, readdirSync, renameSync, rmSync } from 'node:fs';
-import { dirname, join } from 'node:path';
+import { basename, dirname, join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { InventoryShoppingRepositoryError, SCHEMA_VERSION, SqliteInventoryShoppingRepository } from './repository.js';
 
@@ -10,11 +10,17 @@ export interface InventoryShoppingBackupOptions {
   /** How many snapshots to keep in the backup directory, newest first. */
   readonly keep?: number;
   readonly now?: () => Date;
+  /**
+   * A second directory (an external disk, or a folder that a cloud drive
+   * syncs) that also receives the verified snapshot, with the same retention.
+   */
+  readonly mirrorDirectory?: string | undefined;
 }
 
 export interface InventoryShoppingBackupResult {
   readonly snapshotPath: string;
   readonly removedSnapshots: readonly string[];
+  readonly mirrorSnapshotPath?: string;
 }
 
 const fail = (message: string): InventoryShoppingRepositoryError => new InventoryShoppingRepositoryError(message);
@@ -76,11 +82,33 @@ export const backupInventoryShoppingStore = (
     throw error;
   }
   renameSync(partialPath, snapshotPath);
+  const removedSnapshots = pruneSnapshots(backupDirectory, keep);
 
-  const snapshots = readdirSync(backupDirectory).filter(name => SNAPSHOT_PATTERN.test(name)).sort().reverse();
-  const removedSnapshots = snapshots.slice(keep).map(name => join(backupDirectory, name));
-  for (const stale of removedSnapshots) rmSync(stale, { force: true });
-  return { snapshotPath, removedSnapshots };
+  if (options.mirrorDirectory === undefined) return { snapshotPath, removedSnapshots };
+  const mirrorSnapshotPath = copyVerifiedSnapshot(snapshotPath, options.mirrorDirectory);
+  return { snapshotPath, removedSnapshots: [...removedSnapshots, ...pruneSnapshots(options.mirrorDirectory, keep)], mirrorSnapshotPath };
+};
+
+const pruneSnapshots = (directory: string, keep: number): string[] => {
+  const snapshots = readdirSync(directory).filter(name => SNAPSHOT_PATTERN.test(name)).sort().reverse();
+  const stale = snapshots.slice(keep).map(name => join(directory, name));
+  for (const path of stale) rmSync(path, { force: true });
+  return stale;
+};
+
+const copyVerifiedSnapshot = (snapshotPath: string, mirrorDirectory: string): string => {
+  const target = join(mirrorDirectory, basename(snapshotPath));
+  const partial = `${target}.partial`;
+  try {
+    mkdirSync(mirrorDirectory, { recursive: true });
+    copyFileSync(snapshotPath, partial, constants.COPYFILE_EXCL);
+    verifyInventoryShoppingSnapshot(partial);
+    renameSync(partial, target);
+  } catch {
+    try { rmSync(partial, { force: true }); } catch { /* the mirror may not be a directory at all */ }
+    throw fail(`The local snapshot was saved, but copying it to the mirror directory failed: ${snapshotPath}`);
+  }
+  return target;
 };
 
 /** Restores a verified snapshot to a new store path; never overwrites. */
