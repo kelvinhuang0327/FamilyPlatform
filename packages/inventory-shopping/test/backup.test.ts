@@ -69,6 +69,28 @@ test('retention keeps the newest snapshots and ignores unrelated files', (t) => 
   ]);
 });
 
+test('a mirror directory gets the same verified snapshot and the same retention', (t) => {
+  const directory = workspace(t);
+  const livePath = join(directory, 'live.sqlite');
+  seed(livePath).repository.close();
+  const mirror = join(directory, 'synced', 'family-backups');
+  const results = ['01', '02', '03'].map(day => backupInventoryShoppingStore(
+    livePath, join(directory, 'backups'), { keep: 2, mirrorDirectory: mirror, ...at(`2026-12-${day}T00:00:00.000Z`) },
+  ));
+  assert.equal(results[2]!.mirrorSnapshotPath, join(mirror, 'inventory-shopping-20261203T000000000Z.sqlite'));
+  assert.deepEqual(readdirSync(mirror).sort(), readdirSync(join(directory, 'backups')).sort());
+  assert.equal(results[2]!.removedSnapshots.length, 2);
+  verifyInventoryShoppingSnapshot(results[2]!.mirrorSnapshotPath!);
+
+  // An unwritable mirror keeps the local snapshot and says so.
+  writeFileSync(join(directory, 'not-a-dir'), '');
+  assert.throws(
+    () => backupInventoryShoppingStore(livePath, join(directory, 'backups'), { mirrorDirectory: join(directory, 'not-a-dir'), ...at('2026-12-04T00:00:00.000Z') }),
+    /local snapshot was saved/,
+  );
+  assert.ok(existsSync(join(directory, 'backups', 'inventory-shopping-20261204T000000000Z.sqlite')));
+});
+
 test('invalid inputs fail with a public message and leave nothing behind', async (t) => {
   const directory = workspace(t);
   const livePath = join(directory, 'live.sqlite');
@@ -100,4 +122,6 @@ test('CLI backs up and restores', (t) => {
   assert.ok(snapshot !== undefined && existsSync(snapshot));
   run('restore', snapshot, join(directory, 'restored.sqlite'));
   assert.ok(existsSync(join(directory, 'restored.sqlite')));
+  const mirrored = /Mirror: (.+)/.exec(run('backup', '--db', livePath, '--dir', join(directory, 'backups'), '--mirror', join(directory, 'mirror')))?.[1];
+  assert.ok(mirrored !== undefined && existsSync(mirrored));
 });
