@@ -20,6 +20,11 @@ updates:
     schedule:
       interval: weekly
     open-pull-requests-limit: 2
+    # @types/node must match the Node major in .nvmrc (CI runtime); a newer
+    # major types APIs the runtime lacks. Bump it together with .nvmrc.
+    ignore:
+      - dependency-name: "@types/node"
+        update-types: ["version-update:semver-major"]
     groups:
       npm:
         patterns: ["*"]
