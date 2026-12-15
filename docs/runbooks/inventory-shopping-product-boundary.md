@@ -2,7 +2,7 @@
 
 This note records what `packages/inventory-shopping` already guarantees, what
 is still demo-only, and what must change before it is treated as a formal
-product surface. It describes the code as of Phase 19 (2026-12-11); when a
+product surface. It describes the code as of Phase 20 (2026-12-11); when a
 boundary below changes, update this note and
 `packages/inventory-shopping/test/product-boundary.test.ts` in the same change.
 
@@ -64,7 +64,21 @@ not delete either implementation.
   the backup on a schedule, off-site copy, encryption at rest, and
   WAL/multi-process tuning. The older primitive drills (encryption, key
   rotation, scheduler decision) stay in `test/product-boundary.test.ts`
-  as references for that later work.
+  as references for that later work, including the Phase 20
+  retained-key expiry-state/startup-check drill: a `0600` sidecar
+  metadata file (version, `retainedAt`, SHA-256 fingerprint of the
+  retained key, never key material) is staged, renamed into place, and
+  directory-fsynced; at startup a retained key with no metadata is of
+  unknown age and is never disposed, corrupt or unknown-version
+  metadata, loose permissions, and a fingerprint mismatch all fail
+  closed untouched, before the deadline (including under a backwards
+  clock) the key is kept, due but still needed by an inventoried
+  snapshot it stays blocked, and due and unneeded it is disposed
+  before the metadata is removed, so a crash in between leaves orphan
+  metadata the next startup removes idempotently. That is still a
+  test-fixture drill only — the retention duration is a fixture, the
+  app itself stores plaintext, keeps no key or metadata file, and has
+  no rotation, retention, disposal, or startup check.
 - **Minimal configuration.** The standalone CLI accepts only `--port`; the
   database path and household are fixed defaults unless a host program
   embeds the surface with options.

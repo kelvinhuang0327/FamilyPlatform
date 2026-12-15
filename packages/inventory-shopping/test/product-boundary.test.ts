@@ -1,5 +1,7 @@
 import assert from 'node:assert/strict';
-import { createCipheriv, createDecipheriv, randomBytes, scryptSync } from 'node:crypto';
+import {
+  createCipheriv, createDecipheriv, createHash, randomBytes, scryptSync,
+} from 'node:crypto';
 import {
   chmodSync, closeSync, copyFileSync, existsSync, fsyncSync, linkSync, mkdtempSync,
   openSync, readdirSync, readFileSync, renameSync, rmSync, statSync, unlinkSync, writeFileSync,
@@ -2184,6 +2186,373 @@ test('retained-key expiry primitive: a retained previous key is disposed only af
     assert.equal(existsSync(prevKeyPath), false);
 
     // Expiry and disposal never touched the live store.
+    assert.deepEqual(liveService.getWorkspace({ householdId: 'home-a' }), atSnapshot);
+  } finally {
+    liveRepository.close();
+  }
+});
+
+test('retained-key expiry-state primitive: persisted retention metadata drives a startup disposal check, and unknown or corrupt state fails closed', (t) => {
+  // Promotion checklist item 4 (durability), next minimal slice after
+  // the retained-key expiry/disposal drill: that drill's injected
+  // clock assumed the caller knew when the previous key was retained,
+  // but a restart loses that, and guessing the age could dispose a
+  // key a pre-rotation snapshot still needs. This pins only the
+  // persisted expiry-state fixture a startup check would need: a
+  // 0600 sidecar metadata file (version, retainedAt, and a SHA-256
+  // fingerprint of the retained key -- never key material) written
+  // by same-directory rename plus directory fsync. At startup, a
+  // retained key with no metadata is of unknown age and is never
+  // disposed; corrupt metadata, an unknown version, loose
+  // permissions, or a fingerprint that does not match the retained
+  // key all fail closed untouched; before the deadline (including
+  // under a backwards clock) the key is kept; due but still needed
+  // by an inventoried snapshot it stays blocked; due and unneeded
+  // it is disposed (overwrite, fsync, unlink, directory fsync) and
+  // only then is the metadata removed, so a crash in between leaves
+  // orphan metadata the next startup removes idempotently instead
+  // of erroring. The retention duration here is a fixture, not
+  // product policy. The app itself still stores plaintext and has
+  // no key file, rotation, retention, disposal, or startup check;
+  // who runs the check at startup, the real retention duration,
+  // actual power-loss behaviour, directory fsync on Windows, and
+  // whether overwrite erases the key on SSD/copy-on-write/
+  // journaling filesystems or in filesystem snapshots are
+  // explicitly not covered. If real rotation lands, update the
+  // runbook in the same change.
+  const directory = mkdtempSync(join(tmpdir(), 'inventory-shopping-boundary-'));
+  t.after(() => rmSync(directory, { recursive: true, force: true }));
+  const livePath = join(directory, 'inventory-shopping.sqlite');
+  const snapshotPath = join(directory, 'inventory-shopping.snapshot.sqlite');
+  const encryptedPath = join(directory, 'inventory-shopping.snapshot.sqlite.enc');
+  const olderBackupPath = join(directory, 'inventory-shopping.snapshot.older.sqlite.enc');
+  const olderBackupNextPath = `${olderBackupPath}.next`;
+  const restoredPath = join(directory, 'inventory-shopping.restored.sqlite');
+  const keyPath = join(directory, 'inventory-shopping.key');
+  const prevKeyPath = `${keyPath}.prev`;
+  const metaPath = `${prevKeyPath}.meta.json`;
+  const metaNextPath = `${metaPath}.next`;
+
+  const writeSynced = (path: string, bytes: Buffer, mode: number): void => {
+    const fd = openSync(path, 'wx', mode);
+    try {
+      writeFileSync(fd, bytes);
+      fsyncSync(fd);
+    } finally {
+      closeSync(fd);
+    }
+  };
+  const syncDirectory = (): void => {
+    const fd = openSync(directory, 'r');
+    try {
+      fsyncSync(fd);
+    } finally {
+      closeSync(fd);
+    }
+  };
+  const encrypt = (key: Buffer, plaintext: Buffer): Buffer => {
+    const iv = randomBytes(12);
+    const cipher = createCipheriv('aes-256-gcm', key, iv);
+    const ciphertext = Buffer.concat([cipher.update(plaintext), cipher.final()]);
+    return Buffer.concat([iv, cipher.getAuthTag(), ciphertext]);
+  };
+  const decrypt = (key: Buffer, stored: Buffer): Buffer => {
+    const decipher = createDecipheriv('aes-256-gcm', key, stored.subarray(0, 12));
+    decipher.setAuthTag(stored.subarray(12, 28));
+    return Buffer.concat([decipher.update(stored.subarray(28)), decipher.final()]);
+  };
+  const fingerprint = (key: Buffer): string => createHash('sha256').update(key).digest('hex');
+
+  // Fixture expiry-state write: staged, fsynced, renamed into place,
+  // directory fsynced. The fingerprint binds the metadata to one
+  // specific retained key without storing key material.
+  const writeMetadata = (retainedKey: Buffer, retainedAt: number): void => {
+    const metadata = Buffer.from(JSON.stringify({
+      version: 1,
+      retainedAt,
+      fingerprint: fingerprint(retainedKey),
+    }));
+    writeSynced(metaNextPath, metadata, 0o600);
+    renameSync(metaNextPath, metaPath);
+    syncDirectory();
+  };
+  const loadMetadata = (): { retainedAt: number; fingerprint: string } => {
+    if ((statSync(metaPath).mode & 0o077) !== 0) {
+      throw new Error('retained-key metadata permissions are too open');
+    }
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(readFileSync(metaPath, 'utf8'));
+    } catch {
+      throw new Error('retained-key metadata is corrupt');
+    }
+    const candidate = parsed as {
+      version?: unknown; retainedAt?: unknown; fingerprint?: unknown;
+    };
+    if (candidate.version !== 1
+      || typeof candidate.retainedAt !== 'number'
+      || !Number.isFinite(candidate.retainedAt)
+      || candidate.retainedAt < 0
+      || typeof candidate.fingerprint !== 'string'
+      || !/^[0-9a-f]{64}$/.test(candidate.fingerprint)) {
+      throw new Error('retained-key metadata is corrupt or an unknown version');
+    }
+    return { retainedAt: candidate.retainedAt, fingerprint: candidate.fingerprint };
+  };
+
+  // Fixture startup check: verify-then-touch, unknown age never
+  // disposes, metadata is removed only after the key is gone.
+  const startupCheck = (
+    input: { now: number; retentionMs: number; snapshotPaths: string[] },
+    hooks: { onEvent?: (event: string) => void } = {},
+  ): 'absent' | 'unknown-age' | 'kept' | 'blocked-dependent-snapshot'
+    | 'disposed' | 'orphan-metadata-removed' => {
+    const { now, retentionMs, snapshotPaths } = input;
+    if (!Number.isFinite(now) || !Number.isFinite(retentionMs) || retentionMs <= 0) {
+      throw new Error('retained-key startup-check inputs must be finite with a positive retention');
+    }
+    if (!existsSync(prevKeyPath)) {
+      if (!existsSync(metaPath)) {
+        return 'absent';
+      }
+      unlinkSync(metaPath);
+      syncDirectory();
+      return 'orphan-metadata-removed';
+    }
+    const retainedKey = readFileSync(prevKeyPath);
+    if (retainedKey.equals(readFileSync(keyPath))) {
+      throw new Error('retained key file holds the current key; refusing disposal');
+    }
+    if (!existsSync(metaPath)) {
+      return 'unknown-age';
+    }
+    const metadata = loadMetadata();
+    if (metadata.fingerprint !== fingerprint(retainedKey)) {
+      throw new Error('retained-key metadata fingerprint does not match the retained key');
+    }
+    if (now < metadata.retainedAt || now - metadata.retainedAt < retentionMs) {
+      return 'kept';
+    }
+    for (const snapshot of snapshotPaths) {
+      if (!existsSync(snapshot)) {
+        continue;
+      }
+      try {
+        decrypt(retainedKey, readFileSync(snapshot));
+      } catch {
+        continue;
+      }
+      return 'blocked-dependent-snapshot';
+    }
+    const fd = openSync(prevKeyPath, 'r+');
+    try {
+      writeSync(fd, randomBytes(retainedKey.length), 0, retainedKey.length, 0);
+      hooks.onEvent?.('overwrite');
+      fsyncSync(fd);
+      hooks.onEvent?.('file-fsync');
+    } finally {
+      closeSync(fd);
+    }
+    unlinkSync(prevKeyPath);
+    hooks.onEvent?.('key-unlink');
+    syncDirectory();
+    hooks.onEvent?.('directory-fsync');
+    unlinkSync(metaPath);
+    hooks.onEvent?.('metadata-unlink');
+    syncDirectory();
+    hooks.onEvent?.('directory-fsync');
+    return 'disposed';
+  };
+
+  let counter = 0;
+  const dependencies = (repository: SqliteInventoryShoppingRepository) => ({
+    repository,
+    clock: { now: () => 1_000 },
+    idGenerator: () => `retained-key-expiry-state-item-${++counter}`,
+  });
+
+  const liveRepository = new SqliteInventoryShoppingRepository(livePath);
+  try {
+    const liveService = createInventoryShoppingService(dependencies(liveRepository));
+    liveService.createManualShoppingItem({
+      householdId: 'home-a', name: 'Paper towels', unit: 'rolls', quantity: 3,
+    });
+    const atSnapshot = liveService.getWorkspace({ householdId: 'home-a' });
+
+    const snapshotter = new DatabaseSync(livePath);
+    try {
+      snapshotter.exec(`VACUUM INTO '${snapshotPath.replaceAll("'", "''")}'`);
+    } finally {
+      snapshotter.close();
+    }
+    const plaintext = readFileSync(snapshotPath);
+
+    // Post-rotation state from the retention drill: the current
+    // snapshot needs the current key, the older backup still needs
+    // the retained previous key.
+    const retainedKey = randomBytes(32);
+    const currentKey = randomBytes(32);
+    writeSynced(keyPath, currentKey, 0o600);
+    writeSynced(prevKeyPath, retainedKey, 0o600);
+    writeSynced(encryptedPath, encrypt(currentKey, plaintext), 0o600);
+    writeSynced(olderBackupPath, encrypt(retainedKey, plaintext), 0o600);
+    const currentCiphertext = readFileSync(encryptedPath);
+    const snapshots = [encryptedPath, olderBackupPath];
+    const retainedAt = 1_000_000;
+    const retentionMs = 7 * 24 * 60 * 60 * 1_000;
+    const dueAt = retainedAt + retentionMs;
+
+    // No metadata: the retained key's age is unknown after a
+    // restart, so even far past any plausible deadline the startup
+    // check disposes nothing.
+    assert.equal(
+      startupCheck({ now: dueAt + retentionMs, retentionMs, snapshotPaths: snapshots }),
+      'unknown-age',
+    );
+    assert.deepEqual(readFileSync(prevKeyPath), retainedKey);
+    assert.deepEqual(decrypt(retainedKey, readFileSync(olderBackupPath)), plaintext);
+
+    // Persisted metadata is 0600, staged file is gone, and it holds
+    // a fingerprint, never the key itself in hex or base64.
+    writeMetadata(retainedKey, retainedAt);
+    assert.equal(existsSync(metaNextPath), false);
+    assert.equal(statSync(metaPath).mode & 0o777, 0o600);
+    const metadataText = readFileSync(metaPath, 'utf8');
+    assert.equal(metadataText.includes(retainedKey.toString('hex')), false);
+    assert.equal(metadataText.includes(retainedKey.toString('base64')), false);
+    assert.deepEqual(loadMetadata(), { retainedAt, fingerprint: fingerprint(retainedKey) });
+
+    // Before the deadline, and under a backwards clock, the startup
+    // check keeps the retained key and its metadata.
+    assert.equal(
+      startupCheck({ now: retainedAt, retentionMs, snapshotPaths: snapshots }),
+      'kept',
+    );
+    assert.equal(
+      startupCheck({ now: dueAt - 1, retentionMs, snapshotPaths: snapshots }),
+      'kept',
+    );
+    assert.equal(
+      startupCheck({ now: retainedAt - 1, retentionMs, snapshotPaths: snapshots }),
+      'kept',
+    );
+
+    // Corrupt, unknown-version, mismatched, and loosely-permissioned
+    // metadata all fail closed at the deadline, key untouched;
+    // invalid schedule inputs do too.
+    writeFileSync(metaPath, 'not json');
+    assert.throws(
+      () => startupCheck({ now: dueAt, retentionMs, snapshotPaths: snapshots }),
+      /metadata is corrupt/,
+    );
+    writeFileSync(metaPath, JSON.stringify({
+      version: 2, retainedAt, fingerprint: fingerprint(retainedKey),
+    }));
+    assert.throws(
+      () => startupCheck({ now: dueAt, retentionMs, snapshotPaths: snapshots }),
+      /unknown version/,
+    );
+    writeFileSync(metaPath, JSON.stringify({
+      version: 1, retainedAt, fingerprint: fingerprint(randomBytes(32)),
+    }));
+    assert.throws(
+      () => startupCheck({ now: dueAt, retentionMs, snapshotPaths: snapshots }),
+      /fingerprint does not match/,
+    );
+    writeMetadata(retainedKey, retainedAt);
+    chmodSync(metaPath, 0o644);
+    assert.throws(
+      () => startupCheck({ now: dueAt, retentionMs, snapshotPaths: snapshots }),
+      /permissions are too open/,
+    );
+    chmodSync(metaPath, 0o600);
+    assert.throws(
+      () => startupCheck({ now: Number.NaN, retentionMs, snapshotPaths: snapshots }),
+      /positive retention/,
+    );
+    assert.throws(
+      () => startupCheck({ now: dueAt, retentionMs: 0, snapshotPaths: snapshots }),
+      /positive retention/,
+    );
+    assert.deepEqual(readFileSync(prevKeyPath), retainedKey);
+    assert.deepEqual(loadMetadata(), { retainedAt, fingerprint: fingerprint(retainedKey) });
+
+    // Due, but the older backup still depends on the retained key:
+    // blocked, and both key and metadata survive for the next start.
+    assert.equal(
+      startupCheck({ now: dueAt, retentionMs, snapshotPaths: snapshots }),
+      'blocked-dependent-snapshot',
+    );
+    assert.deepEqual(readFileSync(prevKeyPath), retainedKey);
+    assert.equal(existsSync(metaPath), true);
+    assert.deepEqual(decrypt(retainedKey, readFileSync(olderBackupPath)), plaintext);
+
+    // Re-encrypting the dependent backup under the current key
+    // clears the block; the next startup check disposes the key
+    // before removing the metadata, in pinned order, and repeating
+    // the check is an idempotent no-op.
+    writeSynced(
+      olderBackupNextPath,
+      encrypt(currentKey, decrypt(retainedKey, readFileSync(olderBackupPath))),
+      0o600,
+    );
+    renameSync(olderBackupNextPath, olderBackupPath);
+    syncDirectory();
+    const events: string[] = [];
+    assert.equal(
+      startupCheck(
+        { now: dueAt, retentionMs, snapshotPaths: snapshots },
+        { onEvent: (event) => events.push(event) },
+      ),
+      'disposed',
+    );
+    assert.deepEqual(events, [
+      'overwrite', 'file-fsync', 'key-unlink', 'directory-fsync',
+      'metadata-unlink', 'directory-fsync',
+    ]);
+    assert.equal(existsSync(prevKeyPath), false);
+    assert.equal(existsSync(metaPath), false);
+    assert.equal(
+      startupCheck({ now: dueAt, retentionMs, snapshotPaths: snapshots }),
+      'absent',
+    );
+    assert.deepEqual(readFileSync(keyPath), currentKey);
+    assert.deepEqual(readFileSync(encryptedPath), currentCiphertext);
+    assert.deepEqual(decrypt(currentKey, readFileSync(olderBackupPath)), plaintext);
+
+    // A crash between key unlink and metadata unlink leaves orphan
+    // metadata; the next startup removes it instead of erroring,
+    // and the check after that is a plain no-op.
+    writeMetadata(randomBytes(32), retainedAt);
+    assert.equal(
+      startupCheck({ now: dueAt, retentionMs, snapshotPaths: snapshots }),
+      'orphan-metadata-removed',
+    );
+    assert.equal(existsSync(metaPath), false);
+    assert.equal(
+      startupCheck({ now: dueAt, retentionMs, snapshotPaths: snapshots }),
+      'absent',
+    );
+
+    // The restored current snapshot is integrity-clean and matches
+    // the workspace at snapshot time; the live store was untouched.
+    writeFileSync(restoredPath, decrypt(currentKey, readFileSync(encryptedPath)));
+    const integrity = new DatabaseSync(restoredPath, { readOnly: true });
+    try {
+      const row = integrity.prepare('PRAGMA integrity_check').get() as {
+        integrity_check: string;
+      };
+      assert.equal(row.integrity_check, 'ok');
+    } finally {
+      integrity.close();
+    }
+    const restoredRepository = new SqliteInventoryShoppingRepository(restoredPath);
+    try {
+      const restoredService = createInventoryShoppingService(dependencies(restoredRepository));
+      assert.deepEqual(restoredService.getWorkspace({ householdId: 'home-a' }), atSnapshot);
+    } finally {
+      restoredRepository.close();
+    }
     assert.deepEqual(liveService.getWorkspace({ householdId: 'home-a' }), atSnapshot);
   } finally {
     liveRepository.close();
