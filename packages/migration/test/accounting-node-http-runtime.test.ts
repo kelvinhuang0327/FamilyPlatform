@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import * as http from 'node:http';
+import { once } from 'node:events';
 import * as net from 'node:net';
 import { afterEach, describe, it } from 'node:test';
 import {
@@ -7,6 +8,7 @@ import {
 } from '../src/accounting/node-http-runtime.js';
 import {
   connectAndHoldSocket as connectAndHoldSocketUntracked,
+  createHangingTrustedContextResolver,
   createTestRuntimeFixture as createTestRuntimeFixtureUntracked,
   makeRuntimeHttpRequest,
 } from './fixtures/accounting-node-http-runtime.js';
@@ -304,10 +306,16 @@ describe('Accounting Node HTTP Runtime Lifecycle Controller', () => {
     const startRes = await bundle.runtime.start();
     assert.equal(startRes.status, 'started');
 
+    assert.ok(bundle.server !== undefined);
     if (startRes.status === 'started') {
+      const serverConnection = once(bundle.server, 'connection') as Promise<[net.Socket]>;
       const socket = await connectAndHoldSocket(startRes.port);
+      const [serverSocket] = await serverConnection;
+      // A plain listener, not events.once: the half-sent request makes the server socket emit a
+      // parse error on EOF, which the HTTP server handles and events.once would turn into a rejection.
+      const serverSocketClosed = new Promise<void>((resolve) => serverSocket.once('close', () => resolve()));
       socket.destroy();
-      await new Promise((res) => setTimeout(res, 50));
+      await serverSocketClosed;
 
       const stopRes = await bundle.runtime.stop();
       assert.deepEqual(stopRes, { status: 'stopped', forcedSocketCount: 0 });
@@ -315,16 +323,17 @@ describe('Accounting Node HTTP Runtime Lifecycle Controller', () => {
   });
 
   it('24-27. Held socket triggers timeout force destroy, reports exact forced count, leaks no error', async () => {
+    const hanging = createHangingTrustedContextResolver();
     const bundle = createTestRuntimeFixture({
       shutdownTimeoutMs: 50,
-      resolveTrustedContext: () => new Promise(() => {}),
+      resolveTrustedContext: hanging.resolveTrustedContext,
     });
     const startRes = await bundle.runtime.start();
     assert.equal(startRes.status, 'started');
 
     if (startRes.status === 'started') {
       const reqPromise = makeRuntimeHttpRequest(startRes.port).catch(() => undefined);
-      await new Promise((r) => setTimeout(r, 10));
+      await hanging.requestInFlight;
 
       const stopRes = await bundle.runtime.stop();
       assert.deepEqual(stopRes, { status: 'stopped', forcedSocketCount: 1 });
@@ -371,13 +380,15 @@ describe('Accounting Node HTTP Runtime Lifecycle Controller', () => {
   });
 
   it('34-36. Separate runtime instances share no socket state, forced stop is isolated, references cleared', async () => {
+    const hanging1 = createHangingTrustedContextResolver();
+    const hanging2 = createHangingTrustedContextResolver();
     const r1 = createTestRuntimeFixture({
       shutdownTimeoutMs: 50,
-      resolveTrustedContext: () => new Promise(() => {}),
+      resolveTrustedContext: hanging1.resolveTrustedContext,
     });
     const r2 = createTestRuntimeFixture({
       shutdownTimeoutMs: 50,
-      resolveTrustedContext: () => new Promise(() => {}),
+      resolveTrustedContext: hanging2.resolveTrustedContext,
     });
 
     const res1 = await r1.runtime.start();
@@ -389,7 +400,7 @@ describe('Accounting Node HTTP Runtime Lifecycle Controller', () => {
     if (res1.status === 'started' && res2.status === 'started') {
       const p1 = makeRuntimeHttpRequest(res1.port).catch(() => undefined);
       const p2 = makeRuntimeHttpRequest(res2.port).catch(() => undefined);
-      await new Promise((r) => setTimeout(r, 10));
+      await Promise.all([hanging1.requestInFlight, hanging2.requestInFlight]);
 
       const stop1 = await r1.runtime.stop();
       assert.deepEqual(stop1, { status: 'stopped', forcedSocketCount: 1 });
