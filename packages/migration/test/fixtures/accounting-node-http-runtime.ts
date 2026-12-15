@@ -15,6 +15,8 @@ export interface TestRuntimeFixtureBundle {
   readonly fixture: ReturnType<typeof createAccountingRequestFixture>;
   readonly options: CreateAccountingNodeHttpRuntimeOptions;
   readonly runtime: ReturnType<typeof createAccountingNodeHttpRuntime>;
+  /** The server the default factory built, so tests can await its socket events instead of sleeping. */
+  readonly server: http.Server | undefined;
 }
 
 export interface CreateTestRuntimeFixtureOverrides extends Partial<CreateAccountingNodeHttpRuntimeOptions> {
@@ -27,18 +29,20 @@ export function createTestRuntimeFixture(
   overrides: CreateTestRuntimeFixtureOverrides = {},
 ): TestRuntimeFixtureBundle {
   let createServerCalls = 0;
+  let server: http.Server | undefined;
   const fixture = createAccountingRequestFixture();
   const testContext = requestContext('req-runtime-test-123');
 
   const defaultCreateServer = (): http.Server => {
     createServerCalls += 1;
-    return createAccountingNodeHttpServer({
+    server = createAccountingNodeHttpServer({
       resolveTrustedContext: overrides.resolveTrustedContext ?? (() => testContext),
       handleHttpRequest:
         overrides.handleHttpRequest ??
         ((context, req) => handleAccountingHttpRequest(fixture.workflow, context, req)),
       maxBodyBytes: overrides.maxBodyBytes ?? 1024,
     });
+    return server;
   };
 
   const options: CreateAccountingNodeHttpRuntimeOptions = {
@@ -57,6 +61,32 @@ export function createTestRuntimeFixture(
     fixture,
     options,
     runtime,
+    get server() {
+      return server;
+    },
+  };
+}
+
+export interface HangingTrustedContextResolver {
+  readonly resolveTrustedContext: AccountingTrustedContextResolver;
+  /**
+   * Settles once the server has read a whole request and is waiting on the trusted context,
+   * i.e. the connection is accepted and has a request in flight that never completes.
+   */
+  readonly requestInFlight: Promise<void>;
+}
+
+export function createHangingTrustedContextResolver(): HangingTrustedContextResolver {
+  let markInFlight: () => void = () => undefined;
+  const requestInFlight = new Promise<void>((resolve) => {
+    markInFlight = resolve;
+  });
+  return {
+    resolveTrustedContext: () => {
+      markInFlight();
+      return new Promise<never>(() => {});
+    },
+    requestInFlight,
   };
 }
 
