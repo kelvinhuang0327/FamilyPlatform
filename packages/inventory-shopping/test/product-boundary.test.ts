@@ -46,14 +46,21 @@ test('request-supplied household values are ignored; writes belong to the fixed 
     port: 0,
   });
   try {
+    const page = await (await fetch(`${app.baseUrl}/inventory-shopping`)).text();
+    const csrfToken = page.match(/name="csrfToken" value="([^"]+)"/)?.[1];
+    assert.ok(csrfToken, 'expected a CSRF token in the rendered forms');
     const response = await fetch(`${app.baseUrl}/inventory-shopping/items?householdId=home-b`, {
       method: 'POST',
-      headers: { 'content-type': 'application/x-www-form-urlencoded' },
+      headers: {
+        'content-type': 'application/x-www-form-urlencoded',
+        cookie: `inventory_shopping_csrf=${csrfToken}`,
+      },
       body: new URLSearchParams({
         name: 'Rice',
         unit: 'bag',
         quantity: '1',
         householdId: 'home-b',
+        csrfToken,
       }),
       redirect: 'manual',
     });
