@@ -38,7 +38,7 @@ test('default server binds loopback and serves without authentication', async (t
   }
 });
 
-test('request-supplied household values are ignored; writes belong to the fixed household', async () => {
+test('F3: request-supplied household differing from the session is denied, nothing is written', async () => {
   const repository = new SqliteInventoryShoppingRepository(':memory:');
   const app = await startInventoryShoppingServer({
     householdId: 'home-a',
@@ -64,10 +64,11 @@ test('request-supplied household values are ignored; writes belong to the fixed 
       }),
       redirect: 'manual',
     });
-    assert.equal(response.status, 303);
+    assert.equal(response.status, 403);
+    await response.text();
 
     const service = createInventoryShoppingService({ repository });
-    assert.equal(service.getWorkspace({ householdId: 'home-a' }).neededCount, 1);
+    assert.equal(service.getWorkspace({ householdId: 'home-a' }).neededCount, 0);
     assert.equal(service.getWorkspace({ householdId: 'home-b' }).neededCount, 0);
   } finally {
     await app.close();
