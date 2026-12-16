@@ -13,6 +13,8 @@ export interface InventoryShoppingPageInput {
   readonly editItemId?: string;
   readonly notice?: string;
   readonly error?: string;
+  /** Synchronizer token embedded in every POST form (F4 CSRF defence). */
+  readonly csrfToken: string;
 }
 
 const escapeHtml = (value: string): string => value
@@ -24,6 +26,9 @@ const escapeHtml = (value: string): string => value
 
 const renderQueryString = (parameters: Readonly<Record<string, string>>): string =>
   `?${escapeHtml(new URLSearchParams(parameters).toString())}`;
+
+const csrfField = (csrfToken: string): string =>
+  `<input type="hidden" name="csrfToken" value="${escapeHtml(csrfToken)}">`;
 
 const formatQuantity = (value: number): string => String(Number(value.toFixed(3)));
 
@@ -47,10 +52,11 @@ const renderInventoryEditor = (
   query: string,
   status: ShoppingListFilterStatus,
   inventoryQuery: string,
+  csrfToken: string,
 ): string => `
   <details class="editor">
     <summary>Edit inventory</summary>
-    <form method="post" action="/inventory-shopping/inventory/${encodeURIComponent(item.itemId)}${renderQueryString({ q: query, status, inventory_q: inventoryQuery })}" class="compact-form">
+    <form method="post" action="/inventory-shopping/inventory/${encodeURIComponent(item.itemId)}${renderQueryString({ q: query, status, inventory_q: inventoryQuery })}" class="compact-form">${csrfField(csrfToken)}
       <label>Item name<input name="name" maxlength="100" required value="${escapeHtml(item.name)}"></label>
       <label>Unit<input name="unit" maxlength="24" required value="${escapeHtml(item.unit)}"></label>
       <label>On hand<input name="onHand" type="number" min="0" step="any" required value="${formatQuantity(item.onHand)}"></label>
@@ -65,6 +71,7 @@ const renderInventoryItem = (
   query: string,
   status: ShoppingListFilterStatus,
   inventoryQuery: string,
+  csrfToken: string,
 ): string => {
   const low = item.onHand <= item.lowStockAt;
   return `<li class="inventory-card" data-testid="inventory-item" data-inventory-id="${escapeHtml(item.itemId)}">
@@ -74,7 +81,7 @@ const renderInventoryItem = (
     </div>
     <p class="item-meta"><strong data-testid="inventory-on-hand">${formatQuantity(item.onHand)} ${escapeHtml(item.unit)}</strong> on hand · low at ${formatQuantity(item.lowStockAt)} · restock target ${formatQuantity(item.restockTo)}</p>
     ${low ? '<p class="stock-note">This item is on your shopping list.</p>' : ''}
-    ${renderInventoryEditor(item, query, status, inventoryQuery)}
+    ${renderInventoryEditor(item, query, status, inventoryQuery, csrfToken)}
   </li>`;
 };
 
@@ -83,8 +90,9 @@ const renderManualEditor = (
   query: string,
   status: ShoppingListFilterStatus,
   inventoryQuery: string,
+  csrfToken: string,
 ): string => `
-  <form method="post" action="/inventory-shopping/items/${encodeURIComponent(item.itemId)}${renderQueryString({ q: query, status, inventory_q: inventoryQuery })}" class="edit-form" data-testid="shopping-item-edit-form">
+  <form method="post" action="/inventory-shopping/items/${encodeURIComponent(item.itemId)}${renderQueryString({ q: query, status, inventory_q: inventoryQuery })}" class="edit-form" data-testid="shopping-item-edit-form">${csrfField(csrfToken)}
     <label>Item name<input name="name" maxlength="100" required ${item.inventoryItemId === undefined ? '' : 'readonly'} value="${escapeHtml(item.name)}"></label>
     <label>Quantity<input name="quantity" type="number" min="0.001" step="any" required value="${formatQuantity(item.quantity)}"></label>
     <label>Unit<input name="unit" maxlength="24" required ${item.inventoryItemId === undefined ? '' : 'readonly'} value="${escapeHtml(item.unit)}"></label>
@@ -97,6 +105,7 @@ const renderShoppingItem = (
   query: string,
   status: ShoppingListFilterStatus,
   inventoryQuery: string,
+  csrfToken: string,
 ): string => {
   const isEditing = item.itemId === editItemId && item.source === 'manual' && item.status === 'needed';
   const origin = item.source === 'inventory'
@@ -108,18 +117,18 @@ const renderShoppingItem = (
     : `<p class="item-meta">Purchased ${escapeHtml(new Date(item.purchasedAt).toLocaleString())}</p>`;
   const actions = item.status === 'needed'
     ? item.source === 'inventory'
-      ? `<form method="post" action="/inventory-shopping/items/${encodeURIComponent(item.itemId)}/purchase${renderQueryString({ q: query, status, inventory_q: inventoryQuery })}">
+      ? `<form method="post" action="/inventory-shopping/items/${encodeURIComponent(item.itemId)}/purchase${renderQueryString({ q: query, status, inventory_q: inventoryQuery })}">${csrfField(csrfToken)}
           <button type="submit" data-testid="purchase-and-restock">Purchase &amp; restock</button>
         </form>`
       : `<a class="button button-secondary" href="/inventory-shopping${renderQueryString({ q: query, status, inventory_q: inventoryQuery, edit: item.itemId })}" data-testid="edit-shopping-item">Edit</a>
-         <form method="post" action="/inventory-shopping/items/${encodeURIComponent(item.itemId)}/purchase${renderQueryString({ q: query, status, inventory_q: inventoryQuery })}">
+         <form method="post" action="/inventory-shopping/items/${encodeURIComponent(item.itemId)}/purchase${renderQueryString({ q: query, status, inventory_q: inventoryQuery })}">${csrfField(csrfToken)}
            <button type="submit" data-testid="${item.inventoryItemId === undefined ? 'purchase-shopping-item' : 'purchase-and-update-stock'}">${item.inventoryItemId === undefined ? 'Purchase' : 'Purchase &amp; update stock'}</button>
          </form>
-         <form method="post" action="/inventory-shopping/items/${encodeURIComponent(item.itemId)}/remove${renderQueryString({ q: query, status, inventory_q: inventoryQuery })}">
+         <form method="post" action="/inventory-shopping/items/${encodeURIComponent(item.itemId)}/remove${renderQueryString({ q: query, status, inventory_q: inventoryQuery })}">${csrfField(csrfToken)}
            <button class="button-danger" type="submit" data-testid="remove-shopping-item">Remove</button>
          </form>`
     : item.source === 'manual'
-      ? `<form method="post" action="/inventory-shopping/items/${encodeURIComponent(item.itemId)}/remove${renderQueryString({ q: query, status, inventory_q: inventoryQuery })}">
+      ? `<form method="post" action="/inventory-shopping/items/${encodeURIComponent(item.itemId)}/remove${renderQueryString({ q: query, status, inventory_q: inventoryQuery })}">${csrfField(csrfToken)}
            <button class="button-danger" type="submit" data-testid="remove-shopping-item">Remove</button>
          </form>`
       : '';
@@ -132,7 +141,7 @@ const renderShoppingItem = (
       </div>
       <p class="item-meta"><strong>${formatQuantity(item.quantity)} ${escapeHtml(item.unit)}</strong> · ${origin}</p>
       ${purchasedAt}
-      ${isEditing ? renderManualEditor(item, query, status, inventoryQuery) : ''}
+      ${isEditing ? renderManualEditor(item, query, status, inventoryQuery, csrfToken) : ''}
     </div>
     ${isEditing ? '' : `<div class="actions">${actions}</div>`}
   </li>`;
@@ -142,7 +151,8 @@ const renderInventoryForm = (
   query: string,
   status: ShoppingListFilterStatus,
   inventoryQuery: string,
-): string => `<form method="post" action="/inventory-shopping/inventory${renderQueryString({ q: query, status, inventory_q: inventoryQuery })}" class="create-form" data-testid="inventory-create-form">
+  csrfToken: string,
+): string => `<form method="post" action="/inventory-shopping/inventory${renderQueryString({ q: query, status, inventory_q: inventoryQuery })}" class="create-form" data-testid="inventory-create-form">${csrfField(csrfToken)}
   <label>Item name<input name="name" maxlength="100" placeholder="e.g. Oat milk" required></label>
   <label>Unit<input name="unit" maxlength="24" placeholder="cartons" required></label>
   <label>On hand<input name="onHand" type="number" min="0" step="any" value="0" required></label>
@@ -155,7 +165,8 @@ const renderManualItemForm = (
   query: string,
   status: ShoppingListFilterStatus,
   inventoryQuery: string,
-): string => `<form method="post" action="/inventory-shopping/items${renderQueryString({ q: query, status, inventory_q: inventoryQuery })}" class="create-form manual-create-form" data-testid="manual-shopping-item-form">
+  csrfToken: string,
+): string => `<form method="post" action="/inventory-shopping/items${renderQueryString({ q: query, status, inventory_q: inventoryQuery })}" class="create-form manual-create-form" data-testid="manual-shopping-item-form">${csrfField(csrfToken)}
   <label>Item name<input name="name" maxlength="100" placeholder="e.g. Dish soap" required></label>
   <label>Quantity<input name="quantity" type="number" min="0.001" step="any" value="1" required></label>
   <label>Unit<input name="unit" maxlength="24" placeholder="bottles" required></label>
@@ -167,9 +178,10 @@ const renderProductSelectionForm = (
   query: string,
   status: ShoppingListFilterStatus,
   inventoryQuery: string,
+  csrfToken: string,
 ): string => products.length === 0
   ? '<p class="empty-state" data-testid="product-selection-empty">No tracked products are available to add right now.</p>'
-  : `<form method="post" action="/inventory-shopping/items/from-inventory${renderQueryString({ q: query, status, inventory_q: inventoryQuery })}" class="create-form product-selection-form" data-testid="product-selection-form">
+  : `<form method="post" action="/inventory-shopping/items/from-inventory${renderQueryString({ q: query, status, inventory_q: inventoryQuery })}" class="create-form product-selection-form" data-testid="product-selection-form">${csrfField(csrfToken)}
       <label>Tracked product<select name="inventoryItemId" required>
         <option value="">Choose a product</option>
         ${products.map(item => `<option value="${escapeHtml(item.itemId)}">${escapeHtml(item.name)} — ${formatQuantity(item.onHand)} ${escapeHtml(item.unit)} on hand</option>`).join('')}
@@ -221,6 +233,7 @@ export function renderInventoryShoppingPage({
   editItemId,
   notice,
   error,
+  csrfToken,
 }: InventoryShoppingPageInput): string {
   const lowStockText = workspace.lowStockCount === 1
     ? '1 low-stock item'
@@ -232,10 +245,10 @@ export function renderInventoryShoppingPage({
       : `<p class="notice" role="status" data-testid="operation-notice">${escapeHtml(noticeText(notice))}</p>`;
   const inventoryItems = workspace.inventory.length === 0
     ? `<li class="empty-state" data-testid="inventory-empty">${inventoryQuery.trim().length > 0 ? 'No inventory items match your search.' : 'No inventory items yet. Add one to track its stock.'}</li>`
-    : workspace.inventory.map(item => renderInventoryItem(item, query, status, inventoryQuery)).join('');
+    : workspace.inventory.map(item => renderInventoryItem(item, query, status, inventoryQuery, csrfToken)).join('');
   const shoppingItems = workspace.shoppingList.length === 0
     ? `<li class="empty-state" data-testid="shopping-list-empty">${query.length > 0 ? 'No shopping items match your search.' : 'No shopping items match this filter yet.'}</li>`
-    : workspace.shoppingList.map(item => renderShoppingItem(item, editItemId, query, status, inventoryQuery)).join('');
+    : workspace.shoppingList.map(item => renderShoppingItem(item, editItemId, query, status, inventoryQuery, csrfToken)).join('');
 
   return `<!doctype html>
 <html lang="en">
@@ -267,14 +280,14 @@ export function renderInventoryShoppingPage({
       ${renderInventorySearch(inventoryQuery, query, status)}
       <div class="two-column">
         <div><ul class="inventory-list">${inventoryItems}</ul></div>
-        <div><h3 class="list-heading" style="margin-top:0">Track an item</h3>${renderInventoryForm(query, status, inventoryQuery)}<p class="footer-note">Set a restock target above the low-stock threshold. A purchase raises on-hand stock to that target.</p></div>
+        <div><h3 class="list-heading" style="margin-top:0">Track an item</h3>${renderInventoryForm(query, status, inventoryQuery, csrfToken)}<p class="footer-note">Set a restock target above the low-stock threshold. A purchase raises on-hand stock to that target.</p></div>
       </div>
     </section>
     <section class="section" aria-labelledby="shopping-title" data-testid="shopping-list-section">
       <div class="section-header"><div><h2 id="shopping-title">Shopping List</h2><p>Search, edit, purchase, or remove items. Inventory-linked purchases update stock.</p></div><span class="count" data-testid="needed-count">${workspace.neededCount} needed</span></div>
       ${renderSearch(query, status, inventoryQuery)}
-      <div class="manual-entry" data-testid="product-selection-section"><h3>Add a tracked product</h3><p>Choose a product from inventory without retyping it. Purchasing adds the requested quantity back to stock.</p>${renderProductSelectionForm(workspace.selectableProducts, query, status, inventoryQuery)}</div>
-      <div class="manual-entry"><h3>Add a manual shopping item</h3><p>Use this for anything that is not tracked in inventory.</p>${renderManualItemForm(query, status, inventoryQuery)}</div>
+      <div class="manual-entry" data-testid="product-selection-section"><h3>Add a tracked product</h3><p>Choose a product from inventory without retyping it. Purchasing adds the requested quantity back to stock.</p>${renderProductSelectionForm(workspace.selectableProducts, query, status, inventoryQuery, csrfToken)}</div>
+      <div class="manual-entry"><h3>Add a manual shopping item</h3><p>Use this for anything that is not tracked in inventory.</p>${renderManualItemForm(query, status, inventoryQuery, csrfToken)}</div>
       <p class="list-heading">${workspace.shoppingList.length} ${workspace.shoppingList.length === 1 ? 'result' : 'results'}</p>
       <ul class="shopping-list">${shoppingItems}</ul>
     </section>

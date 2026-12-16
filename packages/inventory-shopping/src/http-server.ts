@@ -1,3 +1,4 @@
+import { randomBytes, timingSafeEqual } from 'node:crypto';
 import * as http from 'node:http';
 import { fileURLToPath } from 'node:url';
 import type { Clock } from '@family-platform/domain';
@@ -15,6 +16,9 @@ import {
 
 export const INVENTORY_SHOPPING_PATH = '/inventory-shopping';
 const MAX_FORM_BODY_BYTES = 16 * 1024;
+/** F4: double-submit CSRF cookie; the same token rides in every POST form. */
+export const INVENTORY_SHOPPING_CSRF_COOKIE = 'inventory_shopping_csrf';
+export const INVENTORY_SHOPPING_CSRF_FIELD = 'csrfToken';
 const DEFAULT_HOUSEHOLD_ID = 'local-household';
 const DEFAULT_DATABASE_FILE_PATH = fileURLToPath(
   new URL('../../../.runtime/inventory-shopping/inventory-shopping.sqlite', import.meta.url),
@@ -58,6 +62,7 @@ const writeResponse = (
   statusCode: number,
   contentType: string,
   body: string,
+  extraHeaders: Readonly<Record<string, string>> = {},
 ): void => {
   if (response.headersSent || !response.writable) return;
   response.statusCode = statusCode;
@@ -67,12 +72,17 @@ const writeResponse = (
   response.setHeader('x-content-type-options', 'nosniff');
   response.setHeader('referrer-policy', 'no-referrer');
   response.setHeader('content-security-policy', "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'");
+  for (const [name, value] of Object.entries(extraHeaders)) response.setHeader(name, value);
   response.setHeader('content-length', String(Buffer.byteLength(body, 'utf8')));
   response.end(body);
 };
 
-const writeHtml = (response: http.ServerResponse, statusCode: number, body: string): void =>
-  writeResponse(response, statusCode, 'text/html; charset=utf-8', body);
+const writeHtml = (
+  response: http.ServerResponse,
+  statusCode: number,
+  body: string,
+  extraHeaders: Readonly<Record<string, string>> = {},
+): void => writeResponse(response, statusCode, 'text/html; charset=utf-8', body, extraHeaders);
 
 const writeJson = (response: http.ServerResponse, statusCode: number, body: unknown): void =>
   writeResponse(response, statusCode, 'application/json; charset=utf-8', JSON.stringify(body));
@@ -151,10 +161,37 @@ const publicErrorMessage = (error: unknown): string => {
   return 'The inventory and shopping list could not be updated. Please try again.';
 };
 
+const csrfCookieHeader = (token: string): string =>
+  `${INVENTORY_SHOPPING_CSRF_COOKIE}=${token}; Path=${INVENTORY_SHOPPING_PATH}; HttpOnly; SameSite=Strict`;
+
+const cookieValue = (request: http.IncomingMessage, name: string): string | undefined => {
+  const header = request.headers.cookie;
+  if (header === undefined) return undefined;
+  for (const part of header.split(';')) {
+    const separator = part.indexOf('=');
+    if (separator > 0 && part.slice(0, separator).trim() === name) {
+      return part.slice(separator + 1).trim();
+    }
+  }
+  return undefined;
+};
+
+const tokenMatches = (expected: string, candidate: string | undefined): boolean => {
+  if (candidate === undefined) return false;
+  const expectedBytes = Buffer.from(expected, 'utf8');
+  const candidateBytes = Buffer.from(candidate, 'utf8');
+  return expectedBytes.length === candidateBytes.length
+    && timingSafeEqual(expectedBytes, candidateBytes);
+};
+
 export function createInventoryShoppingUserSurface(
   options: InventoryShoppingUserSurfaceOptions = {},
 ): InventoryShoppingUserSurface {
   const householdId = options.householdId ?? DEFAULT_HOUSEHOLD_ID;
+  // One synchronizer token per surface instance: embedded in POST forms,
+  // mirrored in a SameSite=Strict cookie, and required to match both on
+  // every POST before any mutation is dispatched.
+  const csrfToken = randomBytes(32).toString('base64url');
   const repository = options.repository
     ?? new SqliteInventoryShoppingRepository(options.databaseFilePath ?? DEFAULT_DATABASE_FILE_PATH);
   const service: InventoryShoppingService = createInventoryShoppingService({
@@ -170,6 +207,7 @@ export function createInventoryShoppingUserSurface(
     const editItemId = url.searchParams.get('edit') ?? undefined;
     const workspace = service.getWorkspace({ householdId, query, inventoryQuery, status });
     writeHtml(response, error === undefined ? 200 : 400, renderInventoryShoppingPage({
+      csrfToken,
       workspace,
       query,
       inventoryQuery,
@@ -177,7 +215,7 @@ export function createInventoryShoppingUserSurface(
       ...(editItemId === undefined ? {} : { editItemId }),
       ...(url.searchParams.get('notice') === null ? {} : { notice: url.searchParams.get('notice')! }),
       ...(error === undefined ? {} : { error }),
-    }));
+    }), { 'set-cookie': csrfCookieHeader(csrfToken) });
   };
 
   const handlePost = async (request: http.IncomingMessage, response: http.ServerResponse, url: URL): Promise<void> => {
@@ -199,6 +237,11 @@ export function createInventoryShoppingUserSurface(
       if (parsedOrigin.origin !== expectedOrigin) {
         throw new RequestError(403, 'This form origin is not allowed.');
       }
+    }
+
+    if (!tokenMatches(csrfToken, form.get(INVENTORY_SHOPPING_CSRF_FIELD) ?? undefined)
+      || !tokenMatches(csrfToken, cookieValue(request, INVENTORY_SHOPPING_CSRF_COOKIE))) {
+      throw new RequestError(403, 'This form has expired or is missing its security token. Reload the page and try again.');
     }
 
     if (pathname === `${INVENTORY_SHOPPING_PATH}/inventory`) {
@@ -346,13 +389,14 @@ export function createInventoryShoppingUserSurface(
             const status = validStatus(url.searchParams.get('status'));
             const editItemId = url.searchParams.get('edit') ?? undefined;
             writeHtml(response, statusCode, renderInventoryShoppingPage({
+              csrfToken,
               workspace: service.getWorkspace({ householdId, query, inventoryQuery, status }),
               query,
               inventoryQuery,
               status,
               ...(editItemId === undefined ? {} : { editItemId }),
               error: publicErrorMessage(error),
-            }));
+            }), { 'set-cookie': csrfCookieHeader(csrfToken) });
           } catch {
             writeHtml(response, 500, '<!doctype html><html lang="en"><meta charset="utf-8"><title>Error</title><p>The inventory and shopping list are unavailable.</p></html>');
           }

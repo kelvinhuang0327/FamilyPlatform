@@ -70,16 +70,35 @@ const getClearUrl = (form: string): URL => {
   return new URL(href.replaceAll('&amp;', '&'), 'http://family-platform.test');
 };
 
+// F4: POSTs need the CSRF token from the rendered page plus its cookie,
+// exactly as a browser submitting the form would send them.
+const csrfByApp = new WeakMap<StartedInventoryShoppingServer, string>();
+const csrfTokenFor = async (app: StartedInventoryShoppingServer): Promise<string> => {
+  const cached = csrfByApp.get(app);
+  if (cached !== undefined) return cached;
+  const page = await getPage(app);
+  const token = page.match(/name="csrfToken" value="([^"]+)"/)?.[1];
+  assert.ok(token, 'expected a CSRF token in the rendered forms');
+  csrfByApp.set(app, token);
+  return token;
+};
+
 const postForm = async (
   app: StartedInventoryShoppingServer,
   route: string,
   values: Record<string, string>,
-): Promise<Response> => fetch(`${app.baseUrl}${route}`, {
-  method: 'POST',
-  headers: { 'content-type': 'application/x-www-form-urlencoded' },
-  body: new URLSearchParams(values),
-  redirect: 'manual',
-});
+): Promise<Response> => {
+  const csrfToken = await csrfTokenFor(app);
+  return fetch(`${app.baseUrl}${route}`, {
+    method: 'POST',
+    headers: {
+      'content-type': 'application/x-www-form-urlencoded',
+      cookie: `inventory_shopping_csrf=${csrfToken}`,
+    },
+    body: new URLSearchParams({ ...values, csrfToken }),
+    redirect: 'manual',
+  });
+};
 
 test('low-stock inventory appears in search and purchase restocks to its target', async () => {
   const { app } = await startTestServer();
