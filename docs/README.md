@@ -57,6 +57,7 @@ and on pull requests.
 - [Gallery migration preview](runbooks/gallery-migration-demo.md)
 - [Gallery tags and rules](runbooks/gallery-tags-and-rules.md)
 - [Inventory & shopping: demo-to-product boundary](runbooks/inventory-shopping-product-boundary.md)
+- [Inventory & shopping: synthetic key-rotation drill](runbooks/inventory-shopping-key-rotation-drill.md)
 - [Mission rewards demo boundary](runbooks/mission-rewards-demo.md)
 
 ## Known open item

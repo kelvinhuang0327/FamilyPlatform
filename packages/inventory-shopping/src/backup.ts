@@ -1,4 +1,5 @@
-import { constants, copyFileSync, existsSync, mkdirSync, readdirSync, renameSync, rmSync } from 'node:fs';
+import { randomUUID } from 'node:crypto';
+import { constants, copyFileSync, existsSync, linkSync, mkdirSync, readdirSync, renameSync, rmSync } from 'node:fs';
 import { basename, dirname, join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { InventoryShoppingRepositoryError, SCHEMA_VERSION, SqliteInventoryShoppingRepository } from './repository.js';
@@ -29,6 +30,33 @@ const snapshotName = (date: Date): string =>
   `inventory-shopping-${date.toISOString().replace(/[-:.]/g, '')}.sqlite`;
 
 const sqlString = (value: string): string => `'${value.replaceAll("'", "''")}'`;
+
+// Every run stages through its own partial file, so an overlapping
+// run (next scheduler tick, or a manual backup during a scheduled
+// one) never shares, clobbers, or cleans up another run's staging.
+const partialPathFor = (targetPath: string): string => `${targetPath}.${process.pid}-${randomUUID()}.partial`;
+
+/**
+ * Publishes a staged file at its final path without ever overwriting:
+ * a hard link is an atomic exclusive create on the same filesystem.
+ * Filesystems without hard links fall back to rename only when the
+ * target is still absent.
+ */
+const publishExclusive = (partialPath: string, targetPath: string, existsMessage: string): void => {
+  try {
+    linkSync(partialPath, targetPath);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'EEXIST' || existsSync(targetPath)) {
+      throw fail(existsMessage);
+    }
+    renameSync(partialPath, targetPath);
+    return;
+  }
+  rmSync(partialPath, { force: true });
+};
+
+const newestSnapshotName = (directory: string): string | undefined =>
+  readdirSync(directory).filter(name => SNAPSHOT_PATTERN.test(name)).sort().at(-1);
 
 /** Throws unless the file is a complete, current-schema inventory/shopping store. */
 export const verifyInventoryShoppingSnapshot = (snapshotPath: string): void => {
@@ -62,7 +90,15 @@ export const backupInventoryShoppingStore = (
   mkdirSync(backupDirectory, { recursive: true });
   const snapshotPath = join(backupDirectory, snapshotName((options.now ?? (() => new Date()))()));
   if (existsSync(snapshotPath)) throw fail('A backup snapshot with this timestamp already exists.');
-  const partialPath = `${snapshotPath}.partial`;
+  // A backwards clock must fail closed: an older-named snapshot would
+  // be pruned by retention immediately (returning a deleted path) or
+  // displace a newer snapshot. The scheduler retries once the clock
+  // is strictly past the newest snapshot again.
+  const newest = newestSnapshotName(backupDirectory);
+  if (newest !== undefined && newest > basename(snapshotPath)) {
+    throw fail('A backup snapshot with a later timestamp already exists; refusing to back up with a backwards clock.');
+  }
+  const partialPath = partialPathFor(snapshotPath);
 
   let source: DatabaseSync | undefined;
   try {
@@ -81,7 +117,12 @@ export const backupInventoryShoppingStore = (
     rmSync(partialPath, { force: true });
     throw error;
   }
-  renameSync(partialPath, snapshotPath);
+  try {
+    publishExclusive(partialPath, snapshotPath, 'A backup snapshot with this timestamp already exists.');
+  } catch (error) {
+    rmSync(partialPath, { force: true });
+    throw error;
+  }
   const removedSnapshots = pruneSnapshots(backupDirectory, keep);
 
   if (options.mirrorDirectory === undefined) return { snapshotPath, removedSnapshots };
@@ -98,12 +139,16 @@ const pruneSnapshots = (directory: string, keep: number): string[] => {
 
 const copyVerifiedSnapshot = (snapshotPath: string, mirrorDirectory: string): string => {
   const target = join(mirrorDirectory, basename(snapshotPath));
-  const partial = `${target}.partial`;
+  const partial = partialPathFor(target);
   try {
     mkdirSync(mirrorDirectory, { recursive: true });
+    const newest = newestSnapshotName(mirrorDirectory);
+    if (newest !== undefined && newest >= basename(target)) {
+      throw fail('mirror already holds this or a later snapshot');
+    }
     copyFileSync(snapshotPath, partial, constants.COPYFILE_EXCL);
     verifyInventoryShoppingSnapshot(partial);
-    renameSync(partial, target);
+    publishExclusive(partial, target, 'mirror snapshot already exists');
   } catch {
     try { rmSync(partial, { force: true }); } catch { /* the mirror may not be a directory at all */ }
     throw fail(`The local snapshot was saved, but copying it to the mirror directory failed: ${snapshotPath}`);
@@ -116,11 +161,11 @@ export const restoreInventoryShoppingSnapshot = (snapshotPath: string, targetDat
   verifyInventoryShoppingSnapshot(snapshotPath);
   if (existsSync(targetDatabaseFilePath)) throw fail('Restore target already exists; choose a new path.');
   mkdirSync(dirname(targetDatabaseFilePath), { recursive: true });
-  const partialPath = `${targetDatabaseFilePath}.partial`;
+  const partialPath = partialPathFor(targetDatabaseFilePath);
   try {
     copyFileSync(snapshotPath, partialPath, constants.COPYFILE_EXCL);
     new SqliteInventoryShoppingRepository(partialPath).close();
-    renameSync(partialPath, targetDatabaseFilePath);
+    publishExclusive(partialPath, targetDatabaseFilePath, 'Restore target already exists; choose a new path.');
   } catch (error) {
     rmSync(partialPath, { force: true });
     if (error instanceof InventoryShoppingRepositoryError) throw error;

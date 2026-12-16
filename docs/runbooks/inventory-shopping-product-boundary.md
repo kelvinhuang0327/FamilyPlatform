@@ -60,7 +60,12 @@ not delete either implementation.
   `.runtime/inventory-shopping/backups/` (`--keep`, `--dir`, `--db` to
   change). `npm run restore --workspace @family-platform/inventory-shopping
   -- <snapshot> <new-path>` restores a verified snapshot to a new path and
-  never overwrites. Covered by `test/backup.test.ts`. Not done: running
+  never overwrites. Covered by `test/backup.test.ts`, including
+  fake-clock scheduler edges: snapshot naming and retention order
+  survive cross-midnight, cross-year, and leap-day ticks, a duplicate
+  or backwards-clock tick fails closed without pruning newer
+  snapshots, and overlapping runs stage through private partial files
+  and publish without overwriting (local, mirror, and restore). Not done: running
   the backup on a schedule, off-site copy, encryption at rest, and
   WAL/multi-process tuning. The older primitive drills (encryption, key
   rotation, scheduler decision) stay in `test/product-boundary.test.ts`
@@ -78,7 +83,9 @@ not delete either implementation.
   metadata the next startup removes idempotently. That is still a
   test-fixture drill only — the retention duration is a fixture, the
   app itself stores plaintext, keeps no key or metadata file, and has
-  no rotation, retention, disposal, or startup check.
+  no rotation, retention, disposal, or startup check. The synthetic
+  rehearsal sequence for those primitives is
+  [inventory-shopping-key-rotation-drill.md](inventory-shopping-key-rotation-drill.md).
 - **Minimal configuration.** The standalone CLI accepts only `--port`; the
   database path and household are fixed defaults unless a host program
   embeds the surface with options.
