@@ -7,11 +7,14 @@ import type {
 } from '@family-platform/domain';
 import { isSupportedLegacyDate } from '../family-platform-v2/accounting.js';
 import type { AccountingMigrationRepository } from './repository.js';
+import { isCurrencyCode, isExactMoneyAmount } from './money.js';
 
 export interface AccountingTransactionInput {
   readonly date: string;
   readonly type: TransactionType;
   readonly amount: number;
+  /** Explicit currency code; never defaulted (F12). */
+  readonly currency: string;
   readonly bank: string;
   readonly member: string;
   readonly mainCategory: string;
@@ -36,6 +39,7 @@ const TRANSACTION_INPUT_KEYS = [
   'date',
   'type',
   'amount',
+  'currency',
   'bank',
   'member',
   'mainCategory',
@@ -43,8 +47,7 @@ const TRANSACTION_INPUT_KEYS = [
   'description',
 ] as const;
 
-const DEFAULT_MANUAL_TRANSACTION_CURRENCY = 'TWD';
-const INVALID_TRANSACTION_MESSAGE = 'Enter a valid date, type, amount, bank, member, category, and description.';
+const INVALID_TRANSACTION_MESSAGE = 'Enter a valid date, type, amount, currency, bank, member, category, and description.';
 const TRANSACTION_NOT_FOUND_MESSAGE = 'The requested transaction is not available.';
 const ACCOUNTING_OPERATION_FAILED_MESSAGE = 'The Accounting operation failed.';
 
@@ -69,9 +72,9 @@ const isEditableTransactionInput = (value: unknown): value is AccountingTransact
   if (!isPlainObject(value) || !hasExactKeys(value, TRANSACTION_INPUT_KEYS)) return false;
   return isSupportedLegacyDate(value.date)
     && (value.type === 'income' || value.type === 'expense')
-    && typeof value.amount === 'number'
-    && Number.isFinite(value.amount)
+    && isExactMoneyAmount(value.amount)
     && value.amount > 0
+    && isCurrencyCode(value.currency)
     && isExactNonEmptyString(value.bank)
     && isExactNonEmptyString(value.member)
     && isExactNonEmptyString(value.mainCategory)
@@ -137,7 +140,7 @@ const manualTransactionFor = (
     occurredOn: input.date,
     direction: input.type,
     sourceMagnitude: input.amount,
-    currency: DEFAULT_MANUAL_TRANSACTION_CURRENCY,
+    currency: input.currency,
     sourceBankLabel: input.bank,
     sourceMemberLabel: input.member,
     sourceMainCategoryLabel: input.mainCategory,
@@ -200,6 +203,7 @@ export function updateAccountingTransaction({
         occurredOn: input.date,
         direction: input.type,
         sourceMagnitude: input.amount,
+        currency: input.currency,
         sourceBankLabel: input.bank,
         sourceMemberLabel: input.member,
         sourceMainCategoryLabel: input.mainCategory,

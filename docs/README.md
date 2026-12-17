@@ -48,6 +48,7 @@ and on pull requests.
 - [0017: Accounting SQLite migration repository](adr/0017-accounting-sqlite-migration-repository.md)
 - [0018: Accounting SQLite HTTP service composition](adr/0018-accounting-sqlite-http-service-composition.md)
 - [0019: Accounting SQLite session persistence](adr/0019-accounting-sqlite-session-persistence.md)
+- [0020: Accounting money representation and currency mapping](adr/0020-accounting-money-representation-and-currency-mapping.md)
 
 ## Runbooks
 

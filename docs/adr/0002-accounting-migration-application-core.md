@@ -46,5 +46,5 @@ wall-clock access.
 Production database and transaction adapters, API and UI surfaces,
 authentication and authorization, canonical Account/Member/Category mappings,
 currency precision, decimal rounding, minor-unit conversion, and production
-money representation remain deferred. A future infrastructure adapter may
+money representation were deferred here and are decided by ADR 0020. A future infrastructure adapter may
 implement the repository port without changing these application invariants.

@@ -4,6 +4,7 @@ import type {
 } from '@family-platform/domain';
 import { isSupportedLegacyDate } from '../family-platform-v2/accounting.js';
 import type { AccountingStatementParseResult } from './statement-import.js';
+import { moneyMinorUnits } from './money.js';
 
 export interface AccountingStatementReconciliationInput {
   readonly accountId?: string;
@@ -14,25 +15,11 @@ export interface AccountingStatementReconciliationInput {
   readonly closingBalance?: string | number;
 }
 
-/** Strict decimal money, bounded to safe integer cents. No rounding or partial parse. */
-export function statementMinorUnits(value: unknown): number | undefined {
-  if (typeof value !== 'string' && typeof value !== 'number') return undefined;
-  const text = String(value).trim();
-  if (text.length > 64) return undefined;
-  if (!/^-?(?:\d+|\d{1,3}(?:,\d{3})+)(?:\.\d{1,2})?$/.test(text)) return undefined;
-  const normalized = text.replaceAll(',', '');
-  const [whole = '', fraction = ''] = normalized.replace(/^-/, '').split('.');
-  const minor = BigInt(whole) * 100n + BigInt(fraction.padEnd(2, '0'));
-  const signed = normalized.startsWith('-') ? -minor : minor;
-  const number = Number(signed);
-  if (!Number.isSafeInteger(number)) return undefined;
-  // The canonical adapter stores numbers, so also reject cents lost by that representation.
-  const roundTrip = /^(-?)(\d+)(?:\.(\d{1,2}))?$/.exec(String(number / 100));
-  if (!roundTrip) return undefined;
-  const roundTripMinor = (BigInt(roundTrip[2]!) * 100n + BigInt((roundTrip[3] ?? '').padEnd(2, '0')))
-    * (roundTrip[1] ? -1n : 1n);
-  return roundTripMinor === signed ? number : undefined;
-}
+/**
+ * Backwards-compatible alias: the strict decimal parser now lives in
+ * money.ts as the single canonical money boundary (ADR-0020).
+ */
+export const statementMinorUnits = moneyMinorUnits;
 
 export function readStatementReconciliationInput(value: unknown): AccountingStatementReconciliationInput | undefined {
   if (typeof value !== 'object' || value === null || Array.isArray(value)) return undefined;

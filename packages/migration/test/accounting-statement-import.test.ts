@@ -1228,6 +1228,7 @@ test('statement rows survive SQLite reopen and remain canonical CRUD/export cons
     date: '2025/10/05',
     type: 'income',
     amount: 600,
+    currency: 'TWD',
     bank: 'Edited Bank',
     member: '家用',
     mainCategory: '收入',

@@ -10,7 +10,7 @@ import type { HouseholdId } from './household.js';
 export type MigrationRunStatus = 'committed' | 'rolled_back';
 
 export interface AccountingMigrationPlanIssue {
-  code: 'PREVIEW_HAS_ERRORS' | 'TRANSACTION_CURRENCY_MISSING';
+  code: 'PREVIEW_HAS_ERRORS' | 'TRANSACTION_CURRENCY_MISSING' | 'MONEY_AMOUNT_NOT_EXACT';
   path: string;
   message: string;
   legacyId?: string;
