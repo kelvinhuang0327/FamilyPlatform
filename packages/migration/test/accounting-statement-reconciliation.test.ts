@@ -129,11 +129,14 @@ test('decimal arithmetic is exact and malformed or unsafe money is rejected', as
   assert.equal(result.status, 'matched'); assert.equal(result.difference, 0);
 });
 
-test('formats outside the bank CSV slice are explicitly unverified', async () => {
+test('standard formats reconcile for real when a scope is declared, and stay unclaimed otherwise', async () => {
   const standard = Buffer.from('日期,銀行,成員,主分類,子分類,說明,金額,類型\n2025/10/03,synthetic,synthetic,synthetic,,synthetic,200,收入\n');
-  const result = reconcileBankCsv(await parsed(standard), scope);
-  assert.equal(result.required, false); assert.equal(result.status, 'insufficient_data');
-  assert.ok(result.reasons.includes('unsupported_format'));
+  const declared = reconcileBankCsv(await parsed(standard), scope);
+  assert.equal(declared.required, true); assert.equal(declared.status, 'mismatch');
+  assert.equal(declared.expectedClosingBalance, 1200); assert.equal(declared.difference, -50);
+  const undeclared = reconcileBankCsv(await parsed(standard));
+  assert.equal(undeclared.required, false); assert.equal(undeclared.status, 'insufficient_data');
+  assert.ok(undeclared.reasons.includes('reconciliation_not_requested'));
 });
 
 test('HTTP preview has no ledger writes, exposes proof and commits only a matching trusted preview', async t => {

@@ -33,6 +33,7 @@ import {
   type CurrencyByTransactionLegacyId,
 } from './plan.js';
 import { previewAccountingBackup as previewAccountingBackupCore } from './preview.js';
+import type { AccountingStatementReconciliationInput } from './statement-reconciliation.js';
 import { readAccountingLedger as readAccountingLedgerCore } from './ledger.js';
 import type { AccountingMigrationRepository } from './repository.js';
 import {
@@ -56,6 +57,7 @@ export interface PreviewAccountingBackupServiceInput {
   readonly actor: AccountingActorContext;
   readonly householdId: HouseholdId;
   readonly backup: unknown;
+  readonly reconciliation?: AccountingStatementReconciliationInput;
 }
 
 export interface PlanAccountingMigrationServiceInput {
@@ -186,7 +188,7 @@ export function createAccountingMigrationService({
       if (!sameHousehold(input.actor, input.householdId)) return scopeMismatch();
 
       try {
-        return success(previewAccountingBackupCore(input.backup, input.householdId));
+        return success(previewAccountingBackupCore(input.backup, input.householdId, input.reconciliation));
       } catch {
         return operationFailed();
       }

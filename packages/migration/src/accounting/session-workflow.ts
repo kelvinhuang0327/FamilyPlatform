@@ -187,6 +187,7 @@ export interface AccountingMigrationSessionWorkflow {
     actor: AccountingActorContext,
     rawBackup: unknown,
     authorizationEpoch?: string,
+    reconciliation?: AccountingStatementReconciliationInput,
   ): Promise<AccountingSessionWorkflowResult<AccountingPreviewSessionSummary>>;
   startStatementPreview(
     actor: AccountingActorContext,
@@ -456,7 +457,7 @@ const statementPreviewFor = (
   }));
   if (reconciliation.required && reconciliation.status !== 'matched') {
     fileIssues.push({ code: 'INVALID_RECORD', severity: 'error', path: '$.statement.reconciliation',
-      message: `Bank CSV reconciliation is ${reconciliation.status}; correct the statement or complete its scope and balances before committing.` });
+      message: `Statement reconciliation is ${reconciliation.status}; correct the statement or complete its scope and balances before committing.` });
   }
   const rejectedTransactionIssues = parsed.rejectedRows.map((row: AccountingStatementRejectedRow) => ({
     code: 'INVALID_RECORD' as const,
@@ -579,7 +580,7 @@ const statementPreviewSummaryFor = (
   })),
   rejections: [
     ...(reconciliation.required && reconciliation.status !== 'matched'
-      ? [{ code: `reconciliation_${reconciliation.status}`, reason: 'Bank CSV reconciliation must match before committing.' }] : []),
+      ? [{ code: `reconciliation_${reconciliation.status}`, reason: 'Statement reconciliation must match before committing.' }] : []),
     ...parsed.fileIssues.map(issue => ({ code: issue.code, reason: issue.reason })),
     ...parsed.rejectedRows.slice(0, STATEMENT_PREVIEW_ROW_LIMIT).map(row => ({
       rowNumber: row.rowNumber,
@@ -634,11 +635,12 @@ export function createAccountingMigrationSessionWorkflow(
   };
 
   const workflow: AccountingMigrationSessionWorkflow = {
-    async startPreview(actor, rawBackup, authorizationEpoch = UNSPECIFIED_AUTHORIZATION_EPOCH) {
+    async startPreview(actor, rawBackup, authorizationEpoch = UNSPECIFIED_AUTHORIZATION_EPOCH, reconciliation) {
       const result = await service.previewAccountingBackup({
         actor,
         householdId: actor.householdId,
         backup: rawBackup,
+        ...(reconciliation === undefined ? {} : { reconciliation }),
       });
       if (result.status === 'error') return passThroughError(result);
 
