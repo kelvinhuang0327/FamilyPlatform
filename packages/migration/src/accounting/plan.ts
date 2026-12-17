@@ -5,17 +5,9 @@ import type {
   ImportBatchMetadata,
   ResolvedAccountingMigrationPlan,
 } from '@family-platform/domain';
+import { isExactMoneyAmount, resolveCurrencyMapping } from './money.js';
 
 export type CurrencyByTransactionLegacyId = Readonly<Record<string, string | undefined>>;
-
-/**
- * Mapped transaction currencies must be three-letter uppercase codes, the
- * same rule statement reconciliation applies to its scope currency. The
- * mapping comes from free-text input, so without this check values like
- * 'twd' or '台幣' would be persisted verbatim and never match the
- * reconciliation scope or duplicate-detection keys.
- */
-const TRANSACTION_CURRENCY_PATTERN = /^[A-Z]{3}$/;
 
 const migrationRunIdFor = (
   preview: AccountingMigrationPreview,
@@ -59,14 +51,45 @@ export function planAccountingMigration(
       message: 'Bank CSV reconciliation must match, using the currency bound to its trusted preview.' });
   }
 
+  // F12: explicit mapping or no commit. Missing, malformed (e.g. 'twd',
+  // '台幣'), or stale entries for unknown transactions all block; there is
+  // no default currency to fall back to.
+  const currencyMapping = resolveCurrencyMapping(
+    preview.acceptedTransactions.map(transaction => transaction.legacyId),
+    currencyByTransactionLegacyId,
+  );
+  for (const issue of currencyMapping.issues) {
+    issues.push({
+      code: 'TRANSACTION_CURRENCY_MISSING',
+      path: `$.currencyByTransactionLegacyId.${issue.legacyId}`,
+      message: issue.code === 'unknown_transaction'
+        ? 'The currency mapping names a transaction that is not in the accepted preview; re-preview and map only accepted transactions.'
+        : 'An explicit three-letter uppercase currency code (e.g. TWD) is required for the accepted transaction.',
+      legacyId: issue.legacyId,
+    });
+  }
+
+  // F13/ADR-0020: canonical amounts must be exact integer hundredths.
+  // A source amount that would need rounding blocks the commit instead of
+  // being silently rounded into the ledger.
   for (const transaction of preview.acceptedTransactions) {
-    const currency = currencyByTransactionLegacyId[transaction.legacyId];
-    if (typeof currency !== 'string' || !TRANSACTION_CURRENCY_PATTERN.test(currency)) {
+    if (!isExactMoneyAmount(transaction.amount)
+      || (transaction.runningBalance !== undefined && !isExactMoneyAmount(transaction.runningBalance))) {
       issues.push({
-        code: 'TRANSACTION_CURRENCY_MISSING',
-        path: `$.currencyByTransactionLegacyId.${transaction.legacyId}`,
-        message: 'An explicit three-letter uppercase currency code (e.g. TWD) is required for the accepted transaction.',
+        code: 'MONEY_AMOUNT_NOT_EXACT',
+        path: `$.acceptedTransactions.${transaction.legacyId}.amount`,
+        message: 'The transaction amount must be an exact decimal with at most two decimal places; it is never rounded.',
         legacyId: transaction.legacyId,
+      });
+    }
+  }
+  for (const balance of preview.acceptedBalances) {
+    if (!isExactMoneyAmount(balance.balance)) {
+      issues.push({
+        code: 'MONEY_AMOUNT_NOT_EXACT',
+        path: `$.acceptedBalances.${balance.legacyId}.balance`,
+        message: 'The balance amount must be an exact decimal with at most two decimal places; it is never rounded.',
+        legacyId: balance.legacyId,
       });
     }
   }
@@ -102,7 +125,7 @@ export function planAccountingMigration(
         sourceMagnitude: transaction.amount,
         ...(transaction.runningBalance === undefined ? {} : { sourceRunningBalance: transaction.runningBalance }),
         ...(transaction.referenceId === undefined ? {} : { sourceReferenceId: transaction.referenceId }),
-        currency: currencyByTransactionLegacyId[transaction.legacyId] as string,
+        currency: currencyMapping.resolved.get(transaction.legacyId) as string,
         sourceBankLabel: transaction.bank,
         sourceMemberLabel: transaction.member,
         sourceMainCategoryLabel: transaction.mainCategory,

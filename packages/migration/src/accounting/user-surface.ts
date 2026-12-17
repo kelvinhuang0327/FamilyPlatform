@@ -76,6 +76,7 @@ type TransactionFormValues = {
   readonly date: string;
   readonly type: string;
   readonly amount: string;
+  readonly currency: string;
   readonly bank: string;
   readonly member: string;
   readonly mainCategory: string;
@@ -298,7 +299,7 @@ const renderImportPanel = (): string => `
         <label class="field-label" for="accounting-source-input">Backup JSON</label>
         <textarea id="accounting-source-input" data-testid="accounting-source-input" rows="8" spellcheck="false" placeholder="Paste one supported Backup v2 JSON source"></textarea>
         <label class="field-label" for="accounting-currency-input">Currency for imported transactions</label>
-        <input id="accounting-currency-input" data-testid="accounting-currency-input" value="TWD" autocomplete="off">
+        <input id="accounting-currency-input" data-testid="accounting-currency-input" placeholder="e.g. TWD" autocomplete="off">
         <div class="import-actions">
           <button type="button" data-testid="accounting-preview-button">Preview import</button>
           <button type="button" data-testid="accounting-commit-button" disabled>Commit Import</button>
@@ -758,6 +759,7 @@ const defaultTransactionFormValues = (): TransactionFormValues => ({
   date: new Date().toISOString().slice(0, 10),
   type: 'expense',
   amount: '',
+  currency: '',
   bank: '',
   member: '',
   mainCategory: '',
@@ -771,6 +773,7 @@ const formValuesFromEditable = (
   date: transaction.date.replaceAll('/', '-'),
   type: transaction.type,
   amount: String(transaction.amount),
+  currency: transaction.currency,
   bank: transaction.bank,
   member: transaction.member,
   mainCategory: transaction.mainCategory,
@@ -821,6 +824,7 @@ const renderTransactionFormPage = ({
           <div class="field"><label class="field-label" for="accounting-transaction-date">Date</label><input id="accounting-transaction-date" data-testid="accounting-transaction-date" name="date" type="date" value="${escapeHtml(values.date)}" required></div>
           <div class="field"><label class="field-label" for="accounting-transaction-type">Type</label><select id="accounting-transaction-type" data-testid="accounting-transaction-type" name="type" required><option value="expense"${values.type === 'expense' ? ' selected' : ''}>Expense</option><option value="income"${values.type === 'income' ? ' selected' : ''}>Income</option></select></div>
           <div class="field"><label class="field-label" for="accounting-transaction-amount">Amount</label><input id="accounting-transaction-amount" data-testid="accounting-transaction-amount" name="amount" type="number" min="0.0000001" step="any" value="${escapeHtml(values.amount)}" required></div>
+          <div class="field"><label class="field-label" for="accounting-transaction-currency">Currency</label><input id="accounting-transaction-currency" data-testid="accounting-transaction-currency" name="currency" type="text" placeholder="e.g. TWD" value="${escapeHtml(values.currency)}" required></div>
           <div class="field"><label class="field-label" for="accounting-transaction-bank">Bank / account label</label><input id="accounting-transaction-bank" data-testid="accounting-transaction-bank" name="bank" type="text" value="${escapeHtml(values.bank)}" required></div>
           <div class="field"><label class="field-label" for="accounting-transaction-member">Member</label><input id="accounting-transaction-member" data-testid="accounting-transaction-member" name="member" type="text" value="${escapeHtml(values.member)}" required></div>
           <div class="field"><label class="field-label" for="accounting-transaction-main-category">Main category</label><input id="accounting-transaction-main-category" data-testid="accounting-transaction-main-category" name="mainCategory" type="text" value="${escapeHtml(values.mainCategory)}" required></div>
@@ -1141,6 +1145,7 @@ const TRANSACTION_FORM_KEYS = [
   'date',
   'type',
   'amount',
+  'currency',
   'bank',
   'member',
   'mainCategory',
@@ -1152,6 +1157,7 @@ const emptyTransactionFormValues = (): TransactionFormValues => ({
   date: '',
   type: 'expense',
   amount: '',
+  currency: '',
   bank: '',
   member: '',
   mainCategory: '',
@@ -1175,6 +1181,7 @@ const parseTransactionFormBody = (
     date: valueFor('date'),
     type: valueFor('type'),
     amount: valueFor('amount'),
+    currency: valueFor('currency'),
     bank: valueFor('bank'),
     member: valueFor('member'),
     mainCategory: valueFor('mainCategory'),
@@ -1189,6 +1196,7 @@ const parseTransactionFormBody = (
         : values.date,
       type: values.type as AccountingTransactionInput['type'],
       amount: Number(values.amount),
+      currency: values.currency.trim(),
       bank: values.bank,
       member: values.member,
       mainCategory: values.mainCategory,
@@ -1226,7 +1234,7 @@ const transactionRouteFromPath = (pathname: string): TransactionRoute | undefine
 
 const transactionErrorMessage = (code: string): string => {
   if (code === 'invalid_transaction') {
-    return 'Enter a valid date, type, amount, bank, member, category, and description.';
+    return 'Enter a valid date, type, amount, currency, bank, member, category, and description.';
   }
   if (code === 'transaction_not_found') return 'Transaction not found.';
   return 'Accounting is temporarily unavailable.';

@@ -166,6 +166,7 @@ const manualInput = (overrides: Partial<AccountingTransactionInput> = {}): Accou
   date: overrides.date ?? '2026/07/05',
   type: overrides.type ?? 'expense',
   amount: overrides.amount ?? 100,
+  currency: overrides.currency ?? 'TWD',
   bank: overrides.bank ?? 'Synthetic Bank',
   member: overrides.member ?? 'Synthetic Member',
   mainCategory: overrides.mainCategory ?? '其他',
