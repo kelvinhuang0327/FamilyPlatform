@@ -19,7 +19,12 @@
     "drill": "tsx src/backup-cli.ts drill",
     "test": "tsx --test test/*.test.ts",
     "typecheck": "tsc --noEmit -p tsconfig.json",
-    "build": "tsc --noEmit -p tsconfig.json"
+    "build": "tsc --noEmit -p tsconfig.json",
+    "backup-encrypted": "tsx src/backup-cli.ts backup-encrypted",
+    "restore-encrypted": "tsx src/backup-cli.ts restore-encrypted",
+    "inspect-backup": "tsx src/backup-cli.ts inspect",
+    "retire-plaintext": "tsx src/backup-cli.ts retire-plaintext",
+    "drill-encrypted": "tsx src/backup-cli.ts drill-encrypted"
   },
   "dependencies": {
     "@family-platform/domain": "0.1.0"

@@ -2,7 +2,7 @@
 
 This note records what `packages/inventory-shopping` already guarantees, what
 is still demo-only, and what must change before it is treated as a formal
-product surface. It describes the code as of F3+F6 (2026-12-16); when a
+product surface. It describes the code as of F3+F6+F8 (2026-12-17); when a
 boundary below changes, update this note and
 `packages/inventory-shopping/test/product-boundary.test.ts` in the same change.
 
@@ -45,6 +45,17 @@ not delete either implementation.
   viewer is denied with 403; write outcomes and denials go to the host
   `auditLog` sink. Covered by `test/trusted-session-backup-export.test.ts`
   (cross-household read/write, viewer, malformed sessions, audit trail).
+- Encrypted backups (F8, ADR 0021): `backup-encrypted` writes dual-wrapped
+  `.fpenc` envelopes (random per-backup DEK, AES-256-GCM payload, DEK wrapped
+  by a macOS Keychain key and by a scrypt-derived FamilyPlatform passphrase
+  key; either alone restores). Wrong key/passphrase or tampering fails
+  closed with no partial plaintext; `inspect` reports encrypted vs plaintext
+  explicitly; `retire-plaintext` converts old plaintext snapshots/exports,
+  verifies each envelope decrypts to the exact bytes, then removes the
+  plaintext; `drill-encrypted --passphrase` proves the off-site recovery
+  path. Covered by `test/encrypted-backup.test.ts`. The plaintext `backup`/
+  `export` commands remain for local use but their output must not leave the
+  machine.
 - Portable backup export + restore drill (F6): `export` writes a versioned
   JSON envelope (`inventory-shopping-export` v1, SHA-256 checksum, `0600`,
   never overwrites), `restore-export` validates it exactly (unknown
@@ -83,9 +94,11 @@ not delete either implementation.
   survive cross-midnight, cross-year, and leap-day ticks, a duplicate
   or backwards-clock tick fails closed without pruning newer
   snapshots, and overlapping runs stage through private partial files
-  and publish without overwriting (local, mirror, and restore). Not done: running
-  the backup on a schedule, off-site copy, encryption at rest, and
-  WAL/multi-process tuning. The older primitive drills (encryption, key
+  and publish without overwriting (local, mirror, and restore). Encrypted
+  snapshots (F8, above) share the retention/mirror rules and are the only
+  form that may go off-site. Not done: running
+  the backup on a schedule, choosing the off-site mirror, encryption of the
+  live store at rest, and WAL/multi-process tuning. The older primitive drills (encryption, key
   rotation, scheduler decision) stay in `test/product-boundary.test.ts`
   as references for that later work, including the Phase 20
   retained-key expiry-state/startup-check drill: a `0600` sidecar
@@ -122,9 +135,9 @@ Before calling this a formal product, in dependency order:
    sink.
 3. Put the surface behind TLS before binding anything other than loopback
    (CSRF token defence landed in F4).
-4. Schedule the existing backup command (persisted last-run state,
-   interval and retry policy), add an off-site copy, decide whether the
-   export must be encrypted (export/drill landed in F6, plaintext), and set
+4. Schedule the encrypted backup command (persisted last-run state,
+   interval and retry policy), choose the off-site mirror location
+   (encryption landed in F8/ADR 0021), and set
    a schema migration policy beyond the current v1→v2 step.
 5. Fill lifecycle gaps the product needs (delete/undo, pagination) with
    tests at the service layer first.
