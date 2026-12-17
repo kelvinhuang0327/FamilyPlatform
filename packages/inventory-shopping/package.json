@@ -14,6 +14,9 @@
     "demo": "tsx src/http-server.ts",
     "backup": "tsx src/backup-cli.ts backup",
     "restore": "tsx src/backup-cli.ts restore",
+    "export": "tsx src/backup-cli.ts export",
+    "restore-export": "tsx src/backup-cli.ts restore-export",
+    "drill": "tsx src/backup-cli.ts drill",
     "test": "tsx --test test/*.test.ts",
     "typecheck": "tsc --noEmit -p tsconfig.json",
     "build": "tsc --noEmit -p tsconfig.json"

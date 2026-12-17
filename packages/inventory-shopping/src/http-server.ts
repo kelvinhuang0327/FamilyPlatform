@@ -13,6 +13,15 @@ import {
   SqliteInventoryShoppingRepository,
   type InventoryShoppingRepository,
 } from './repository.js';
+import {
+  authorizeInventoryShopping,
+  createLoopbackDemoSessionResolver,
+  resolveTrustedSession,
+  type InventoryShoppingAuditAction,
+  type InventoryShoppingAuditSink,
+  type InventoryShoppingTrustedSession,
+  type ResolveInventoryShoppingTrustedSession,
+} from './trusted-session.js';
 
 export const INVENTORY_SHOPPING_PATH = '/inventory-shopping';
 const MAX_FORM_BODY_BYTES = 16 * 1024;
@@ -25,7 +34,22 @@ const DEFAULT_DATABASE_FILE_PATH = fileURLToPath(
 );
 
 export interface InventoryShoppingServerOptions {
+  /**
+   * Household for the loopback demo session, used only when no
+   * `resolveTrustedSession` is injected. Mutually exclusive with it: with
+   * a real resolver the session alone decides the household.
+   */
   readonly householdId?: string;
+  /**
+   * F3: host-provided trusted session resolver. When set, every page read
+   * and write requires a valid session; the session's household replaces
+   * any fixed household and client-supplied household values that differ
+   * are denied. When unset, a loopback demo session (local editor) is
+   * used — only safe while bound to loopback.
+   */
+  readonly resolveTrustedSession?: ResolveInventoryShoppingTrustedSession;
+  /** Receives write outcomes and denied requests. Must not throw. */
+  readonly auditLog?: InventoryShoppingAuditSink;
   readonly databaseFilePath?: string;
   readonly repository?: InventoryShoppingRepository;
   readonly clock?: Clock;
@@ -187,7 +211,51 @@ const tokenMatches = (expected: string, candidate: string | undefined): boolean 
 export function createInventoryShoppingUserSurface(
   options: InventoryShoppingUserSurfaceOptions = {},
 ): InventoryShoppingUserSurface {
-  const householdId = options.householdId ?? DEFAULT_HOUSEHOLD_ID;
+  if (options.resolveTrustedSession !== undefined && options.householdId !== undefined) {
+    throw new TypeError(
+      'householdId and resolveTrustedSession are mutually exclusive: the session decides the household.',
+    );
+  }
+  const resolveSession = options.resolveTrustedSession
+    ?? createLoopbackDemoSessionResolver(options.householdId ?? DEFAULT_HOUSEHOLD_ID);
+  const audit = (
+    session: InventoryShoppingTrustedSession,
+    action: InventoryShoppingAuditAction,
+    outcome: 'allowed' | 'denied',
+    reason?: string,
+    requestedHouseholdId?: string,
+  ): void => {
+    if (options.auditLog === undefined) return;
+    try {
+      options.auditLog({
+        at: options.clock?.now() ?? Date.now(),
+        subjectId: session.subjectId,
+        householdId: session.householdId,
+        role: session.role,
+        action,
+        outcome,
+        ...(reason === undefined ? {} : { reason }),
+        ...(requestedHouseholdId === undefined ? {} : { requestedHouseholdId }),
+      });
+    } catch {
+      // The sink contract is must-not-throw; a broken sink must not turn a
+      // completed write into a 500 or mask an authorization denial.
+    }
+  };
+  const requireSession = async (
+    request: http.IncomingMessage,
+    pathname: string,
+  ): Promise<InventoryShoppingTrustedSession> => {
+    const session = await resolveTrustedSession(resolveSession, {
+      method: request.method ?? '',
+      pathname,
+      headers: request.headers,
+    });
+    if (session === undefined) {
+      throw new RequestError(401, 'A trusted session is required. Sign in and try again.');
+    }
+    return session;
+  };
   // One synchronizer token per surface instance: embedded in POST forms,
   // mirrored in a SameSite=Strict cookie, and required to match both on
   // every POST before any mutation is dispatched.
@@ -200,12 +268,12 @@ export function createInventoryShoppingUserSurface(
     ...(options.idGenerator === undefined ? {} : { idGenerator: options.idGenerator }),
   });
 
-  const renderPage = (response: http.ServerResponse, url: URL, error?: string): void => {
+  const renderPage = (session: InventoryShoppingTrustedSession, response: http.ServerResponse, url: URL, error?: string): void => {
     const status = validStatus(url.searchParams.get('status'));
     const query = url.searchParams.get('q') ?? '';
     const inventoryQuery = url.searchParams.get('inventory_q') ?? '';
     const editItemId = url.searchParams.get('edit') ?? undefined;
-    const workspace = service.getWorkspace({ householdId, query, inventoryQuery, status });
+    const workspace = service.getWorkspace({ householdId: session.householdId, query, inventoryQuery, status });
     writeHtml(response, error === undefined ? 200 : 400, renderInventoryShoppingPage({
       csrfToken,
       workspace,
@@ -218,9 +286,37 @@ export function createInventoryShoppingUserSurface(
     }), { 'set-cookie': csrfCookieHeader(csrfToken) });
   };
 
-  const handlePost = async (request: http.IncomingMessage, response: http.ServerResponse, url: URL): Promise<void> => {
+  const actionForPath = (pathname: string): InventoryShoppingAuditAction => {
+    if (pathname === `${INVENTORY_SHOPPING_PATH}/inventory`) return 'inventory.create';
+    if (pathname === `${INVENTORY_SHOPPING_PATH}/items`) return 'shopping.create';
+    if (pathname === `${INVENTORY_SHOPPING_PATH}/items/from-inventory`) return 'shopping.select';
+    if (/^\/inventory-shopping\/inventory\/[^/]+$/.test(pathname)) return 'inventory.update';
+    const item = pathname.match(/^\/inventory-shopping\/items\/[^/]+(?:\/(purchase|remove))?$/);
+    if (item !== null) {
+      return item[1] === 'purchase' ? 'shopping.purchase'
+        : item[1] === 'remove' ? 'shopping.remove' : 'shopping.update';
+    }
+    return 'unknown';
+  };
+
+  const handlePost = async (
+    session: InventoryShoppingTrustedSession,
+    request: http.IncomingMessage,
+    response: http.ServerResponse,
+    url: URL,
+  ): Promise<void> => {
     const form = await readForm(request);
     const { pathname } = url;
+    const householdId = session.householdId;
+    const auditAction = actionForPath(pathname);
+    const requestedHouseholdId = form.get('householdId') ?? url.searchParams.get('household') ?? url.searchParams.get('householdId') ?? undefined;
+    const authorization = authorizeInventoryShopping(session, 'write', requestedHouseholdId);
+    if (!authorization.allowed) {
+      audit(session, auditAction, 'denied', authorization.reason, requestedHouseholdId);
+      throw new RequestError(403, authorization.reason === 'cross_household'
+        ? 'That household is not available to your session.'
+        : 'Your session may read this household but not change it.');
+    }
 
     const fetchSite = request.headers['sec-fetch-site'];
     if (fetchSite === 'cross-site') throw new RequestError(403, 'Cross-site form submissions are not allowed.');
@@ -253,6 +349,7 @@ export function createInventoryShoppingUserSurface(
         lowStockAt: numberField(form, 'lowStockAt'),
         restockTo: numberField(form, 'restockTo'),
       });
+      audit(session, auditAction, 'allowed');
       redirectWithFilterContext(response, url, 'inventory-added');
       return;
     }
@@ -264,6 +361,7 @@ export function createInventoryShoppingUserSurface(
         unit: textField(form, 'unit'),
         quantity: numberField(form, 'quantity'),
       });
+      audit(session, auditAction, 'allowed');
       redirectWithFilterContext(response, url, 'item-added');
       return;
     }
@@ -274,6 +372,7 @@ export function createInventoryShoppingUserSurface(
         inventoryItemId: textField(form, 'inventoryItemId'),
         quantity: numberField(form, 'quantity'),
       });
+      audit(session, auditAction, 'allowed');
       redirectWithFilterContext(response, url, 'product-added');
       return;
     }
@@ -295,6 +394,7 @@ export function createInventoryShoppingUserSurface(
         if (value !== null) redirectParameters.set(key, value);
       }
       redirectParameters.set('notice', 'inventory-updated');
+      audit(session, auditAction, 'allowed');
       redirect(response, `${INVENTORY_SHOPPING_PATH}?${redirectParameters.toString()}`);
       return;
     }
@@ -314,6 +414,7 @@ export function createInventoryShoppingUserSurface(
           if (value !== null) redirectParameters.set(key, value);
         }
         redirectParameters.set('notice', notice);
+        audit(session, auditAction, 'allowed');
         redirect(response, `${INVENTORY_SHOPPING_PATH}?${redirectParameters.toString()}`);
         return;
       }
@@ -325,6 +426,7 @@ export function createInventoryShoppingUserSurface(
           if (value !== null) redirectParameters.set(key, value);
         }
         redirectParameters.set('notice', 'item-removed');
+        audit(session, auditAction, 'allowed');
         redirect(response, `${INVENTORY_SHOPPING_PATH}?${redirectParameters.toString()}`);
         return;
       }
@@ -341,6 +443,7 @@ export function createInventoryShoppingUserSurface(
         if (value !== null) redirectParameters.set(key, value);
       }
       redirectParameters.set('notice', 'item-updated');
+      audit(session, auditAction, 'allowed');
       redirect(response, `${INVENTORY_SHOPPING_PATH}?${redirectParameters.toString()}`);
       return;
     }
@@ -368,17 +471,36 @@ export function createInventoryShoppingUserSurface(
       }
       if (request.method === 'GET' && url.pathname === INVENTORY_SHOPPING_PATH) {
         try {
-          renderPage(response, url);
-        } catch {
-          writeHtml(response, 500, '<!doctype html><html lang="en"><meta charset="utf-8"><title>Error</title><p>The inventory and shopping list are unavailable.</p></html>');
+          const session = await requireSession(request, url.pathname);
+          const requestedHouseholdId = url.searchParams.get('household') ?? url.searchParams.get('householdId') ?? undefined;
+          const authorization = authorizeInventoryShopping(session, 'read', requestedHouseholdId);
+          if (!authorization.allowed) {
+            audit(session, 'workspace.read', 'denied', authorization.reason, requestedHouseholdId);
+            throw new RequestError(403, 'That household is not available to your session.');
+          }
+          renderPage(session, response, url);
+        } catch (error) {
+          const statusCode = errorStatus(error);
+          if (statusCode === 401 || statusCode === 403) {
+            writeHtml(response, statusCode, `<!doctype html><html lang="en"><meta charset="utf-8"><title>Error</title><p>${publicErrorMessage(error)}</p></html>`);
+          } else {
+            writeHtml(response, 500, '<!doctype html><html lang="en"><meta charset="utf-8"><title>Error</title><p>The inventory and shopping list are unavailable.</p></html>');
+          }
         }
         return;
       }
       if (request.method === 'POST') {
+        let session: InventoryShoppingTrustedSession | undefined;
         try {
-          await handlePost(request, response, url);
+          session = await requireSession(request, url.pathname);
+          await handlePost(session, request, response, url);
         } catch (error) {
           const statusCode = errorStatus(error);
+          if (statusCode === 401 || statusCode === 403 || session === undefined) {
+            writeHtml(response, statusCode >= 500 ? 500 : statusCode,
+              `<!doctype html><html lang="en"><meta charset="utf-8"><title>Error</title><p>${statusCode >= 500 ? 'The inventory and shopping list could not be updated. Please try again.' : publicErrorMessage(error)}</p><a href="/inventory-shopping">Return to inventory and shopping</a></html>`);
+            return;
+          }
           if (statusCode >= 500) {
             writeHtml(response, 500, '<!doctype html><html lang="en"><meta charset="utf-8"><title>Error</title><p>The inventory and shopping list could not be updated.</p><a href="/inventory-shopping">Return to inventory and shopping</a></html>');
             return;
@@ -390,7 +512,7 @@ export function createInventoryShoppingUserSurface(
             const editItemId = url.searchParams.get('edit') ?? undefined;
             writeHtml(response, statusCode, renderInventoryShoppingPage({
               csrfToken,
-              workspace: service.getWorkspace({ householdId, query, inventoryQuery, status }),
+              workspace: service.getWorkspace({ householdId: session.householdId, query, inventoryQuery, status }),
               query,
               inventoryQuery,
               status,

@@ -2,7 +2,7 @@
 
 This note records what `packages/inventory-shopping` already guarantees, what
 is still demo-only, and what must change before it is treated as a formal
-product surface. It describes the code as of Phase 20 (2026-12-11); when a
+product surface. It describes the code as of F3+F6 (2026-12-16); when a
 boundary below changes, update this note and
 `packages/inventory-shopping/test/product-boundary.test.ts` in the same change.
 
@@ -34,8 +34,24 @@ not delete either implementation.
   version 1 in place, rejects unknown schema versions without rewriting the
   file, and returns sanitized errors instead of raw SQLite messages.
 - The HTTP layer caps form bodies at 16 KiB, rejects cross-site form posts
-  (`sec-fetch-site` / `origin` checks), and sends `no-store`, `nosniff`,
-  `no-referrer`, and a restrictive CSP on responses.
+  (`sec-fetch-site` / `origin` checks), requires a double-submit CSRF token
+  (form field + `SameSite=Strict` cookie) on every POST (F4), and sends
+  `no-store`, `nosniff`, `no-referrer`, and a restrictive CSP on responses.
+- Trusted session (F3): the household and actor for each request come from
+  a host-injected `resolveTrustedSession` (`src/trusted-session.ts`), never
+  from client values. Sessions are exact-shape validated (subject,
+  household, `viewer`/`editor` role, active, not revoked) and fail closed
+  with 401. Asking for another household (query/form) or writing as a
+  viewer is denied with 403; write outcomes and denials go to the host
+  `auditLog` sink. Covered by `test/trusted-session-backup-export.test.ts`
+  (cross-household read/write, viewer, malformed sessions, audit trail).
+- Portable backup export + restore drill (F6): `export` writes a versioned
+  JSON envelope (`inventory-shopping-export` v1, SHA-256 checksum, `0600`,
+  never overwrites), `restore-export` validates it exactly (unknown
+  schema/version, checksum mismatch, duplicate or orphan records all fail
+  closed) into a new store, and `drill` exports, restores, and proves the
+  records identical. CLI: `npm run export|restore-export|drill --workspace
+  @family-platform/inventory-shopping -- ...`.
 - Behaviour is covered by `packages/inventory-shopping/test/workflows.test.ts`
   (low-stock flow, household isolation, persistence across restart, schema
   v1 migration, cross-site rejection) plus the boundary pins in
@@ -43,15 +59,17 @@ not delete either implementation.
 
 ## Still demo-only (do not expose beyond the local machine)
 
-- **No authentication or authorization.** Anyone who can reach the port can
-  read and write. The server binds `127.0.0.1:4174` by default; the `host`
-  option exists for embedding/tests, not for LAN or internet exposure.
-- **One fixed household.** The HTTP surface takes a single `householdId` at
-  construction (`local-household` standalone, a demo id inside Family Home)
-  and ignores any household value in requests. There is no session, user, or
-  role concept, and no audit trail of who changed what.
-- **No CSRF token.** Write protection relies on the cross-site/origin checks
-  above, which assume a same-origin browser form and plain `http`.
+- **No credential verification of its own.** The surface trusts the host's
+  session resolver; it does not check passwords/cookies itself. With no
+  resolver injected it falls back to a loopback demo session (subject
+  `local-operator`, editor of `local-household` or the configured
+  `householdId`), so anyone who can reach the port can read and write —
+  exactly the old fixed-household behaviour. The server binds
+  `127.0.0.1:4174` by default; the `host` option exists for
+  embedding/tests, not for LAN or internet exposure. A host exposing the
+  surface beyond loopback must inject a real resolver (and TLS, below).
+  The audit sink is host-provided; with none configured, records are
+  dropped.
 - **Local file durability, with an on-demand backup command.** Data lives
   in a git-ignored `.runtime/` SQLite file with JSON payloads.
   `npm run backup:inventory-shopping` takes a consistent online snapshot
@@ -99,15 +117,15 @@ Before calling this a formal product, in dependency order:
 
 1. Decide the canonical surface among the three above and a data migration
    path from the others (or an explicit decision to keep them separate).
-2. Add a trusted session that resolves the household (and actor) per
-   request, replacing the fixed household; add authorization and an audit
-   record for writes.
-3. Put the surface behind TLS with a real CSRF defence before binding
-   anything other than loopback.
+2. ~~Add a trusted session...~~ Done in F3 (above); remaining: a real
+   credential-checking resolver in the hosting app and a persisted audit
+   sink.
+3. Put the surface behind TLS before binding anything other than loopback
+   (CSRF token defence landed in F4).
 4. Schedule the existing backup command (persisted last-run state,
    interval and retry policy), add an off-site copy, decide whether the
-   export must be encrypted, and set a schema migration policy beyond the
-   current v1→v2 step.
+   export must be encrypted (export/drill landed in F6, plaintext), and set
+   a schema migration policy beyond the current v1→v2 step.
 5. Fill lifecycle gaps the product needs (delete/undo, pagination) with
    tests at the service layer first.
 
