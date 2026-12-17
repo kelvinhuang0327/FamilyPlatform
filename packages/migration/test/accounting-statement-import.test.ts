@@ -918,6 +918,11 @@ test('PDF statement preview is zero-write, commit reuses the canonical path, and
   const payload = {
     fileName: 'synthetic-bank.pdf',
     contentBase64: Buffer.from(pdf).toString('base64'),
+    reconciliation: {
+      accountId: 'synthetic-account-a', currency: 'TWD',
+      periodStart: '2025-10-01', periodEnd: '2025-10-31',
+      openingBalance: 0, closingBalance: 750,
+    },
   };
 
   try {
@@ -1015,6 +1020,11 @@ test('PDF balance snapshots share statement preview, atomic commit, replay, and 
   const payload = {
     fileName: 'synthetic-balances.pdf',
     contentBase64: Buffer.from(syntheticBalancePdf()).toString('base64'),
+    reconciliation: {
+      accountId: 'synthetic-account-a', currency: 'TWD',
+      periodStart: '2025-10-01', periodEnd: '2025-10-31',
+      openingBalance: 0, closingBalance: 750,
+    },
   };
 
   try {
@@ -1327,6 +1337,11 @@ test('password-protected PDF statement preview UI and API workflow: locked -> wr
       fileName: 'statement-locked.pdf',
       contentBase64: base64Content,
       password: secretPass,
+    reconciliation: {
+      accountId: 'synthetic-account-a', currency: 'TWD',
+      periodStart: '2025-10-01', periodEnd: '2025-10-31',
+      openingBalance: 0, closingBalance: 2920,
+    },
     });
     const correctBody = await correctResponse.json() as {
       ok: boolean;

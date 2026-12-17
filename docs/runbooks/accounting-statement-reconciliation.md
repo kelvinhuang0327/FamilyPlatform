@@ -1,8 +1,8 @@
-# Bank CSV reconciliation
+# Statement reconciliation (bank CSV/XLSX/PDF, declared standard, Backup v2)
 
-Open **Accounting → Import CSV/XLSX/PDF Statement**, choose a bank CSV, enter its transaction currency and the reconciliation fields, then preview. The preview shows opening balance, total deposits/withdrawals, expected closing balance, source closing balance, and `source - expected` difference.
+Open **Accounting → Import CSV/XLSX/PDF Statement**, choose a statement file, enter its transaction currency and the reconciliation fields, then preview. The preview shows opening balance, total deposits/withdrawals, expected closing balance, source closing balance, and `source - expected` difference.
 
-Bank CSV imports now require a matching trusted reconciliation before committing. Both `mismatch` and `insufficient_data` block the server-side plan, including callers using the generic Accounting plan/commit path. The client cannot supply a computed status or replace the saved preview with a commit request. Changing currency or reconciliation fields in the UI clears the preview and requires a new one.
+Bank-header statement imports (CSV, XLSX, or PDF) require a matching trusted reconciliation before committing. Standard-format statements and Backup v2 imports reconcile the same way when the caller declares a scope and opening/closing balances; without a declaration they report `reconciliation_not_requested` and claim no verification. Both `mismatch` and `insufficient_data` block the server-side plan, including callers using the generic Accounting plan/commit path. The client cannot supply a computed status or replace the saved preview with a commit request. Changing currency or reconciliation fields in the UI clears the preview and requires a new one.
 
 ## Scope and source evidence
 
@@ -12,7 +12,7 @@ Bank CSV imports now require a matching trusted reconciliation before committing
 - Transactions must appear in ascending date order and lie inside the declared period. A rejected or unparsed row prevents a successful reconciliation. A row cannot have both a positive deposit and a positive withdrawal.
 - Money accepts complete decimal values with at most two decimal places and conventional grouped thousands. Arithmetic uses integer hundredths; values or intermediate results that cannot survive the canonical numeric representation exactly are rejected. No rounding or currency conversion occurs.
 - Missing scope or endpoints produces `insufficient_data`, never `matched`. A nonzero closing difference or any inconsistent available row balance produces `mismatch`.
-- Standard CSV, XLSX, PDF and Backup v2 imports retain their existing import paths. Their statement preview explicitly reports that this bank CSV reconciliation slice has not verified them.
+- Bank-header XLSX/PDF rows are parsed as strictly as bank CSV (exact hundredths, one positive side, retained running balance/account/currency/reference). Standard CSV/XLSX/PDF and Backup v2 keep their existing import paths and reconcile only under a declared scope; Backup v2 transactions carry no per-row account/currency, so the declared scope binds every accepted transaction.
 
 An opening balance is reconciliation evidence, not a new income transaction. The existing ledger net total remains a total of committed transactions. Available source running balances and the declared statement scope are retained with the canonical imported transactions.
 

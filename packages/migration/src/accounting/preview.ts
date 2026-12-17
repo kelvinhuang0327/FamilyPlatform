@@ -21,6 +21,10 @@ import {
   createAccountingIdempotencyKey,
   createSourceFingerprint,
 } from './idempotency.js';
+import {
+  reconcileStatementRows,
+  type AccountingStatementReconciliationInput,
+} from './statement-reconciliation.js';
 
 const SOURCE_SYSTEM = 'family-platform' as const;
 
@@ -112,6 +116,7 @@ const normalizeBalance = (
 export function previewAccountingBackup(
   input: unknown,
   householdIdArgument: string,
+  reconciliationInput?: AccountingStatementReconciliationInput,
 ): AccountingMigrationPreview {
   const householdId = householdIdArgument.trim();
   if (!householdId) throw new TypeError('householdId must be a non-empty string.');
@@ -223,6 +228,33 @@ export function previewAccountingBackup(
     issues.push(warning);
   }
 
+  // Backup v2 reconciliation (F14): only when the caller declares a scope
+  // and opening/closing balances. The declared scope binds every accepted
+  // transaction (Backup v2 transactions carry no per-row account/currency);
+  // a non-matched result is a preview error, so the plan gate blocks commit
+  // exactly as it does for bank statements. Without a declaration no
+  // reconciliation is claimed.
+  const statementReconciliation = reconcileStatementRows(
+    acceptedTransactions.map((transaction, index) => ({
+      rowNumber: index + 1,
+      date: transaction.date,
+      type: transaction.type,
+      amount: transaction.amount,
+      ...(transaction.runningBalance === undefined
+        ? {} : { runningBalance: transaction.runningBalance }),
+    })),
+    reconciliationInput,
+    { hasUnparsedRows: rejectedItems.length > 0 || duplicates.length > 0 },
+  );
+  if (statementReconciliation.required && statementReconciliation.status !== 'matched') {
+    issues.push({
+      code: 'INVALID_RECORD',
+      severity: 'error',
+      path: '$.domains.accounting.reconciliation',
+      message: `Backup reconciliation is ${statementReconciliation.status}; correct the backup or complete its scope and balances before committing.`,
+    });
+  }
+
   return {
     householdId,
     sourceSystem: SOURCE_SYSTEM,
@@ -242,5 +274,6 @@ export function previewAccountingBackup(
       rejectedRecords: rejectedItems.length,
       unmappedFields: unmappedFields.length,
     },
+    statementReconciliation,
   };
 }

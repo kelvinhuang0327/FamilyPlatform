@@ -525,7 +525,7 @@ const renderStatementImportPanel = (): string => `
               panel.dataset.testid = 'accounting-statement-reconciliation';
               const labels = { matched: '相符', mismatch: '不符', insufficient_data: '資料不足' };
               addText(panel, '對帳：' + labels[reconciliation.status]);
-              if (!reconciliation.required) addText(panel, '此格式未納入本階段銀行 CSV 對帳。');
+              if (!reconciliation.required) addText(panel, '未宣告對帳範圍，未進行對帳驗證。');
               if (reconciliation.scope) {
                 const scope = reconciliation.scope;
                 addText(panel, '帳戶：' + scope.accountId + ' | 幣別：' + scope.currency + ' | 期間：' + scope.periodStart + ' 至 ' + scope.periodEnd);
@@ -608,7 +608,7 @@ const renderStatementImportPanel = (): string => `
 
           fileInput.addEventListener('change', () => {
             selectedFile = fileInput.files?.[0] ?? null;
-            reconciliationInputs.hidden = !selectedFile || !/\\.csv$/i.test(selectedFile.name);
+            reconciliationInputs.hidden = !selectedFile;
             resetPreview();
             resetPasswordState();
             previewButton.disabled = selectedFile === null;
@@ -662,11 +662,18 @@ const renderStatementImportPanel = (): string => `
                 fileName: selectedFile.name,
                 contentBase64: await base64For(selectedFile),
               };
-              if (/\\.csv$/i.test(selectedFile.name)) {
-                payload.reconciliation = { currency: currencyInput.value.trim() };
-                for (const input of reconciliationInputs.querySelectorAll('[data-reconciliation]')) {
-                  payload.reconciliation[input.dataset.reconciliation] = input.value.trim();
-                }
+              const reconciliationValues = {};
+              for (const input of reconciliationInputs.querySelectorAll('[data-reconciliation]')) {
+                reconciliationValues[input.dataset.reconciliation] = input.value.trim();
+              }
+              // Bank-header statements require reconciliation server-side in
+              // every format; other statements reconcile when the user
+              // declares any scope/balance field. Sending an all-empty
+              // declaration for a standard statement would block it, so it
+              // is only sent for CSV (legacy behaviour) or when filled in.
+              if (/\\.csv$/i.test(selectedFile.name)
+                || Object.values(reconciliationValues).some(value => value !== '')) {
+                payload.reconciliation = { currency: currencyInput.value.trim(), ...reconciliationValues };
               }
               if (passwordInput && passwordInput.value) {
                 payload.password = passwordInput.value;

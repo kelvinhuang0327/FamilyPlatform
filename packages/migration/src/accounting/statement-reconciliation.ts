@@ -39,15 +39,38 @@ export function readStatementReconciliationInput(value: unknown): AccountingStat
 const validPeriodDate = (value: string): boolean =>
   /^\d{4}-\d{2}-\d{2}$/.test(value) && isSupportedLegacyDate(value.replaceAll('-', '/'));
 
-export function reconcileBankCsv(
-  parsed: AccountingStatementParseResult,
-  input?: AccountingStatementReconciliationInput,
+export interface ReconcileStatementOptions {
+  /** Force required even when the source is not a bank-header statement. */
+  readonly required?: boolean;
+  readonly hasUnparsedRows?: boolean;
+}
+
+/**
+ * Reconcile any statement source (bank CSV/XLSX/PDF, standard rows with a
+ * declared scope, or Backup v2 transactions) against an explicit scope and
+ * opening/closing balances. Bank-header statements always require a match;
+ * other sources require one when the caller declares reconciliation input.
+ * Without a declaration the result is explicitly not required, never a
+ * fabricated match.
+ */
+export function reconcileStatementRows(
+  rows: readonly {
+    readonly rowNumber: number;
+    readonly date: string;
+    readonly type: 'income' | 'expense';
+    readonly amount: number;
+    readonly runningBalance?: number;
+    readonly accountId?: string;
+    readonly currency?: string;
+  }[],
+  input: AccountingStatementReconciliationInput | undefined,
+  options: ReconcileStatementOptions = {},
 ): AccountingStatementReconciliation {
-  const required = parsed.bankCsv === true;
+  const required = options.required === true || input !== undefined;
   if (!required) return {
     required: false, status: 'insufficient_data', openingBalance: null, sourceClosingBalance: null,
     expectedClosingBalance: null, difference: null, depositTotal: null, withdrawalTotal: null,
-    checkedRowCount: 0, reasons: ['unsupported_format'],
+    checkedRowCount: 0, reasons: ['reconciliation_not_requested'],
   };
   const reasons: string[] = [];
   const accountId = input?.accountId?.trim() ?? '';
@@ -62,15 +85,15 @@ export function reconcileBankCsv(
   if (!scope) reasons.push('missing_or_invalid_scope');
   if (opening === undefined) reasons.push('missing_or_invalid_opening_balance');
   if (closing === undefined) reasons.push('missing_or_invalid_closing_balance');
-  if (parsed.fileIssues.length || parsed.rejectedRows.length) reasons.push('unparsed_rows');
-  if (!parsed.acceptedRows.length) reasons.push('no_transactions');
+  if (options.hasUnparsedRows) reasons.push('unparsed_rows');
+  if (!rows.length) reasons.push('no_transactions');
   let deposits = 0;
   let withdrawals = 0;
   let running = opening;
   let previousDate = '';
   let firstMismatchRow: AccountingStatementReconciliation['firstMismatchRow'];
   let checkedRowCount = 0;
-  for (const row of parsed.acceptedRows) {
+  for (const row of rows) {
     const amount = statementMinorUnits(row.amount);
     const date = row.date.replaceAll('/', '-');
     if (scope && (date < scope.periodStart || date > scope.periodEnd)) reasons.push('outside_period');
@@ -121,3 +144,16 @@ export function reconcileBankCsv(
     ...(!scopeInvalid && firstMismatchRow ? { firstMismatchRow } : {}), reasons: [...new Set(reasons)],
   };
 }
+
+export function reconcileStatement(
+  parsed: AccountingStatementParseResult,
+  input?: AccountingStatementReconciliationInput,
+): AccountingStatementReconciliation {
+  return reconcileStatementRows(parsed.acceptedRows, input, {
+    required: parsed.bankStatement === true || parsed.bankCsv === true,
+    hasUnparsedRows: parsed.fileIssues.length > 0 || parsed.rejectedRows.length > 0,
+  });
+}
+
+/** Backwards-compatible name; bank statements in every format reconcile. */
+export const reconcileBankCsv = reconcileStatement;

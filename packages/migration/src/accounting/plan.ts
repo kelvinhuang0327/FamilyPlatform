@@ -48,7 +48,7 @@ export function planAccountingMigration(
     || preview.acceptedTransactions.some(transaction =>
       currencyByTransactionLegacyId[transaction.legacyId] !== reconciliation.scope!.currency))) {
     issues.push({ code: 'PREVIEW_HAS_ERRORS', path: '$.statement.reconciliation',
-      message: 'Bank CSV reconciliation must match, using the currency bound to its trusted preview.' });
+      message: 'Statement reconciliation must match, using the currency bound to its trusted preview.' });
   }
 
   // F12: explicit mapping or no commit. Missing, malformed (e.g. 'twd',

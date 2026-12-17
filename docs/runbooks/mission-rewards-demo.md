@@ -17,12 +17,20 @@ copies all existing `state` fields unchanged and adds `missionRewardState`.
 Malformed or newer-version data is not rewritten. The household time zone is a
 required input; the host must supply it from family settings.
 
-This is demo-only data flow. `reviewerId` is an audit label supplied by the
-caller, and `reviewMode: "demo-only"` is a scope marker, not authentication.
-Browser local storage can be edited and does not provide cross-device or
-multi-tab transaction guarantees. A production integration needs a trusted
-parent session plus a transactional server repository with a unique constraint
-on `(childId, missionId, localDate)` before it can grant authoritative XP.
+The local-storage adapter above is demo-only data flow. `reviewerId` is an
+audit label supplied by the caller, and `reviewMode: "demo-only"` is a scope
+marker, not authentication. Browser local storage can be edited and does not
+provide cross-device or multi-tab transaction guarantees.
+
+Authoritative XP lives in the server SQLite repository
+(`mission-sqlite-repository.ts`), reached only through the trusted parent
+session; the server derives XP from its own mission definitions and never
+accepts a client-supplied XP amount. `mission_rewards` enforces
+`UNIQUE (household_id, reward_id)`,
+`UNIQUE (household_id, child_id, mission_id, local_date)`, and
+`UNIQUE (household_id, submission_id)`, so repeated approvals — including a
+direct duplicate insert bypassing the repository — cannot grant XP twice for
+one daily key. The demo-only local-storage path grants no authoritative XP.
 
 ## Run the local SQLite demo
 
