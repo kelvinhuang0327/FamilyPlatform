@@ -306,7 +306,7 @@ test('F6: export -> restore drill round-trips every household and record shape',
 
   const data = exportInventoryShoppingStore(livePath, at('2026-12-16T12:00:00.000Z'));
   assert.equal(data.schema, 'inventory-shopping-export');
-  assert.equal(data.version, 1);
+  assert.equal(data.version, 2);
   assert.equal(data.inventory.length, 3);
   assert.equal(data.shopping.length, 4);
   assert.match(data.checksum, /^[0-9a-f]{64}$/);
@@ -349,8 +349,9 @@ test('F6: unknown schema/version and tampered exports are rejected without a tar
 
   const cases: Array<[string, unknown, RegExp]> = [
     ['unknown schema', { ...clone(), schema: 'someone-elses-export' }, /unknown schema or version/],
-    ['unknown version', { ...clone(), version: 2 }, /unknown schema or version/],
-    ['version as string', { ...clone(), version: '1' }, /unknown schema or version/],
+    ['unknown future version', { ...clone(), version: 3 }, /unknown schema or version/],
+    ['unknown version zero', { ...clone(), version: 0 }, /unknown schema or version/],
+    ['version as string', { ...clone(), version: '2' }, /unknown schema or version/],
     ['missing envelope key', (() => { const c = clone(); delete c.checksum; return c; })(), /malformed/],
     ['extra envelope key', { ...clone(), note: 'hi' }, /malformed/],
     ['tampered record', (() => {

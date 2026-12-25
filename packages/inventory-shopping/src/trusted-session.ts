@@ -43,6 +43,7 @@ export type InventoryShoppingAuditAction =
   | 'workspace.read'
   | 'inventory.create'
   | 'inventory.update'
+  | 'inventory.consume'
   | 'shopping.create'
   | 'shopping.select'
   | 'shopping.update'

@@ -11,8 +11,11 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { test } from 'node:test';
+import { exportInventoryShoppingStore, validateInventoryShoppingExport } from '../src/backup.js';
 import { startInventoryShoppingServer } from '../src/http-server.js';
-import { SqliteInventoryShoppingRepository } from '../src/repository.js';
+import {
+  SCHEMA_VERSION, SqliteInventoryShoppingRepository, isSupportedSchemaVersion,
+} from '../src/repository.js';
 import { createInventoryShoppingService } from '../src/service.js';
 
 // These tests pin the demo boundary documented in
@@ -75,23 +78,43 @@ test('F3: request-supplied household differing from the session is denied, nothi
   }
 });
 
-test('an unknown schema version is rejected without rewriting the file', (t) => {
+test('schema policy: versions 1 to 3 open, and any other version is rejected without rewriting the file', (t) => {
+  assert.equal(SCHEMA_VERSION, 3);
+  assert.deepEqual([0, 1, 2, 3, 4].filter(isSupportedSchemaVersion), [1, 2, 3]);
+
   const directory = mkdtempSync(join(tmpdir(), 'inventory-shopping-boundary-'));
   t.after(() => rmSync(directory, { recursive: true, force: true }));
-  const databaseFilePath = join(directory, 'future.sqlite');
-  const seeded = new DatabaseSync(databaseFilePath);
-  seeded.exec('PRAGMA user_version = 99;');
-  seeded.close();
+  for (const version of [-1, 4, 99]) {
+    const databaseFilePath = join(directory, `unknown${version}.sqlite`);
+    const seeded = new DatabaseSync(databaseFilePath);
+    seeded.exec(`PRAGMA user_version = ${version};`);
+    seeded.close();
 
-  assert.throws(
-    () => new SqliteInventoryShoppingRepository(databaseFilePath),
-    /incompatible schema/i,
-  );
+    assert.throws(
+      () => new SqliteInventoryShoppingRepository(databaseFilePath),
+      /incompatible schema/i,
+    );
 
-  const reopened = new DatabaseSync(databaseFilePath, { readOnly: true });
-  const row = reopened.prepare('PRAGMA user_version').get() as { user_version: number };
-  assert.equal(row.user_version, 99);
-  reopened.close();
+    const reopened = new DatabaseSync(databaseFilePath, { readOnly: true });
+    const row = reopened.prepare('PRAGMA user_version').get() as { user_version: number };
+    assert.equal(row.user_version, version);
+    reopened.close();
+  }
+});
+
+test('export policy: the store exports v2, and only v1 and v2 can be restored', (t) => {
+  const directory = mkdtempSync(join(tmpdir(), 'inventory-shopping-boundary-'));
+  t.after(() => rmSync(directory, { recursive: true, force: true }));
+  const databaseFilePath = join(directory, 'inventory-shopping.sqlite');
+  new SqliteInventoryShoppingRepository(databaseFilePath).close();
+  const data = exportInventoryShoppingStore(databaseFilePath);
+  assert.equal(data.version, 2);
+  for (const version of [1, 2]) {
+    assert.equal(validateInventoryShoppingExport({ ...data, version }).version, version);
+  }
+  for (const version of [0, 3, '1']) {
+    assert.throws(() => validateInventoryShoppingExport({ ...data, version }), /unknown schema or version/);
+  }
 });
 
 test('backup/restore drill: a copied database file restores the workspace after the live file is lost', (t) => {

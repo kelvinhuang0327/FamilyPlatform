@@ -64,9 +64,9 @@ test('Family Home exposes the current product areas and every entry reaches an e
       '/mission',
       '/accounting',
       '/gallery',
+      '/inventory-shopping',
       '/inventory',
       '/shopping-list',
-      '/inventory-shopping',
     ]);
 
     for (const route of [
@@ -109,5 +109,10 @@ test('Family Home renderer keeps the navigation contract independent of the serv
   assert.match(page, /href="\/mission"/);
   assert.match(page, /href="\/accounting"/);
   assert.match(page, /href="\/inventory-shopping"/);
+  // Only the main inventory page carries the badge.
+  assert.deepEqual(
+    [...page.matchAll(/data-testid="([^"]+)-badge">([^<]+)</g)].map(match => [match[1], match[2]]),
+    [['inventory-shopping-entry', 'Main inventory page']],
+  );
   assert.doesNotMatch(page, /rewards|history|pdf|parental/i);
 });

@@ -65,7 +65,7 @@ const getFormAction = (page: string, testId: string): string => {
 };
 
 const getClearUrl = (form: string): URL => {
-  const href = form.match(/<a\b[^>]*href="([^"]+)"[^>]*>Clear<\/a>/)?.[1];
+  const href = form.match(/<a\b[^>]*href="([^"]+)"[^>]*>清除<\/a>/)?.[1];
   assert.ok(href, 'expected Clear link');
   return new URL(href.replaceAll('&amp;', '&'), 'http://family-platform.test');
 };
@@ -115,9 +115,9 @@ test('low-stock inventory appears in search and purchase restocks to its target'
 
     const page = await getPage(app, '?q=oat&status=needed&inventory_q=carton');
     assert.match(page, /Oat milk/);
-    assert.match(page, /From low-stock inventory/);
+    assert.match(page, /低庫存自動加入/);
     assert.match(page, /4 cartons/);
-    assert.match(page, /Purchase &amp; restock/);
+    assert.match(page, /買到了，補滿庫存/);
 
     const itemId = page.match(/data-shopping-id="([^"]+)"/)?.[1];
     assert.equal(itemId, 'test-item-2');
@@ -134,15 +134,15 @@ test('low-stock inventory appears in search and purchase restocks to its target'
     assert.equal(purchasedUrl.searchParams.get('notice'), 'item-restocked');
 
     const afterPurchaseContext = await getPage(app, purchasedUrl.search);
-    assert.match(afterPurchaseContext, /Purchase recorded and inventory restocked to its target\./);
+    assert.match(afterPurchaseContext, /已記錄購買，庫存補到補貨目標。/);
     assert.match(getSearchForm(afterPurchaseContext, 'inventory-search-form'), /name="inventory_q" type="search" value="carton"/);
     const shoppingSearch = getSearchForm(afterPurchaseContext, 'shopping-list-search-form');
     assert.match(shoppingSearch, /name="q" type="search" value="oat"/);
     assert.match(shoppingSearch, /<option value="needed" selected>/);
     const afterPurchase = await getPage(app, '?q=oat&status=all&inventory_q=carton');
-    assert.match(afterPurchase, /Purchased/);
+    assert.match(afterPurchase, /data-testid="shopping-item-status">已購買</);
     assert.match(afterPurchase, /5 cartons/);
-    assert.match(afterPurchase, /In stock/);
+    assert.match(afterPurchase, /庫存充足/);
   } finally {
     await app.close();
   }
@@ -182,10 +182,10 @@ test('a selected inventory product joins the list and purchase adds the requeste
     assert.equal(renamed.status, 303);
 
     const neededPage = await getPage(app, '?q=rice&status=needed');
-    assert.match(neededPage, /Selected inventory product/);
+    assert.match(neededPage, /從庫存選取/);
     assert.match(neededPage, /Long grain rice/);
     assert.match(neededPage, /2 sacks/);
-    assert.match(neededPage, /Purchase &amp; update stock/);
+    assert.match(neededPage, /買到了，加回庫存/);
     const shoppingItemId = neededPage.match(/data-shopping-id="([^"]+)"/)?.[1];
     assert.equal(shoppingItemId, 'test-item-2');
 
@@ -194,7 +194,7 @@ test('a selected inventory product joins the list and purchase adds the requeste
     assert.equal(purchased.headers.get('location'), '/inventory-shopping?notice=product-purchased');
 
     const purchasedPage = await getPage(app, '?q=rice&status=purchased');
-    assert.match(purchasedPage, /Purchased/);
+    assert.match(purchasedPage, /data-testid="shopping-item-status">已購買</);
     assert.match(purchasedPage, /data-testid="inventory-on-hand">7 sacks/);
     const reorderForm = getSearchForm(purchasedPage, 'product-selection-form');
     assert.ok(reorderForm.includes('<option value="test-item-1">Long grain rice'));
@@ -251,8 +251,8 @@ test('product selection excludes open requests and does not duplicate a selected
 
     const neededPage = await getPage(app, '?status=needed');
     assert.equal((neededPage.match(/data-testid="shopping-item"/g) ?? []).length, 2);
-    assert.equal((neededPage.match(/Selected inventory product/g) ?? []).length, 1);
-    assert.equal((neededPage.match(/From low-stock inventory/g) ?? []).length, 1);
+    assert.equal((neededPage.match(/從庫存選取/g) ?? []).length, 1);
+    assert.equal((neededPage.match(/低庫存自動加入/g) ?? []).length, 1);
 
     const duplicateSelection = await postForm(app, '/inventory-shopping/items/from-inventory', {
       inventoryItemId: 'test-item-3',
@@ -461,9 +461,9 @@ test('inventory creation retains active filters and shows the matching low-stock
     assert.equal(createdUrl.searchParams.get('notice'), 'inventory-added');
 
     const createdPage = await getPage(app, createdUrl.search);
-    assert.match(createdPage, /Inventory item added\./);
+    assert.match(createdPage, /已新增庫存品項。/);
     assert.match(createdPage, /<h3>Oat milk<\/h3>/);
-    assert.match(createdPage, /From low-stock inventory/);
+    assert.match(createdPage, /低庫存自動加入/);
   } finally {
     await app.close();
   }
@@ -502,7 +502,7 @@ test('manual shopping creation retains active filters and shows the matching req
     assert.equal(createdUrl.searchParams.get('notice'), 'item-added');
 
     const createdPage = await getPage(app, createdUrl.search);
-    assert.match(createdPage, /Shopping item added\./);
+    assert.match(createdPage, /已加入採購清單。/);
     assert.match(createdPage, /<h3>Dish soap<\/h3>/);
     assert.match(createdPage, /name="inventory_q" type="search" value=" rice "/);
   } finally {
@@ -545,8 +545,8 @@ test('tracked-product shopping creation retains active filters and shows the mat
     assert.equal(createdUrl.searchParams.get('notice'), 'product-added');
 
     const createdPage = await getPage(app, createdUrl.search);
-    assert.match(createdPage, /Tracked product added to the shopping list\./);
-    assert.match(createdPage, /Selected inventory product/);
+    assert.match(createdPage, /已把庫存品項加入採購清單。/);
+    assert.match(createdPage, /從庫存選取/);
     assert.match(createdPage, /<h3>Tea<\/h3>/);
   } finally {
     await app.close();
@@ -566,7 +566,7 @@ test('invalid create submission retains active filter context on the error respo
     });
     assert.equal(invalid.status, 400);
     const errorPage = await invalid.text();
-    assert.match(errorPage, /Enter a valid quantity greater than zero\./);
+    assert.match(errorPage, /數量必須是大於 0 的數字。/);
     assert.match(getSearchForm(errorPage, 'inventory-search-form'), /name="inventory_q" type="search" value="rice"/);
     const shoppingSearch = getSearchForm(errorPage, 'shopping-list-search-form');
     assert.match(shoppingSearch, /name="q" type="search" value="dish"/);
@@ -620,7 +620,7 @@ test('inventory edits preserve both section filters after saves and validation e
     assert.equal(updatedUrl.searchParams.get('notice'), 'inventory-updated');
 
     const updatedPage = await getPage(app, updatedUrl.search);
-    assert.match(updatedPage, /Inventory updated\./);
+    assert.match(updatedPage, /庫存已更新，採購清單也同步調整。/);
     assert.match(getSearchForm(updatedPage, 'inventory-search-form'), /name="inventory_q" type="search" value=" rice "/);
     const shoppingSearch = getSearchForm(updatedPage, 'shopping-list-search-form');
     assert.match(shoppingSearch, /name="q" type="search" value="tea"/);
@@ -637,7 +637,7 @@ test('inventory edits preserve both section filters after saves and validation e
     });
     assert.equal(invalidUpdate.status, 400);
     const errorPage = await invalidUpdate.text();
-    assert.match(errorPage, /The restock target must be greater than the low-stock threshold\./);
+    assert.match(errorPage, /補貨目標必須大於低庫存門檻。/);
     assert.match(getSearchForm(errorPage, 'inventory-search-form'), /name="inventory_q" type="search" value=" rice "/);
     const errorShoppingSearch = getSearchForm(errorPage, 'shopping-list-search-form');
     assert.match(errorShoppingSearch, /name="q" type="search" value="tea"/);
@@ -732,8 +732,8 @@ test('manual items can be created, searched, edited, purchased, and removed', as
 
     const found = await getPage(app, '?q=dish&status=needed&inventory_q=rice');
     assert.match(found, /Dish soap/);
-    assert.match(found, /Manual item/);
-    assert.match(found, /Edit/);
+    assert.match(found, /手動新增/);
+    assert.match(found, />編輯<\/a>/);
     const itemId = found.match(/data-shopping-id="([^"]+)"/)?.[1];
     assert.equal(itemId, 'test-item-1');
 
@@ -750,7 +750,7 @@ test('manual items can be created, searched, edited, purchased, and removed', as
     assert.match(editPage, /shopping-item-edit-form/);
     const editForm = editPage.match(/<form\b[^>]*data-testid="shopping-item-edit-form"[^>]*>[\s\S]*?<\/form>/)?.[0];
     assert.ok(editForm, 'expected manual item edit form');
-    const cancelHref = editForm.match(/<a\b[^>]*href="([^"]+)"[^>]*>Cancel<\/a>/)?.[1];
+    const cancelHref = editForm.match(/<a\b[^>]*href="([^"]+)"[^>]*>取消<\/a>/)?.[1];
     assert.ok(cancelHref, 'expected Cancel link');
     const cancelUrl = new URL(cancelHref.replaceAll('&amp;', '&'), app.baseUrl);
     assert.equal(cancelUrl.searchParams.get('q'), 'dish');
@@ -784,7 +784,7 @@ test('manual items can be created, searched, edited, purchased, and removed', as
     assert.equal(updatedUrl.searchParams.get('notice'), 'item-updated');
 
     const searchedAfterEdit = await getPage(app, updatedUrl.search);
-    assert.match(searchedAfterEdit, /Shopping item updated\./);
+    assert.match(searchedAfterEdit, /採購項目已更新。/);
     assert.match(getSearchForm(searchedAfterEdit, 'inventory-search-form'), /name="inventory_q" type="search" value="rice"/);
     const shoppingSearch = getSearchForm(searchedAfterEdit, 'shopping-list-search-form');
     assert.match(shoppingSearch, /name="q" type="search" value="dish"/);
@@ -804,13 +804,13 @@ test('manual items can be created, searched, edited, purchased, and removed', as
     assert.equal(purchasedUrl.searchParams.get('inventory_q'), 'rice');
     assert.equal(purchasedUrl.searchParams.get('notice'), 'item-purchased');
     const noticedPurchasePage = await getPage(app, purchasedUrl.search);
-    assert.match(noticedPurchasePage, /Item purchased\./);
+    assert.match(noticedPurchasePage, /已標記為買到。/);
     assert.match(getSearchForm(noticedPurchasePage, 'inventory-search-form'), /name="inventory_q" type="search" value="rice"/);
     const noticedShoppingSearch = getSearchForm(noticedPurchasePage, 'shopping-list-search-form');
     assert.match(noticedShoppingSearch, /name="q" type="search" value="dish"/);
     assert.match(noticedShoppingSearch, /<option value="needed" selected>/);
     const purchasedPage = await getPage(app, '?q=dish&status=purchased&inventory_q=rice');
-    assert.match(purchasedPage, /Purchased/);
+    assert.match(purchasedPage, /data-testid="shopping-item-status">已購買</);
 
     const second = await postForm(app, '/inventory-shopping/items', {
       name: 'Trash bags',
@@ -832,12 +832,12 @@ test('manual items can be created, searched, edited, purchased, and removed', as
     assert.equal(removedUrl.searchParams.get('inventory_q'), 'rice');
     assert.equal(removedUrl.searchParams.get('notice'), 'item-removed');
     const afterRemove = await getPage(app, removedUrl.search);
-    assert.match(afterRemove, /Shopping item removed\./);
+    assert.match(afterRemove, /已移除採購項目。/);
     assert.match(getSearchForm(afterRemove, 'inventory-search-form'), /name="inventory_q" type="search" value="rice"/);
     const removedShoppingSearch = getSearchForm(afterRemove, 'shopping-list-search-form');
     assert.match(removedShoppingSearch, /name="q" type="search" value="trash"/);
     assert.match(removedShoppingSearch, /<option value="needed" selected>/);
-    assert.match(afterRemove, /No shopping items match your search/);
+    assert.match(afterRemove, /沒有符合搜尋的採購項目/);
     assert.doesNotMatch(afterRemove, /Trash bags/);
   } finally {
     await app.close();
@@ -872,8 +872,8 @@ test('inventory and shopping changes persist when the local server restarts', as
     const restored = await getPage(secondApp, '?q=rice&status=purchased');
     assert.match(restored, /Rice/);
     assert.match(restored, /3 kg/);
-    assert.match(restored, /Purchased/);
-    assert.match(restored, /In stock/);
+    assert.match(restored, /data-testid="shopping-item-status">已購買</);
+    assert.match(restored, /庫存充足/);
   } finally {
     if (firstApp !== undefined) await firstApp.close();
     if (secondApp !== undefined) await secondApp.close();
@@ -936,7 +936,7 @@ test('schema v1 migrates stored inventory and shopping requests to linked-produc
     const migratedAtStartup = new DatabaseSync(databaseFilePath, { readOnly: true });
     try {
       const version = migratedAtStartup.prepare('PRAGMA user_version').get() as { user_version: number };
-      assert.equal(version.user_version, 2);
+      assert.equal(version.user_version, 3);
       const inventoryRows = migratedAtStartup.prepare(
         'SELECT household_id, item_id, payload FROM pantry_inventory_items ORDER BY entry_order',
       ).all() as Array<{ household_id: string; item_id: string; payload: string }>;
@@ -982,7 +982,7 @@ test('schema v1 migrates stored inventory and shopping requests to linked-produc
     const page = await getPage(app, '?status=needed');
     assert.match(page, /Rice/);
     assert.match(page, /4 bags/);
-    assert.match(page, /From low-stock inventory/);
+    assert.match(page, /低庫存自動加入/);
     assert.match(page, /data-testid="product-selection-empty"/);
     assert.doesNotMatch(page, /value="legacy-rice"/);
     await app.close();
@@ -990,14 +990,14 @@ test('schema v1 migrates stored inventory and shopping requests to linked-produc
     const restoredPage = await getPage(app, '?status=needed');
     assert.match(restoredPage, /Rice/);
     assert.match(restoredPage, /4 bags/);
-    assert.match(restoredPage, /From low-stock inventory/);
+    assert.match(restoredPage, /低庫存自動加入/);
     await app.close();
     app = undefined;
 
     const durable = new DatabaseSync(databaseFilePath, { readOnly: true });
     try {
       const version = durable.prepare('PRAGMA user_version').get() as { user_version: number };
-      assert.equal(version.user_version, 2);
+      assert.equal(version.user_version, 3);
       const inventoryRows = durable.prepare(
         'SELECT payload FROM pantry_inventory_items WHERE household_id = ? AND item_id = ?',
       ).all('test-household', 'legacy-rice') as Array<{ payload: string }>;
@@ -1035,7 +1035,7 @@ test('invalid inventory thresholds are rejected without adding stock', async () 
     });
     assert.equal(invalid.status, 400);
     const page = await invalid.text();
-    assert.match(page, /restock target must be greater than the low-stock threshold/);
+    assert.match(page, /補貨目標必須大於低庫存門檻/);
     assert.doesNotMatch(page, /Coffee/);
   } finally {
     await app.close();
@@ -1054,7 +1054,7 @@ test('cross-site form writes are rejected', async () => {
       body: new URLSearchParams({ name: 'Unwanted item', quantity: '1', unit: 'units' }),
     });
     assert.equal(response.status, 403);
-    assert.match(await response.text(), /form origin is not allowed/);
+    assert.match(await response.text(), /不接受這個來源送出的表單/);
     assert.doesNotMatch(await getPage(app), /Unwanted item/);
   } finally {
     await app.close();

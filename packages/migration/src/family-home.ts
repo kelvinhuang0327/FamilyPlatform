@@ -10,6 +10,8 @@ interface FamilyHomeCard {
   readonly title: string;
   readonly description: string;
   readonly testId: string;
+  /** Short label that marks the card to use first among similar ones. */
+  readonly badge?: string;
 }
 
 const CARDS: readonly FamilyHomeCard[] = [
@@ -44,29 +46,31 @@ const CARDS: readonly FamilyHomeCard[] = [
     testId: 'gallery-entry',
   },
   {
+    href: '/inventory-shopping',
+    title: 'Inventory & Shopping',
+    description: 'See stock, use up what expires soon, and restock from one shopping list.',
+    testId: 'inventory-shopping-entry',
+    badge: 'Main inventory page',
+  },
+  {
     href: '/inventory',
     title: 'Household Inventory',
-    description: 'Track household supplies, low stock, and expiry dates.',
+    description: 'Track household supplies, low stock, and expiry dates. Keeps its own separate records.',
     testId: 'household-inventory-entry',
   },
   {
     href: '/shopping-list',
     title: 'Household Shopping List',
-    description: 'Review the supplies your household needs to replenish.',
+    description: 'Review the supplies your household needs to replenish. Keeps its own separate records.',
     testId: 'household-shopping-list-entry',
-  },
-  {
-    href: '/inventory-shopping',
-    title: 'Inventory & Shopping',
-    description: 'Track household stock and turn low inventory into a shopping reminder.',
-    testId: 'inventory-shopping-entry',
   },
 ];
 
-const renderCard = ({ href, title, description, testId }: FamilyHomeCard): string => `
+const renderCard = ({ href, title, description, testId, badge }: FamilyHomeCard): string => `
       <a class="product-card" href="${escapeHtml(href)}" data-testid="${escapeHtml(testId)}">
         <span class="product-card-icon" aria-hidden="true">→</span>
         <span>
+          ${badge === undefined ? '' : `<span class="product-card-badge" data-testid="${escapeHtml(testId)}-badge">${escapeHtml(badge)}</span>`}
           <strong>${escapeHtml(title)}</strong>
           <span class="product-card-description">${escapeHtml(description)}</span>
         </span>
@@ -95,6 +99,7 @@ export const renderFamilyHomePage = (): string => `<!doctype html>
       .product-card-icon { display: grid; flex: 0 0 2.6rem; place-items: center; width: 2.6rem; height: 2.6rem; border-radius: .9rem; color: #fff; background: #3e8dad; font-size: 1.4rem; font-weight: 900; }
       .product-card strong, .product-card-description { display: block; }
       .product-card strong { margin: .15rem 0 .55rem; font-size: 1.25rem; }
+      .product-card-badge { display: inline-block; padding: .2rem .6rem; border-radius: 999px; color: #fff; background: #2b6f8d; font-size: .75rem; font-weight: 800; }
       .product-card-description { color: #60738a; line-height: 1.55; }
       @media (max-width: 760px) { .product-grid { grid-template-columns: 1fr; } .product-card { min-height: auto; } }
       @media (max-width: 480px) { .page { width: min(calc(100% - 1rem), 72rem); padding-top: 1.25rem; } .hero { margin-bottom: 1.25rem; } }

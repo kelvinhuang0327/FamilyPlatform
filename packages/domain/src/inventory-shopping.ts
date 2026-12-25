@@ -8,6 +8,18 @@ export interface PantryInventoryItem {
   readonly restockTo: number;
   readonly createdAt: number;
   readonly updatedAt: number;
+  /** Where the item is kept, e.g. a fridge or cupboard. */
+  readonly location?: string;
+  /** Calendar date (YYYY-MM-DD) the item expires on. */
+  readonly expiresOn?: string;
+}
+
+/** An in-stock item that has expired or expires within the due-soon window. */
+export interface PantryExpiryAlert {
+  readonly item: PantryInventoryItem;
+  readonly state: 'expired' | 'due_soon';
+  /** Negative once expired, 0 on the expiry date itself. */
+  readonly daysUntilExpiry: number;
 }
 
 export type ShoppingListSource = 'inventory' | 'manual';
@@ -31,6 +43,10 @@ export interface ShoppingListItem {
 export interface InventoryShoppingWorkspace {
   readonly inventory: readonly PantryInventoryItem[];
   readonly selectableProducts: readonly PantryInventoryItem[];
+  /** Expired and due-soon items, soonest first; follows the location filter only. */
+  readonly expiryAlerts: readonly PantryExpiryAlert[];
+  /** Every location in use in the household, regardless of filters. */
+  readonly locations: readonly string[];
   readonly shoppingList: readonly ShoppingListItem[];
   readonly lowStockCount: number;
   readonly neededCount: number;

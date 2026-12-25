@@ -1,13 +1,14 @@
 import { createHash } from 'node:crypto';
+import { isValidHouseholdInventoryDate } from '@family-platform/domain';
 import type { PantryInventoryItem, ShoppingListItem } from '@family-platform/domain';
 import type { InventoryShoppingRepository } from './repository.js';
 
 /**
  * F2: canonical-surface data migration design + synthetic rehearsal.
  *
- * F1 (which of the three inventory/shopping surfaces is canonical) is NOT
- * decided yet, so this module deliberately supports both directions and
- * never touches a real database on its own:
+ * F1 default: `/inventory-shopping` is the main surface. That default can
+ * still be reversed, so this module keeps both directions and never touches
+ * a real database on its own:
  *
  * - `planCanonicalMigration` is pure: it turns source records from the
  *   non-canonical surface(s) into deterministic target records plus an
@@ -20,8 +21,8 @@ import type { InventoryShoppingRepository } from './repository.js';
  *   and a pre-existing different record under the same id is reported as a
  *   conflict instead of being overwritten.
  *
- * Running this against production data is out of scope until F1 is decided
- * and a separate, approved migration run is scheduled. See
+ * Running this against production data needs a separate, approved migration
+ * run. See
  * docs/runbooks/canonical-inventory-migration.md.
  */
 
@@ -67,10 +68,9 @@ export interface CanonicalMigrationPolicy {
    */
   readonly deriveRestockTo?: (record: HouseholdInventorySourceRecord) => number;
   /**
-   * Field names the caller accepts losing in this direction, e.g.
-   * 'location'/'expiresOn' towards inventory-shopping, or
-   * 'unit'/'restockTo'/'status'/'purchasedAt' towards household surfaces.
-   * Unacknowledged lossy fields block the plan.
+   * Field names the caller accepts losing: 'unit'/'restockTo'/'status'/
+   * 'purchasedAt' towards household surfaces. Nothing is lost towards
+   * inventory-shopping. Unacknowledged lossy fields block the plan.
    */
   readonly acknowledgedLossyFields?: readonly string[];
 }
@@ -129,6 +129,19 @@ export const canonicalMigrationTargetId = (
 
 const isFiniteNonNegative = (value: number): boolean =>
   Number.isFinite(value) && value >= 0;
+
+/** `location` and `expiresOn` exist on both sides and are carried over as they are. */
+const storageDetails = (
+  { location, expiresOn }: { readonly location?: string; readonly expiresOn?: string },
+): { readonly location?: string; readonly expiresOn?: string } => ({
+  ...(location === undefined ? {} : { location }),
+  ...(expiresOn === undefined ? {} : { expiresOn }),
+});
+
+const hasValidStorageDetails = (
+  { location, expiresOn }: { readonly location?: string; readonly expiresOn?: string },
+): boolean => (location === undefined || location.trim() !== '')
+  && (expiresOn === undefined || isValidHouseholdInventoryDate(expiresOn));
 
 const digestOf = (value: unknown): string =>
   createHash('sha256').update(JSON.stringify(value)).digest('hex');
@@ -202,13 +215,12 @@ export function planCanonicalMigration(input: CanonicalMigrationInput): Canonica
       if (!claimSourceId(surface, record.id)) continue;
       if (record.householdId !== input.householdId || record.name.trim() === ''
         || !isFiniteNonNegative(record.quantity)
-        || !isFiniteNonNegative(record.minimumQuantity)) {
+        || !isFiniteNonNegative(record.minimumQuantity)
+        || !hasValidStorageDetails(record)) {
         issue('invalid_record', true, surface, record.id,
-          'Record is outside the target household or has an empty name / invalid quantity.');
+          'Record is outside the target household or has an empty name / invalid quantity, location, or expiry date.');
         continue;
       }
-      if (record.location !== undefined) lossy(surface, record.id, 'location');
-      if (record.expiresOn !== undefined) lossy(surface, record.id, 'expiresOn');
       if (defaultUnit === undefined || defaultUnit.trim() === '') {
         issue('missing_policy', true, surface, record.id,
           'policy.defaultUnit is required: household inventory has no unit concept.');
@@ -233,6 +245,7 @@ export function planCanonicalMigration(input: CanonicalMigrationInput): Canonica
         restockTo,
         createdAt: record.createdAt,
         updatedAt: record.updatedAt,
+        ...storageDetails(record),
       });
     }
 
@@ -285,9 +298,10 @@ export function planCanonicalMigration(input: CanonicalMigrationInput): Canonica
       if (!claimSourceId(surface, record.itemId)) continue;
       if (record.householdId !== input.householdId || record.name.trim() === ''
         || !isFiniteNonNegative(record.onHand)
-        || !isFiniteNonNegative(record.lowStockAt)) {
+        || !isFiniteNonNegative(record.lowStockAt)
+        || !hasValidStorageDetails(record)) {
         issue('invalid_record', true, surface, record.itemId,
-          'Record is outside the target household or has an empty name / invalid quantity.');
+          'Record is outside the target household or has an empty name / invalid quantity, location, or expiry date.');
         continue;
       }
       lossy(surface, record.itemId, 'unit');
@@ -302,6 +316,7 @@ export function planCanonicalMigration(input: CanonicalMigrationInput): Canonica
         minimumQuantity: record.lowStockAt,
         createdAt: record.createdAt,
         updatedAt: record.updatedAt,
+        ...storageDetails(record),
       });
     }
 

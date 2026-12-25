@@ -2,8 +2,11 @@ import { createHash, randomUUID } from 'node:crypto';
 import { constants, copyFileSync, existsSync, linkSync, mkdirSync, readdirSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { basename, dirname, join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
+import { isValidHouseholdInventoryDate } from '@family-platform/domain';
 import type { PantryInventoryItem, ShoppingListItem } from '@family-platform/domain';
-import { InventoryShoppingRepositoryError, SCHEMA_VERSION, SqliteInventoryShoppingRepository } from './repository.js';
+import {
+  InventoryShoppingRepositoryError, isSupportedSchemaVersion, SqliteInventoryShoppingRepository,
+} from './repository.js';
 
 const SNAPSHOT_PATTERN = /^inventory-shopping-\d{8}T\d{9}Z\.sqlite$/;
 export const DEFAULT_BACKUP_KEEP = 7;
@@ -59,14 +62,19 @@ const publishExclusive = (partialPath: string, targetPath: string, existsMessage
 const newestSnapshotName = (directory: string): string | undefined =>
   readdirSync(directory).filter(name => SNAPSHOT_PATTERN.test(name)).sort().at(-1);
 
-/** Throws unless the file is a complete, current-schema inventory/shopping store. */
+/**
+ * Throws unless the file is a complete inventory/shopping store of a schema
+ * this build can open. Older supported versions pass, so a snapshot taken
+ * before an upgrade stays restorable (it upgrades when the store is opened)
+ * and a store can be backed up before its first upgrade.
+ */
 export const verifyInventoryShoppingSnapshot = (snapshotPath: string): void => {
   let database: DatabaseSync | undefined;
   try {
     database = new DatabaseSync(snapshotPath, { readOnly: true });
     const integrity = database.prepare('PRAGMA integrity_check').get() as Record<string, unknown> | undefined;
     const version = database.prepare('PRAGMA user_version').get() as Record<string, unknown> | undefined;
-    if (integrity?.integrity_check !== 'ok' || version?.user_version !== SCHEMA_VERSION) throw new Error('invalid');
+    if (integrity?.integrity_check !== 'ok' || !isSupportedSchemaVersion(version?.user_version)) throw new Error('invalid');
   } catch {
     throw fail('The backup snapshot is not a valid inventory and shopping list store.');
   } finally {
@@ -187,11 +195,14 @@ export const restoreInventoryShoppingSnapshot = (snapshotPath: string, targetDat
  * tests, and against a real snapshot copy before trusting a backup.
  */
 export const INVENTORY_SHOPPING_EXPORT_SCHEMA = 'inventory-shopping-export';
-export const INVENTORY_SHOPPING_EXPORT_VERSION = 1;
+/** v2 adds the optional inventory fields `location` and `expiresOn`. */
+export const INVENTORY_SHOPPING_EXPORT_VERSION = 2;
+/** Export versions that can still be restored. */
+export type InventoryShoppingExportVersion = 1 | typeof INVENTORY_SHOPPING_EXPORT_VERSION;
 
 export interface InventoryShoppingExport {
   readonly schema: typeof INVENTORY_SHOPPING_EXPORT_SCHEMA;
-  readonly version: typeof INVENTORY_SHOPPING_EXPORT_VERSION;
+  readonly version: InventoryShoppingExportVersion;
   readonly exportedAt: string;
   readonly inventory: readonly PantryInventoryItem[];
   readonly shopping: readonly ShoppingListItem[];
@@ -225,20 +236,27 @@ const isNonEmptyString = (value: unknown): value is string =>
 const isFiniteNonNegative = (value: unknown): value is number =>
   typeof value === 'number' && Number.isFinite(value) && value >= 0;
 
-const normalizeInventoryItem = (value: unknown): PantryInventoryItem => {
+const normalizeInventoryItem = (value: unknown, version: InventoryShoppingExportVersion): PantryInventoryItem => {
+  const optionalKeys = version === 1 || !isPlainRecord(value)
+    ? []
+    : ['location', 'expiresOn'].filter(key => value[key] !== undefined);
   if (!isPlainRecord(value)
-    || !hasExactKeys(value, ['householdId', 'itemId', 'name', 'unit', 'onHand', 'lowStockAt', 'restockTo', 'createdAt', 'updatedAt'])
+    || !hasExactKeys(value, ['householdId', 'itemId', 'name', 'unit', 'onHand', 'lowStockAt', 'restockTo', 'createdAt', 'updatedAt', ...optionalKeys])
     || !isNonEmptyString(value.householdId) || !isNonEmptyString(value.itemId)
     || !isNonEmptyString(value.name) || !isNonEmptyString(value.unit)
     || !isFiniteNonNegative(value.onHand) || !isFiniteNonNegative(value.lowStockAt)
     || !isFiniteNonNegative(value.restockTo)
-    || !isFiniteNonNegative(value.createdAt) || !isFiniteNonNegative(value.updatedAt)) {
+    || !isFiniteNonNegative(value.createdAt) || !isFiniteNonNegative(value.updatedAt)
+    || (value.location !== undefined && !isNonEmptyString(value.location))
+    || (value.expiresOn !== undefined && !isValidHouseholdInventoryDate(value.expiresOn))) {
     throw exportFail('The backup export contains a malformed inventory record.');
   }
   return {
     householdId: value.householdId, itemId: value.itemId, name: value.name, unit: value.unit,
     onHand: value.onHand, lowStockAt: value.lowStockAt, restockTo: value.restockTo,
     createdAt: value.createdAt, updatedAt: value.updatedAt,
+    ...(value.location === undefined ? {} : { location: value.location }),
+    ...(value.expiresOn === undefined ? {} : { expiresOn: value.expiresOn }),
   };
 };
 
@@ -285,7 +303,7 @@ export const validateInventoryShoppingExport = (value: unknown): InventoryShoppi
     throw exportFail('The backup export envelope is malformed.');
   }
   if (value.schema !== INVENTORY_SHOPPING_EXPORT_SCHEMA
-    || value.version !== INVENTORY_SHOPPING_EXPORT_VERSION) {
+    || (value.version !== 1 && value.version !== INVENTORY_SHOPPING_EXPORT_VERSION)) {
     throw exportFail('The backup export has an unknown schema or version; refusing to restore.');
   }
   if (!isNonEmptyString(value.exportedAt) || Number.isNaN(Date.parse(value.exportedAt))
@@ -293,7 +311,8 @@ export const validateInventoryShoppingExport = (value: unknown): InventoryShoppi
     || typeof value.checksum !== 'string') {
     throw exportFail('The backup export envelope is malformed.');
   }
-  const inventory = value.inventory.map(normalizeInventoryItem);
+  const { version } = value;
+  const inventory = value.inventory.map(item => normalizeInventoryItem(item, version));
   const shopping = value.shopping.map(normalizeShoppingItem);
   if (exportChecksum(inventory, shopping) !== value.checksum) {
     throw exportFail('The backup export checksum does not match its records; refusing to restore.');
@@ -326,7 +345,7 @@ export const validateInventoryShoppingExport = (value: unknown): InventoryShoppi
   }
   return {
     schema: INVENTORY_SHOPPING_EXPORT_SCHEMA,
-    version: INVENTORY_SHOPPING_EXPORT_VERSION,
+    version,
     exportedAt: value.exportedAt,
     inventory,
     shopping,
@@ -361,7 +380,8 @@ export const exportInventoryShoppingStore = (
         }
         return payload;
       });
-    const inventory = readPayloads('pantry_inventory_items').map(normalizeInventoryItem);
+    const inventory = readPayloads('pantry_inventory_items')
+      .map(item => normalizeInventoryItem(item, INVENTORY_SHOPPING_EXPORT_VERSION));
     const shopping = readPayloads('shopping_list_items').map(normalizeShoppingItem);
     return validateInventoryShoppingExport({
       schema: INVENTORY_SHOPPING_EXPORT_SCHEMA,

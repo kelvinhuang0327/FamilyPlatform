@@ -4,7 +4,19 @@ import { DatabaseSync } from 'node:sqlite';
 import type { PantryInventoryItem, ShoppingListItem } from '@family-platform/domain';
 import { InventoryShoppingError } from './errors.js';
 
-export const SCHEMA_VERSION = 2;
+/**
+ * v1: one open low-stock request per inventory item.
+ * v2: one open request of any source per linked product.
+ * v3: inventory payloads may carry `location` and `expiresOn`. Rows keep
+ *     their shape; the version moves so an older build, which would drop or
+ *     reject those fields, refuses the store instead of opening it.
+ */
+export const SCHEMA_VERSION = 3;
+
+/** A store version this build can open, upgrading it in place if older. */
+export const isSupportedSchemaVersion = (version: unknown): version is number =>
+  typeof version === 'number' && Number.isInteger(version) && version >= 1 && version <= SCHEMA_VERSION;
+
 const OPERATION_FAILURE = 'The inventory and shopping list store could not complete the operation.';
 const INCOMPATIBLE_SCHEMA = 'The inventory and shopping list store has an incompatible schema.';
 const MALFORMED_RECORD = 'Stored inventory or shopping list data is malformed.';
@@ -53,58 +65,62 @@ const databaseCall = <T>(operation: () => T): T => {
   }
 };
 
+const LINKED_PRODUCT_INDEX = [
+  'CREATE UNIQUE INDEX IF NOT EXISTS shopping_list_one_open_linked_product',
+  '  ON shopping_list_items (household_id, inventory_item_id)',
+  "  WHERE inventory_item_id IS NOT NULL AND status = 'needed';",
+].join('\n');
+
+const CREATE_SCHEMA = [
+  'CREATE TABLE IF NOT EXISTS pantry_inventory_items (',
+  '  entry_order INTEGER PRIMARY KEY,',
+  '  household_id TEXT NOT NULL,',
+  '  item_id TEXT NOT NULL,',
+  '  payload TEXT NOT NULL',
+  ') STRICT;',
+  'CREATE UNIQUE INDEX IF NOT EXISTS pantry_inventory_items_identity',
+  '  ON pantry_inventory_items (household_id, item_id);',
+  'CREATE TABLE IF NOT EXISTS shopping_list_items (',
+  '  entry_order INTEGER PRIMARY KEY,',
+  '  household_id TEXT NOT NULL,',
+  '  item_id TEXT NOT NULL,',
+  "  source TEXT NOT NULL CHECK (source IN ('inventory', 'manual')),",
+  '  inventory_item_id TEXT,',
+  "  status TEXT NOT NULL CHECK (status IN ('needed', 'purchased')),",
+  '  payload TEXT NOT NULL',
+  ') STRICT;',
+  'CREATE UNIQUE INDEX IF NOT EXISTS shopping_list_items_identity',
+  '  ON shopping_list_items (household_id, item_id);',
+  LINKED_PRODUCT_INDEX,
+  'CREATE INDEX IF NOT EXISTS shopping_list_household_status',
+  '  ON shopping_list_items (household_id, status, entry_order);',
+].join('\n');
+
+const readSchemaVersion = (database: DatabaseSync): number => {
+  const { user_version: version } = database.prepare('PRAGMA user_version').get() as Record<string, unknown>;
+  if (version !== 0 && !isSupportedSchemaVersion(version)) throw publicError(INCOMPATIBLE_SCHEMA);
+  return version;
+};
+
+/** Creates or upgrades the store in one transaction: it ends at the current version or untouched. */
 const initializeDatabase = (database: DatabaseSync): void => {
-  const versionRow = database.prepare('PRAGMA user_version').get() as Record<string, unknown>;
-  const version = versionRow.user_version;
-  if (typeof version !== 'number' || !Number.isInteger(version)) {
-    throw publicError(INCOMPATIBLE_SCHEMA);
-  }
-  if (version !== 0 && version !== 1 && version !== SCHEMA_VERSION) {
-    throw publicError(INCOMPATIBLE_SCHEMA);
-  }
-  if (version === SCHEMA_VERSION) return;
+  if (readSchemaVersion(database) === SCHEMA_VERSION) return;
 
-  if (version === 1) {
-    database.exec([
-      'BEGIN IMMEDIATE;',
-      'DROP INDEX IF EXISTS shopping_list_one_open_inventory_item;',
-      'CREATE UNIQUE INDEX IF NOT EXISTS shopping_list_one_open_linked_product',
-      '  ON shopping_list_items (household_id, inventory_item_id)',
-      "  WHERE inventory_item_id IS NOT NULL AND status = 'needed';",
-      'PRAGMA user_version = 2;',
-      'COMMIT;',
-    ].join('\n'));
-    return;
+  database.exec('BEGIN IMMEDIATE');
+  try {
+    // Re-read under the write lock: another process may have just upgraded.
+    const version = readSchemaVersion(database);
+    if (version === 0) {
+      database.exec(CREATE_SCHEMA);
+    } else if (version === 1) {
+      database.exec(`DROP INDEX IF EXISTS shopping_list_one_open_inventory_item;\n${LINKED_PRODUCT_INDEX}`);
+    }
+    database.exec(`PRAGMA user_version = ${SCHEMA_VERSION}`);
+    database.exec('COMMIT');
+  } catch (error) {
+    if (database.isTransaction) database.exec('ROLLBACK');
+    throw error;
   }
-
-  database.exec([
-    'BEGIN IMMEDIATE;',
-    'CREATE TABLE IF NOT EXISTS pantry_inventory_items (',
-    '  entry_order INTEGER PRIMARY KEY,',
-    '  household_id TEXT NOT NULL,',
-    '  item_id TEXT NOT NULL,',
-    '  payload TEXT NOT NULL',
-    ') STRICT;',
-    'CREATE UNIQUE INDEX IF NOT EXISTS pantry_inventory_items_identity',
-    '  ON pantry_inventory_items (household_id, item_id);',
-    'CREATE TABLE IF NOT EXISTS shopping_list_items (',
-    '  entry_order INTEGER PRIMARY KEY,',
-    '  household_id TEXT NOT NULL,',
-    '  item_id TEXT NOT NULL,',
-    "  source TEXT NOT NULL CHECK (source IN ('inventory', 'manual')),",
-    '  inventory_item_id TEXT,',
-    "  status TEXT NOT NULL CHECK (status IN ('needed', 'purchased')),",
-    '  payload TEXT NOT NULL',
-    ') STRICT;',
-    'CREATE UNIQUE INDEX IF NOT EXISTS shopping_list_items_identity',
-    '  ON shopping_list_items (household_id, item_id);',
-    'CREATE UNIQUE INDEX IF NOT EXISTS shopping_list_one_open_linked_product',
-    "  ON shopping_list_items (household_id, inventory_item_id) WHERE inventory_item_id IS NOT NULL AND status = 'needed';",
-    'CREATE INDEX IF NOT EXISTS shopping_list_household_status',
-    '  ON shopping_list_items (household_id, status, entry_order);',
-    'PRAGMA user_version = 2;',
-    'COMMIT;',
-  ].join('\n'));
 };
 
 export interface InventoryShoppingRepositoryTransaction {

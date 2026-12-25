@@ -2,10 +2,13 @@
 
 Status: **design and rehearsal only.** F1 — which of the three surfaces is
 canonical (`/inventory-shopping`, `/inventory`, `/shopping-list`; see
-`inventory-shopping-product-boundary.md`) — is not decided yet. Nothing here
-reads or writes real household data, deletes a surface, or presumes the F1
-outcome. Implementation: `packages/inventory-shopping/src/canonical-migration.ts`,
-covered by `packages/inventory-shopping/test/canonical-migration-csrf.test.ts`.
+`inventory-shopping-product-boundary.md`) — defaults to `/inventory-shopping`
+and can still be changed. Nothing here reads or writes real household data or
+deletes a surface. Implementation:
+`packages/inventory-shopping/src/canonical-migration.ts`, covered by
+`packages/inventory-shopping/test/canonical-migration-csrf.test.ts` and, from
+a real `/inventory` store to the page, by
+`packages/migration/test/inventory-shopping-shell-integration.test.ts`.
 
 ## Design
 
@@ -24,12 +27,12 @@ change can be reviewed before anything is written:
    records are skipped, and a different record already sitting under a
    planned id is reported as a conflict and **never overwritten**.
 
-Both directions are supported until F1 is decided:
+Both directions stay supported while the default can still be changed:
 
 | Direction | Inventory mapping | Shopping mapping | Lossy fields (blocking unless acknowledged) |
 | --- | --- | --- | --- |
-| household surfaces → inventory-shopping | `quantity→onHand`, `minimumQuantity→lowStockAt`, unit from `policy.defaultUnit`, `restockTo` from `policy.deriveRestockTo` | `itemName→name`, `requestedQuantity→quantity`, link remapped to the migrated inventory id, status `needed` | `location`, `expiresOn` |
-| inventory-shopping → household surfaces | `onHand→quantity`, `lowStockAt→minimumQuantity` | `name→itemName`, `quantity→requestedQuantity`, link remapped | `unit`, `restockTo`, non-`needed` `status`, `purchasedAt` |
+| household surfaces → inventory-shopping | `quantity→onHand`, `minimumQuantity→lowStockAt`, unit from `policy.defaultUnit`, `restockTo` from `policy.deriveRestockTo` | `itemName→name`, `requestedQuantity→quantity`, link remapped to the migrated inventory id, status `needed` | none; `location` and `expiresOn` are carried over |
+| inventory-shopping → household surfaces | `onHand→quantity`, `lowStockAt→minimumQuantity`, `location` and `expiresOn` carried over | `name→itemName`, `quantity→requestedQuantity`, link remapped | `unit`, `restockTo`, non-`needed` `status`, `purchasedAt` |
 
 Rules that keep the rehearsal honest:
 
@@ -38,13 +41,13 @@ Rules that keep the rehearsal honest:
   and `policy.deriveRestockTo` (which must yield a value above
   `minimumQuantity`), otherwise the plan is blocked with `missing_policy`.
 - **Lossy drops are blocking** (`unacknowledged_lossy_field`) until the
-  caller lists the field in `policy.acknowledgedLossyFields`. F1 must decide
-  whether losing `location`/`expiresOn` (or `unit`/`restockTo`/purchase
-  history in the other direction) is acceptable, or whether the canonical
-  schema grows those fields first.
+  caller lists the field in `policy.acknowledgedLossyFields`. Only the
+  direction away from `/inventory-shopping` still loses anything (`unit`,
+  `restockTo`, purchase history).
 - **Unsafe input is refused, not guessed:** duplicate source ids, records
-  from another household, empty names, invalid quantities, and shopping
-  records linked to inventory outside the plan all block the plan.
+  from another household, empty names, invalid quantities or expiry dates,
+  blank locations, and shopping records linked to inventory outside the plan
+  all block the plan.
 - **Same name on two surfaces** (case/whitespace-insensitive) produces a
   non-blocking `possible_duplicate_name` warning and keeps both records;
   merging duplicates is a human decision, not a migration side effect.
@@ -62,11 +65,10 @@ Table-driven tests rehearse both directions on synthetic records only:
 
 ## Before any real migration (post-F1 checklist)
 
-1. Record the F1 decision (canonical surface, or explicitly keep separate)
-   and update the product-boundary note in the same change.
-2. Decide the lossy-field policy and the `defaultUnit` / `deriveRestockTo`
-   policy with real data in view; consider growing the canonical schema
-   instead of dropping fields.
+1. Confirm that `/inventory-shopping` stays the main surface; if it changes,
+   update the product-boundary note in the same change.
+2. Decide the `defaultUnit` / `deriveRestockTo` policy with real data in
+   view.
 3. Back up every source database (`npm run backup:inventory-shopping` and
    the household-surface equivalents), then run the plan against a copy and
    review `issues` + `planDigest` before applying.

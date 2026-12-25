@@ -2,7 +2,7 @@
 
 This note records what `packages/inventory-shopping` already guarantees, what
 is still demo-only, and what must change before it is treated as a formal
-product surface. It describes the code as of F3+F6+F8 (2026-12-17); when a
+product surface. It describes the code as of FP-I1 (2026-12-25); when a
 boundary below changes, update this note and
 `packages/inventory-shopping/test/product-boundary.test.ts` in the same change.
 
@@ -18,21 +18,36 @@ SQLite files. They do not share data:
 | `/shopping-list` | `packages/migration/src/household-shopping-list` | its own SQLite file |
 
 The Family Home shell (`packages/migration/src/family-home.ts`) links to all
-three. Which surface is canonical is an open product decision; until it is
-made, do not assume data entered on one surface appears on another, and do
-not delete either implementation.
+three and marks `/inventory-shopping` as the main inventory page. That is the
+default choice of main surface (FP-I1) and can still be changed: no data has
+been moved, so do not assume data entered on one surface appears on another,
+and do not delete the other two.
 
 ## Already product-grade
 
 - The service layer (`src/service.ts`) validates input (name/unit length,
   finite non-negative quantities, restock target above the low-stock
-  threshold) and scopes every read and write by `householdId`.
-- Low-stock synchronisation, product selection, and purchase-restock run in a
-  single repository transaction; a unique index allows at most one open
-  shopping request per linked inventory product.
-- The repository (`src/repository.ts`) uses schema version 2, migrates
-  version 1 in place, rejects unknown schema versions without rewriting the
-  file, and returns sanitized errors instead of raw SQLite messages.
+  threshold, real calendar dates) and scopes every read and write by
+  `householdId`.
+- Inventory items carry an optional `location` and `expiresOn`
+  (YYYY-MM-DD). The page lists in-stock items that have expired or expire
+  within `HOUSEHOLD_INVENTORY_DEFAULT_DUE_SOON_DAYS` (5) and filters by
+  location. Days are counted on the server's local calendar; `/inventory`
+  applies the same rule on the UTC calendar.
+- Using stock up (`POST /inventory-shopping/inventory/<id>/consume`) takes
+  one or any other amount off the on-hand quantity, refuses to go below
+  zero, and is audited as `inventory.consume`.
+- Using stock up, low-stock synchronisation, product selection, and
+  purchase-restock each run in a single repository transaction; a unique
+  index allows at most one open shopping request per linked inventory
+  product.
+- The repository (`src/repository.ts`) uses schema version 3, upgrades
+  versions 1 and 2 in place in one transaction (a failed upgrade leaves the
+  old store as it was), rejects unknown schema versions without rewriting
+  the file, and returns sanitized errors instead of raw SQLite messages.
+  The upgrade is one-way: a build that only knows version 2 refuses a
+  version 3 store, so take a backup before the first start after upgrading.
+  Backups can be taken from, and restored to, any of versions 1 to 3.
 - The HTTP layer caps form bodies at 16 KiB, rejects cross-site form posts
   (`sec-fetch-site` / `origin` checks), requires a double-submit CSRF token
   (form field + `SameSite=Strict` cookie) on every POST (F4), and sends
@@ -57,16 +72,18 @@ not delete either implementation.
   `export` commands remain for local use but their output must not leave the
   machine.
 - Portable backup export + restore drill (F6): `export` writes a versioned
-  JSON envelope (`inventory-shopping-export` v1, SHA-256 checksum, `0600`,
-  never overwrites), `restore-export` validates it exactly (unknown
+  JSON envelope (`inventory-shopping-export` v2, SHA-256 checksum, `0600`,
+  never overwrites), `restore-export` reads v1 and v2 and validates them
+  exactly (v1 has no `location`/`expiresOn`; unknown
   schema/version, checksum mismatch, duplicate or orphan records all fail
   closed) into a new store, and `drill` exports, restores, and proves the
   records identical. CLI: `npm run export|restore-export|drill --workspace
   @family-platform/inventory-shopping -- ...`.
 - Behaviour is covered by `packages/inventory-shopping/test/workflows.test.ts`
   (low-stock flow, household isolation, persistence across restart, schema
-  v1 migration, cross-site rejection) plus the boundary pins in
-  `test/product-boundary.test.ts`.
+  v1 migration, cross-site rejection), `test/one-page-inventory.test.ts`
+  (schema upgrades, using stock up, expiry, location filter, older backups),
+  plus the boundary pins in `test/product-boundary.test.ts`.
 
 ## Still demo-only (do not expose beyond the local machine)
 
@@ -121,15 +138,17 @@ not delete either implementation.
   database path and household are fixed defaults unless a host program
   embeds the surface with options.
 - **Incomplete lifecycle.** Inventory items cannot be deleted, purchases
-  cannot be undone, purchased items accumulate without pagination, and list
-  search/filtering happens in memory over the full household list.
+  cannot be undone, an item has one expiry date (restocking keeps the old
+  one until someone edits it), purchased items accumulate without
+  pagination, and list search/filtering happens in memory over the full household list.
 
 ## Promotion checklist
 
 Before calling this a formal product, in dependency order:
 
-1. Decide the canonical surface among the three above and a data migration
-   path from the others (or an explicit decision to keep them separate).
+1. ~~Decide the canonical surface...~~ Defaults to `/inventory-shopping`
+   (FP-I1); remaining: a separately approved run that moves the real data
+   ([canonical-inventory-migration.md](canonical-inventory-migration.md)).
 2. ~~Add a trusted session...~~ Done in F3 (above); remaining: a real
    credential-checking resolver in the hosting app and a persisted audit
    sink.
@@ -138,7 +157,7 @@ Before calling this a formal product, in dependency order:
 4. Schedule the encrypted backup command (persisted last-run state,
    interval and retry policy), choose the off-site mirror location
    (encryption landed in F8/ADR 0021), and set
-   a schema migration policy beyond the current v1→v2 step.
+   a schema migration policy beyond the current v1→v2→v3 steps.
 5. Fill lifecycle gaps the product needs (delete/undo, pagination) with
    tests at the service layer first.
 

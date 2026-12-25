@@ -2,10 +2,11 @@ import { randomBytes, timingSafeEqual } from 'node:crypto';
 import * as http from 'node:http';
 import { fileURLToPath } from 'node:url';
 import type { Clock } from '@family-platform/domain';
-import { renderInventoryShoppingPage } from './page.js';
+import { renderInventoryShoppingPage, type InventoryShoppingPageFilters } from './page.js';
 import {
   InventoryShoppingError,
   createInventoryShoppingService,
+  type InventoryItemInput,
   type InventoryShoppingService,
   type ShoppingListFilterStatus,
 } from './service.js';
@@ -134,16 +135,16 @@ const readForm = (request: http.IncomingMessage): Promise<URLSearchParams> => ne
     }
     if (!oversized) chunks.push(chunk);
   });
-  request.once('aborted', () => reject(new RequestError(400, 'The request ended before the form was received.')));
-  request.once('error', () => reject(new RequestError(400, 'The form could not be read.')));
+  request.once('aborted', () => reject(new RequestError(400, '表單還沒送完連線就中斷了，請再試一次。')));
+  request.once('error', () => reject(new RequestError(400, '無法讀取表單，請再試一次。')));
   request.once('end', () => {
     if (oversized) {
-      reject(new RequestError(413, 'The form is too large.'));
+      reject(new RequestError(413, '表單內容太大。'));
       return;
     }
     const contentType = request.headers['content-type']?.split(';', 1)[0]?.trim().toLowerCase();
     if (contentType !== 'application/x-www-form-urlencoded') {
-      reject(new RequestError(415, 'Submit this action using a web form.'));
+      reject(new RequestError(415, '請用網頁表單送出這個操作。'));
       return;
     }
     resolve(new URLSearchParams(Buffer.concat(chunks).toString('utf8')));
@@ -160,9 +161,34 @@ const numberField = (form: URLSearchParams, key: string): number => {
 const validStatus = (value: string | null): ShoppingListFilterStatus =>
   value === 'needed' || value === 'purchased' ? value : 'all';
 
+/** Absent means "leave it alone"; an empty box means "clear it". */
+const optionalTextField = (form: URLSearchParams, key: string): string | undefined =>
+  form.get(key) ?? undefined;
+
+const inventoryFields = (form: URLSearchParams): InventoryItemInput => ({
+  name: textField(form, 'name'),
+  unit: textField(form, 'unit'),
+  onHand: numberField(form, 'onHand'),
+  lowStockAt: numberField(form, 'lowStockAt'),
+  restockTo: numberField(form, 'restockTo'),
+  location: optionalTextField(form, 'location'),
+  expiresOn: optionalTextField(form, 'expiresOn'),
+});
+
+const pageFilters = (url: URL): InventoryShoppingPageFilters => ({
+  query: url.searchParams.get('q') ?? '',
+  inventoryQuery: url.searchParams.get('inventory_q') ?? '',
+  status: validStatus(url.searchParams.get('status')),
+  location: url.searchParams.get('location')?.trim() ?? '',
+});
+
+const errorPage = (message: string, withReturnLink = false): string =>
+  `<!doctype html><html lang="zh-Hant"><meta charset="utf-8"><title>發生錯誤</title><p>${message}</p>${
+    withReturnLink ? '<a href="/inventory-shopping">回到庫存與採購</a>' : ''}</html>`;
+
 const redirectWithFilterContext = (response: http.ServerResponse, url: URL, notice: string): void => {
   const parameters = new URLSearchParams();
-  for (const key of ['q', 'status', 'inventory_q'] as const) {
+  for (const key of ['q', 'status', 'inventory_q', 'location'] as const) {
     const value = url.searchParams.get(key);
     if (value !== null) parameters.set(key, value);
   }
@@ -181,8 +207,8 @@ const errorStatus = (error: unknown): number => {
 
 const publicErrorMessage = (error: unknown): string => {
   if (error instanceof RequestError || error instanceof InventoryShoppingError) return error.message;
-  if (error instanceof URIError) return 'That item reference is invalid.';
-  return 'The inventory and shopping list could not be updated. Please try again.';
+  if (error instanceof URIError) return '品項代號無效。';
+  return '庫存與採購清單無法更新，請再試一次。';
 };
 
 const csrfCookieHeader = (token: string): string =>
@@ -252,7 +278,7 @@ export function createInventoryShoppingUserSurface(
       headers: request.headers,
     });
     if (session === undefined) {
-      throw new RequestError(401, 'A trusted session is required. Sign in and try again.');
+      throw new RequestError(401, '需要先登入才能使用，請登入後再試一次。');
     }
     return session;
   };
@@ -268,21 +294,22 @@ export function createInventoryShoppingUserSurface(
     ...(options.idGenerator === undefined ? {} : { idGenerator: options.idGenerator }),
   });
 
-  const renderPage = (session: InventoryShoppingTrustedSession, response: http.ServerResponse, url: URL, error?: string): void => {
-    const status = validStatus(url.searchParams.get('status'));
-    const query = url.searchParams.get('q') ?? '';
-    const inventoryQuery = url.searchParams.get('inventory_q') ?? '';
+  const renderPage = (
+    session: InventoryShoppingTrustedSession,
+    response: http.ServerResponse,
+    url: URL,
+    statusCode = 200,
+    error?: string,
+  ): void => {
+    const filters = pageFilters(url);
     const editItemId = url.searchParams.get('edit') ?? undefined;
-    const workspace = service.getWorkspace({ householdId: session.householdId, query, inventoryQuery, status });
-    writeHtml(response, error === undefined ? 200 : 400, renderInventoryShoppingPage({
+    const notice = url.searchParams.get('notice') ?? undefined;
+    writeHtml(response, statusCode, renderInventoryShoppingPage({
       csrfToken,
-      workspace,
-      query,
-      inventoryQuery,
-      status,
+      workspace: service.getWorkspace({ householdId: session.householdId, ...filters }),
+      filters,
       ...(editItemId === undefined ? {} : { editItemId }),
-      ...(url.searchParams.get('notice') === null ? {} : { notice: url.searchParams.get('notice')! }),
-      ...(error === undefined ? {} : { error }),
+      ...(error !== undefined ? { error } : notice === undefined ? {} : { notice }),
     }), { 'set-cookie': csrfCookieHeader(csrfToken) });
   };
 
@@ -291,6 +318,7 @@ export function createInventoryShoppingUserSurface(
     if (pathname === `${INVENTORY_SHOPPING_PATH}/items`) return 'shopping.create';
     if (pathname === `${INVENTORY_SHOPPING_PATH}/items/from-inventory`) return 'shopping.select';
     if (/^\/inventory-shopping\/inventory\/[^/]+$/.test(pathname)) return 'inventory.update';
+    if (/^\/inventory-shopping\/inventory\/[^/]+\/consume$/.test(pathname)) return 'inventory.consume';
     const item = pathname.match(/^\/inventory-shopping\/items\/[^/]+(?:\/(purchase|remove))?$/);
     if (item !== null) {
       return item[1] === 'purchase' ? 'shopping.purchase'
@@ -314,12 +342,12 @@ export function createInventoryShoppingUserSurface(
     if (!authorization.allowed) {
       audit(session, auditAction, 'denied', authorization.reason, requestedHouseholdId);
       throw new RequestError(403, authorization.reason === 'cross_household'
-        ? 'That household is not available to your session.'
-        : 'Your session may read this household but not change it.');
+        ? '你的帳號不能使用這個家庭的資料。'
+        : '你的帳號只能查看，不能修改這個家庭的資料。');
     }
 
     const fetchSite = request.headers['sec-fetch-site'];
-    if (fetchSite === 'cross-site') throw new RequestError(403, 'Cross-site form submissions are not allowed.');
+    if (fetchSite === 'cross-site') throw new RequestError(403, '不接受從其他網站送出的表單。');
     const origin = request.headers.origin;
     const requestHost = request.headers.host;
     if (origin !== undefined && requestHost !== undefined) {
@@ -327,28 +355,21 @@ export function createInventoryShoppingUserSurface(
       try {
         parsedOrigin = new URL(origin);
       } catch {
-        throw new RequestError(403, 'This form origin is not allowed.');
+        throw new RequestError(403, '不接受這個來源送出的表單。');
       }
       const expectedOrigin = `http://${requestHost}`;
       if (parsedOrigin.origin !== expectedOrigin) {
-        throw new RequestError(403, 'This form origin is not allowed.');
+        throw new RequestError(403, '不接受這個來源送出的表單。');
       }
     }
 
     if (!tokenMatches(csrfToken, form.get(INVENTORY_SHOPPING_CSRF_FIELD) ?? undefined)
       || !tokenMatches(csrfToken, cookieValue(request, INVENTORY_SHOPPING_CSRF_COOKIE))) {
-      throw new RequestError(403, 'This form has expired or is missing its security token. Reload the page and try again.');
+      throw new RequestError(403, '表單已過期或缺少安全驗證碼，請重新整理頁面再試一次。');
     }
 
     if (pathname === `${INVENTORY_SHOPPING_PATH}/inventory`) {
-      service.createInventoryItem({
-        householdId,
-        name: textField(form, 'name'),
-        unit: textField(form, 'unit'),
-        onHand: numberField(form, 'onHand'),
-        lowStockAt: numberField(form, 'lowStockAt'),
-        restockTo: numberField(form, 'restockTo'),
-      });
+      service.createInventoryItem({ householdId, ...inventoryFields(form) });
       audit(session, auditAction, 'allowed');
       redirectWithFilterContext(response, url, 'inventory-added');
       return;
@@ -377,25 +398,24 @@ export function createInventoryShoppingUserSurface(
       return;
     }
 
-    const inventoryMatch = pathname.match(/^\/inventory-shopping\/inventory\/([^/]+)$/);
+    const inventoryMatch = pathname.match(/^\/inventory-shopping\/inventory\/([^/]+)(\/consume)?$/);
     if (inventoryMatch?.[1] !== undefined) {
-      service.updateInventoryItem({
-        householdId,
-        itemId: decodeURIComponent(inventoryMatch[1]),
-        name: textField(form, 'name'),
-        unit: textField(form, 'unit'),
-        onHand: numberField(form, 'onHand'),
-        lowStockAt: numberField(form, 'lowStockAt'),
-        restockTo: numberField(form, 'restockTo'),
-      });
-      const redirectParameters = new URLSearchParams();
-      for (const key of ['q', 'status', 'inventory_q'] as const) {
-        const value = url.searchParams.get(key);
-        if (value !== null) redirectParameters.set(key, value);
+      const itemId = decodeURIComponent(inventoryMatch[1]);
+      if (inventoryMatch[2] === undefined) {
+        service.updateInventoryItem({ householdId, itemId, ...inventoryFields(form) });
+        audit(session, auditAction, 'allowed');
+        redirectWithFilterContext(response, url, 'inventory-updated');
+        return;
       }
-      redirectParameters.set('notice', 'inventory-updated');
+      const consumed = service.consumeInventoryItem({
+        householdId,
+        itemId,
+        quantity: numberField(form, 'quantity'),
+      });
       audit(session, auditAction, 'allowed');
-      redirect(response, `${INVENTORY_SHOPPING_PATH}?${redirectParameters.toString()}`);
+      redirectWithFilterContext(response, url, consumed.onHand <= consumed.lowStockAt
+        ? 'inventory-consumed-low'
+        : 'inventory-consumed');
       return;
     }
 
@@ -403,52 +423,31 @@ export function createInventoryShoppingUserSurface(
     if (itemMatch?.[1] !== undefined) {
       const itemId = decodeURIComponent(itemMatch[1]);
       const action = itemMatch[2];
+      let notice: string;
       if (action === 'purchase') {
         const purchased = service.purchaseShoppingItem({ householdId, itemId });
-        const notice = purchased.source === 'inventory'
+        notice = purchased.source === 'inventory'
           ? 'item-restocked'
           : purchased.inventoryItemId === undefined ? 'item-purchased' : 'product-purchased';
-        const redirectParameters = new URLSearchParams();
-        for (const key of ['q', 'status', 'inventory_q'] as const) {
-          const value = url.searchParams.get(key);
-          if (value !== null) redirectParameters.set(key, value);
-        }
-        redirectParameters.set('notice', notice);
-        audit(session, auditAction, 'allowed');
-        redirect(response, `${INVENTORY_SHOPPING_PATH}?${redirectParameters.toString()}`);
-        return;
-      }
-      if (action === 'remove') {
+      } else if (action === 'remove') {
         service.removeManualShoppingItem({ householdId, itemId });
-        const redirectParameters = new URLSearchParams();
-        for (const key of ['q', 'status', 'inventory_q'] as const) {
-          const value = url.searchParams.get(key);
-          if (value !== null) redirectParameters.set(key, value);
-        }
-        redirectParameters.set('notice', 'item-removed');
-        audit(session, auditAction, 'allowed');
-        redirect(response, `${INVENTORY_SHOPPING_PATH}?${redirectParameters.toString()}`);
-        return;
+        notice = 'item-removed';
+      } else {
+        service.updateManualShoppingItem({
+          householdId,
+          itemId,
+          name: textField(form, 'name'),
+          unit: textField(form, 'unit'),
+          quantity: numberField(form, 'quantity'),
+        });
+        notice = 'item-updated';
       }
-      service.updateManualShoppingItem({
-        householdId,
-        itemId,
-        name: textField(form, 'name'),
-        unit: textField(form, 'unit'),
-        quantity: numberField(form, 'quantity'),
-      });
-      const redirectParameters = new URLSearchParams();
-      for (const key of ['q', 'status', 'inventory_q'] as const) {
-        const value = url.searchParams.get(key);
-        if (value !== null) redirectParameters.set(key, value);
-      }
-      redirectParameters.set('notice', 'item-updated');
       audit(session, auditAction, 'allowed');
-      redirect(response, `${INVENTORY_SHOPPING_PATH}?${redirectParameters.toString()}`);
+      redirectWithFilterContext(response, url, notice);
       return;
     }
 
-    throw new RequestError(404, 'That action is not available.');
+    throw new RequestError(404, '沒有這個操作。');
   };
 
   return {
@@ -476,15 +475,15 @@ export function createInventoryShoppingUserSurface(
           const authorization = authorizeInventoryShopping(session, 'read', requestedHouseholdId);
           if (!authorization.allowed) {
             audit(session, 'workspace.read', 'denied', authorization.reason, requestedHouseholdId);
-            throw new RequestError(403, 'That household is not available to your session.');
+            throw new RequestError(403, '你的帳號不能使用這個家庭的資料。');
           }
           renderPage(session, response, url);
         } catch (error) {
           const statusCode = errorStatus(error);
           if (statusCode === 401 || statusCode === 403) {
-            writeHtml(response, statusCode, `<!doctype html><html lang="en"><meta charset="utf-8"><title>Error</title><p>${publicErrorMessage(error)}</p></html>`);
+            writeHtml(response, statusCode, errorPage(publicErrorMessage(error)));
           } else {
-            writeHtml(response, 500, '<!doctype html><html lang="en"><meta charset="utf-8"><title>Error</title><p>The inventory and shopping list are unavailable.</p></html>');
+            writeHtml(response, 500, errorPage('庫存與採購清單暫時無法使用。'));
           }
         }
         return;
@@ -496,31 +495,14 @@ export function createInventoryShoppingUserSurface(
           await handlePost(session, request, response, url);
         } catch (error) {
           const statusCode = errorStatus(error);
-          if (statusCode === 401 || statusCode === 403 || session === undefined) {
-            writeHtml(response, statusCode >= 500 ? 500 : statusCode,
-              `<!doctype html><html lang="en"><meta charset="utf-8"><title>Error</title><p>${statusCode >= 500 ? 'The inventory and shopping list could not be updated. Please try again.' : publicErrorMessage(error)}</p><a href="/inventory-shopping">Return to inventory and shopping</a></html>`);
-            return;
-          }
-          if (statusCode >= 500) {
-            writeHtml(response, 500, '<!doctype html><html lang="en"><meta charset="utf-8"><title>Error</title><p>The inventory and shopping list could not be updated.</p><a href="/inventory-shopping">Return to inventory and shopping</a></html>');
+          if (statusCode === 401 || statusCode === 403 || statusCode >= 500 || session === undefined) {
+            writeHtml(response, statusCode, errorPage(publicErrorMessage(error), true));
             return;
           }
           try {
-            const query = url.searchParams.get('q') ?? '';
-            const inventoryQuery = url.searchParams.get('inventory_q') ?? '';
-            const status = validStatus(url.searchParams.get('status'));
-            const editItemId = url.searchParams.get('edit') ?? undefined;
-            writeHtml(response, statusCode, renderInventoryShoppingPage({
-              csrfToken,
-              workspace: service.getWorkspace({ householdId: session.householdId, query, inventoryQuery, status }),
-              query,
-              inventoryQuery,
-              status,
-              ...(editItemId === undefined ? {} : { editItemId }),
-              error: publicErrorMessage(error),
-            }), { 'set-cookie': csrfCookieHeader(csrfToken) });
+            renderPage(session, response, url, statusCode, publicErrorMessage(error));
           } catch {
-            writeHtml(response, 500, '<!doctype html><html lang="en"><meta charset="utf-8"><title>Error</title><p>The inventory and shopping list are unavailable.</p></html>');
+            writeHtml(response, 500, errorPage('庫存與採購清單暫時無法使用。'));
           }
         }
         return;
