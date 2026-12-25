@@ -49,6 +49,8 @@ npm run demo:inventory-shopping
 
 Open `http://127.0.0.1:4174/inventory-shopping`. Inventory at or below its
 low-stock threshold is added to the shopping list automatically. Purchasing
-that entry raises stock to its restock target. Manual shopping items can be
-created, searched, edited, purchased, and removed. The local demo stores data
-in an ignored SQLite file under `.runtime/inventory-shopping/`.
+that entry raises stock to its restock target. Items can carry a storage
+location and an expiry date; the top of the page lists what has expired or
+expires within 5 days, and one press takes used stock off. Manual shopping
+items can be created, searched, edited, purchased, and removed. The local demo
+stores data in an ignored SQLite file under `.runtime/inventory-shopping/`.
