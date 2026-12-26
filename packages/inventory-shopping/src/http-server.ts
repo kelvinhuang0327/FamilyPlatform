@@ -3,7 +3,7 @@ import * as http from 'node:http';
 import * as https from 'node:https';
 import { fileURLToPath } from 'node:url';
 import type { Clock } from '@family-platform/domain';
-import { openAuditFile } from './audit-file.js';
+import { openAuditFile, type AuditFileLimits } from './audit-file.js';
 import { FamilyLogin, type FamilyLoginOptions } from './family-login.js';
 import { FamilyLoginConfigError } from './family-members.js';
 import {
@@ -31,6 +31,7 @@ import {
   readTlsFiles,
   type TlsFiles,
 } from './launch-options.js';
+import { startLockoutControl, type LockoutControl } from './lockout-control.js';
 import { renderInventoryShoppingPage, type InventoryShoppingPageFilters } from './page.js';
 import {
   InventoryShoppingError,
@@ -86,6 +87,7 @@ export interface InventoryShoppingServerOptions {
   readonly familyLogin?: FamilyLoginOptions & {
     /** Private JSON-lines file for sign-ins, writes, and denials. */
     readonly auditLogFilePath: string;
+    readonly auditLogLimits?: AuditFileLimits;
   };
   /** Receives write outcomes and denied requests. Must not throw. */
   readonly auditLog?: InventoryShoppingAuditSink;
@@ -110,6 +112,8 @@ export type InventoryShoppingUserSurfaceOptions = Omit<InventoryShoppingServerOp
 
 export interface InventoryShoppingUserSurface {
   handleRequest(request: http.IncomingMessage, response: http.ServerResponse): Promise<void>;
+  /** Opens the family login's lockouts to the members command; undefined without a family login. */
+  startLockoutControl?(): Promise<LockoutControl>;
   close(): void;
 }
 
@@ -142,19 +146,27 @@ const pageFilters = (url: URL): InventoryShoppingPageFilters => ({
   inventoryQuery: url.searchParams.get('inventory_q') ?? '',
   status: validStatus(url.searchParams.get('status')),
   location: url.searchParams.get('location')?.trim() ?? '',
+  purchasedPeriod: url.searchParams.get('purchased') === 'older' ? 'older' : 'recent',
+  purchasedPage: Number(url.searchParams.get('purchased_page') ?? 1),
 });
 
 const errorPage = (message: string, withReturnLink = false): string =>
   `<!doctype html><html lang="zh-Hant"><meta charset="utf-8"><title>發生錯誤</title><p>${message}</p>${
     withReturnLink ? '<a href="/inventory-shopping">回到庫存與採購</a>' : ''}</html>`;
 
-const redirectWithFilterContext = (response: http.ServerResponse, url: URL, notice: string): void => {
+const redirectWithFilterContext = (
+  response: http.ServerResponse,
+  url: URL,
+  notice: string,
+  undoId?: string,
+): void => {
   const parameters = new URLSearchParams();
-  for (const key of ['q', 'status', 'inventory_q', 'location'] as const) {
+  for (const key of ['q', 'status', 'inventory_q', 'location', 'purchased', 'purchased_page'] as const) {
     const value = url.searchParams.get(key);
     if (value !== null) parameters.set(key, value);
   }
   parameters.set('notice', notice);
+  if (undoId !== undefined) parameters.set('undo', undoId);
   redirect(response, `${INVENTORY_SHOPPING_PATH}?${parameters.toString()}`);
 };
 
@@ -204,7 +216,7 @@ export function createInventoryShoppingUserSurface(
     : new FamilyLogin(options.familyLogin, now);
   const auditFile = options.familyLogin === undefined
     ? undefined
-    : openAuditFile(options.familyLogin.auditLogFilePath);
+    : openAuditFile(options.familyLogin.auditLogFilePath, options.familyLogin.auditLogLimits);
   let auditFileFailed = false;
   const writeAuditFile = (record: InventoryShoppingAuditRecord | FamilyLoginAuditRecord): void => {
     try {
@@ -224,7 +236,7 @@ export function createInventoryShoppingUserSurface(
     session: InventoryShoppingTrustedSession,
     action: InventoryShoppingAuditAction,
     outcome: 'allowed' | 'denied',
-    details: Pick<InventoryShoppingAuditRecord, 'reason' | 'requestedHouseholdId' | 'itemId'> = {},
+    details: Pick<InventoryShoppingAuditRecord, 'reason' | 'requestedHouseholdId' | 'itemId' | 'targetMemberId'> = {},
   ): void => {
     const record: InventoryShoppingAuditRecord = {
       at: now(),
@@ -273,6 +285,9 @@ export function createInventoryShoppingUserSurface(
     ...(options.idGenerator === undefined ? {} : { idGenerator: options.idGenerator }),
   });
 
+  const startLockoutControlFor = (login: FamilyLogin, membersFilePath: string) => (): Promise<LockoutControl> =>
+    startLockoutControl({ membersFilePath, login, audit: writeAuditFile, now });
+
   const renderPage = (
     { session, csrfToken, displayName }: RequestIdentity,
     request: http.IncomingMessage,
@@ -284,14 +299,24 @@ export function createInventoryShoppingUserSurface(
     const filters = pageFilters(url);
     const editItemId = url.searchParams.get('edit') ?? undefined;
     const notice = url.searchParams.get('notice') ?? undefined;
+    const undoId = url.searchParams.get('undo');
+    const canEdit = session.role === 'editor';
     writeHtml(response, statusCode, renderInventoryShoppingPage({
       csrfToken,
       workspace: service.getWorkspace({ householdId: session.householdId, ...filters }),
       filters,
-      canEdit: session.role === 'editor',
+      canEdit,
       ...(displayName === undefined ? {} : { signedIn: { displayName, logoutPath: FAMILY_LOGOUT_PATH } }),
+      ...(familyLogin === undefined || !canEdit ? {} : {
+        lockedMembers: familyLogin.lockouts(session.householdId).map(({ member, blockedUntil }) => ({
+          memberId: member.memberId, displayName: member.displayName, remainingMs: blockedUntil - now(),
+        })),
+      }),
       ...(editItemId === undefined ? {} : { editItemId }),
       ...(error !== undefined ? { error } : notice === undefined ? {} : { notice }),
+      ...(canEdit && undoId !== null && service.canUndo({ householdId: session.householdId, undoId })
+        ? { undoId }
+        : {}),
     }), { 'set-cookie': csrfCookieHeader(csrfToken, isTlsRequest(request)) });
   };
 
@@ -299,8 +324,14 @@ export function createInventoryShoppingUserSurface(
     if (pathname === `${INVENTORY_SHOPPING_PATH}/inventory`) return 'inventory.create';
     if (pathname === `${INVENTORY_SHOPPING_PATH}/items`) return 'shopping.create';
     if (pathname === `${INVENTORY_SHOPPING_PATH}/items/from-inventory`) return 'shopping.select';
-    if (/^\/inventory-shopping\/inventory\/[^/]+$/.test(pathname)) return 'inventory.update';
-    if (/^\/inventory-shopping\/inventory\/[^/]+\/consume$/.test(pathname)) return 'inventory.consume';
+    if (/^\/inventory-shopping\/undo\/[^/]+$/.test(pathname)) return 'workspace.undo';
+    if (/^\/inventory-shopping\/members\/[^/]+\/unlock$/.test(pathname)) return 'member.unlock';
+    const inventory = pathname.match(/^\/inventory-shopping\/inventory\/[^/]+(?:\/(consume|delete|restore))?$/);
+    if (inventory !== null) {
+      return inventory[1] === 'consume' ? 'inventory.consume'
+        : inventory[1] === 'delete' ? 'inventory.delete'
+          : inventory[1] === 'restore' ? 'inventory.restore' : 'inventory.update';
+    }
     const item = pathname.match(/^\/inventory-shopping\/items\/[^/]+(?:\/(purchase|remove))?$/);
     if (item !== null) {
       return item[1] === 'purchase' ? 'shopping.purchase'
@@ -372,9 +403,48 @@ export function createInventoryShoppingUserSurface(
       return;
     }
 
-    const inventoryMatch = pathname.match(/^\/inventory-shopping\/inventory\/([^/]+)(\/consume)?$/);
+    const undoMatch = pathname.match(/^\/inventory-shopping\/undo\/([^/]+)$/);
+    if (undoMatch?.[1] !== undefined) {
+      const { kind, itemId } = service.undo({ householdId, undoId: decodeURIComponent(undoMatch[1]) });
+      audit(session, auditAction, 'allowed', { itemId });
+      redirectWithFilterContext(response, url, kind === 'purchase' ? 'purchase-undone' : 'consume-undone');
+      return;
+    }
+
+    const unlockMatch = pathname.match(/^\/inventory-shopping\/members\/([^/]+)\/unlock$/);
+    if (familyLogin !== undefined && unlockMatch?.[1] !== undefined) {
+      const result = await familyLogin.unlock(decodeURIComponent(unlockMatch[1]), householdId);
+      audit(session, auditAction, result.ok ? 'allowed' : 'denied', {
+        ...(result.ok ? {} : { reason: result.reason }),
+        ...(result.member === undefined ? {} : { targetMemberId: result.member.memberId }),
+      });
+      if (!result.ok) {
+        // An account in another household gets the same answer as one that does not exist.
+        throw result.reason === 'not_locked'
+          ? new RequestError(409, '這個帳號現在沒有被鎖住，可以直接登入。')
+          : new RequestError(404, '沒有這個帳號。');
+      }
+      redirectWithFilterContext(response, url, 'member-unlocked');
+      return;
+    }
+
+    const inventoryMatch = pathname.match(/^\/inventory-shopping\/inventory\/([^/]+)(?:\/(consume|delete|restore))?$/);
     if (inventoryMatch?.[1] !== undefined) {
       const itemId = decodeURIComponent(inventoryMatch[1]);
+      if (inventoryMatch[2] === 'delete' || inventoryMatch[2] === 'restore') {
+        if (inventoryMatch[2] === 'delete') {
+          service.deleteInventoryItem({
+            householdId,
+            itemId,
+            removeOpenRequest: form.get('removeOpenRequest') === 'yes',
+          });
+        } else {
+          service.restoreInventoryItem({ householdId, itemId });
+        }
+        audit(session, auditAction, 'allowed', { itemId });
+        redirectWithFilterContext(response, url, `inventory-${inventoryMatch[2]}d`);
+        return;
+      }
       if (inventoryMatch[2] === undefined) {
         service.updateInventoryItem({ householdId, itemId, ...inventoryFields(form) });
         audit(session, auditAction, 'allowed', { itemId });
@@ -389,7 +459,7 @@ export function createInventoryShoppingUserSurface(
       audit(session, auditAction, 'allowed', { itemId });
       redirectWithFilterContext(response, url, consumed.onHand <= consumed.lowStockAt
         ? 'inventory-consumed-low'
-        : 'inventory-consumed');
+        : 'inventory-consumed', consumed.undoId);
       return;
     }
 
@@ -398,8 +468,10 @@ export function createInventoryShoppingUserSurface(
       const itemId = decodeURIComponent(itemMatch[1]);
       const action = itemMatch[2];
       let notice: string;
+      let undoId: string | undefined;
       if (action === 'purchase') {
         const purchased = service.purchaseShoppingItem({ householdId, itemId });
+        undoId = purchased.undoId;
         notice = purchased.source === 'inventory'
           ? 'item-restocked'
           : purchased.inventoryItemId === undefined ? 'item-purchased' : 'product-purchased';
@@ -417,7 +489,7 @@ export function createInventoryShoppingUserSurface(
         notice = 'item-updated';
       }
       audit(session, auditAction, 'allowed', { itemId });
-      redirectWithFilterContext(response, url, notice);
+      redirectWithFilterContext(response, url, notice, undoId);
       return;
     }
 
@@ -506,6 +578,9 @@ export function createInventoryShoppingUserSurface(
       }
       writeJson(response, 404, { ok: false, error: 'not_found' });
     },
+    ...(familyLogin === undefined || options.familyLogin === undefined ? {} : {
+      startLockoutControl: startLockoutControlFor(familyLogin, options.familyLogin.membersFilePath),
+    }),
     close: () => {
       auditFile?.close();
       repository.close();
@@ -515,6 +590,7 @@ export function createInventoryShoppingUserSurface(
 
 export function createInventoryShoppingHttpServer(options: InventoryShoppingServerOptions = {}): {
   readonly server: http.Server;
+  readonly startLockoutControl?: () => Promise<LockoutControl>;
   readonly close: () => void;
 } {
   // Read first: a bad certificate must not leave an opened store behind.
@@ -526,6 +602,7 @@ export function createInventoryShoppingHttpServer(options: InventoryShoppingServ
   const server = tls === undefined ? http.createServer(listener) : https.createServer(tls, listener);
   return {
     server,
+    ...(surface.startLockoutControl === undefined ? {} : { startLockoutControl: surface.startLockoutControl }),
     close: surface.close,
   };
 }
@@ -569,10 +646,19 @@ export async function startInventoryShoppingServer(
     throw new Error('Inventory and shopping server did not expose a TCP address.');
   }
 
+  let lockoutControl: LockoutControl | undefined;
+  try {
+    lockoutControl = await application.startLockoutControl?.();
+  } catch {
+    // Signing in and unlocking on the page still work, so this does not stop the server.
+    console.error('members 指令這次不能查看或解除鎖定，請檢查成員設定檔的資料夾能不能寫入。網頁上仍然可以解除。');
+  }
+
   return {
     server: application.server,
     baseUrl: baseUrlFor(host, address.port, options.tls !== undefined),
     close: async () => {
+      await lockoutControl?.close();
       await new Promise<void>((resolve, reject) => {
         application.server.close(error => error === undefined ? resolve() : reject(error));
       });

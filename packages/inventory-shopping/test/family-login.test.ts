@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { execFileSync, spawnSync } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
 import {
-  chmodSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, symlinkSync, unlinkSync, writeFileSync,
+  chmodSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, symlinkSync, unlinkSync, writeFileSync,
 } from 'node:fs';
 import * as http from 'node:http';
 import * as https from 'node:https';
@@ -17,6 +17,7 @@ import {
 } from '../src/family-members.js';
 import { startInventoryShoppingServer, type InventoryShoppingServerOptions } from '../src/http-server.js';
 import { parseLaunchOptions, phoneUrls } from '../src/launch-options.js';
+import { lockoutControlFilePath } from '../src/lockout-control.js';
 import { runMembersCli } from '../src/members-cli.js';
 import { SqliteInventoryShoppingRepository } from '../src/repository.js';
 import { createInventoryShoppingService } from '../src/service.js';
@@ -621,6 +622,248 @@ test('start-up refuses an unusable members file or certificate and says what to 
   }
 });
 
+const lockOut = async (family: Family, memberId: string): Promise<void> => {
+  for (let attempt = 0; attempt < 5; attempt += 1) await family.browser().signIn(memberId, newPassword());
+  assert.equal((await family.browser().signIn(memberId, newPassword())).status, 429, `${memberId} is locked out`);
+};
+
+const unlockPath = (memberId: string): string => `${PAGE}/members/${memberId}/unlock`;
+
+const signedInAs = async (family: Family, memberId: MemberId): Promise<Browser> => {
+  const browser = family.browser();
+  assert.equal((await browser.signIn(memberId, family.passwords[memberId])).status, 303, memberId);
+  await browser.send(PAGE);
+  return browser;
+};
+
+const lockedOnPage = (page: Reply): string[][] =>
+  [...page.body.matchAll(/data-testid="locked-member" data-member-id="([^"]+)"[\s\S]*?data-testid="locked-remaining">([^<]+)</g)]
+    .map(match => [match[1]!, match[2]!]);
+
+test('unlocking on the page: an editor sees who is locked and for how long, and only that member gets back in', async t => {
+  const family = await startFamily(t);
+  const { mom, kid, neighbor } = {
+    mom: await signedInAs(family, 'mom'), kid: await signedInAs(family, 'kid'), neighbor: await signedInAs(family, 'neighbor'),
+  };
+  assert.doesNotMatch((await mom.send(PAGE)).body, /data-testid="locked-members"/, 'nothing to show, nothing shown');
+  await lockOut(family, 'mom');
+  await lockOut(family, 'kid');
+  await lockOut(family, 'neighbor');
+  family.clock.time += 5 * MINUTE + 1;
+
+  assert.deepEqual(lockedOnPage(await mom.send(PAGE)), [['mom', '還要等 10 分鐘'], ['kid', '還要等 10 分鐘']]);
+  assert.deepEqual(lockedOnPage(await neighbor.send(PAGE)), [['neighbor', '還要等 10 分鐘']], 'own household only');
+  assert.doesNotMatch((await kid.send(PAGE)).body, /被鎖住|解除鎖定/, 'a viewer is not told');
+
+  await mom.send(`${PAGE}?location=x`);
+  const reply = await mom.write(`${unlockPath('kid')}?location=x`, {});
+  assert.equal(reply.status, 303);
+  assert.equal(reply.headers.location, `${PAGE}?location=x&notice=member-unlocked`);
+  assert.match((await mom.send(reply.headers.location!)).body, /已解除鎖定/);
+  assert.deepEqual(family.audit().at(-1), {
+    at: new Date(family.clock.time).toISOString(),
+    subjectId: 'mom', householdId: 'home-a', role: 'editor', action: 'member.unlock', outcome: 'allowed', targetMemberId: 'kid',
+  });
+
+  assert.equal((await family.browser().signIn('kid', family.passwords.kid)).status, 303, 'at once');
+  assert.equal((await family.browser().signIn('mom', family.passwords.mom)).status, 429, 'same household, still locked');
+  assert.equal((await family.browser().signIn('neighbor', family.passwords.neighbor)).status, 429, 'other household, still locked');
+  assert.deepEqual(lockedOnPage(await mom.send(PAGE)), [['mom', '還要等 10 分鐘']]);
+
+  family.clock.time += 10 * MINUTE;
+  assert.deepEqual(lockedOnPage(await mom.send(PAGE)), [], 'gone when the time is up');
+});
+
+test('unlocking is refused to everyone else, changes nothing, and is logged', async t => {
+  const family = await startFamily(t);
+  const { mom, kid, neighbor } = {
+    mom: await signedInAs(family, 'mom'), kid: await signedInAs(family, 'kid'), neighbor: await signedInAs(family, 'neighbor'),
+  };
+  await lockOut(family, 'kid');
+  const path = unlockPath('kid');
+  const answers: Record<string, string> = {};
+  type Case = [name: string, status: number, run: () => Promise<Reply>, subjectId: string | null, reason: string, target?: string];
+  const cases: Case[] = [
+    ['viewer', 403, () => kid.write(path, {}), 'kid', 'insufficient_role'],
+    ['other household', 404, () => neighbor.write(path, {}), 'neighbor', 'cross_household', 'kid'],
+    ['account that does not exist', 404, () => neighbor.write(unlockPath('nobody'), {}), 'neighbor', 'not_found'],
+    ['other household named in the form', 403, () => neighbor.write(path, { householdId: 'home-a' }), 'neighbor', 'cross_household'],
+    ['no CSRF field', 403, () => mom.send(path, {}), 'mom', 'csrf'],
+    ["another member's CSRF token", 403, () => mom.send(path, { csrfToken: neighbor.csrfToken }), 'mom', 'csrf'],
+    ['form on another site', 403, () => mom.write(path, {}, { 'sec-fetch-site': 'cross-site' }), 'mom', 'csrf'],
+    ['form on another origin', 403, () => mom.write(path, {}, { origin: 'http://attacker.invalid' }), 'mom', 'csrf'],
+    ['not signed in, locked account', 401, () => family.browser().write(path, {}), null, 'no_session'],
+    ['not signed in, no such account', 401, () => family.browser().write(unlockPath('nobody'), {}), null, 'no_session'],
+    ['disabled member', 404, () => mom.write(unlockPath('former'), {}), 'mom', 'not_found'],
+    ['member who is not locked', 409, () => mom.write(unlockPath('mom'), {}), 'mom', 'not_locked', 'mom'],
+  ];
+  for (const [name, status, run, subjectId, reason, target] of cases) {
+    const reply = await run();
+    assert.equal(reply.status, status, name);
+    answers[name] = reply.body;
+    const logged = family.audit().at(-1)!;
+    assert.deepEqual(
+      [logged.subjectId, logged.action, logged.outcome, logged.reason, logged.targetMemberId],
+      [subjectId, 'member.unlock', 'denied', reason, target], name,
+    );
+    assert.deepEqual(lockedOnPage(await mom.send(PAGE)).map(([memberId]) => memberId), ['kid'], name);
+  }
+  assert.equal(answers['other household'], answers['account that does not exist'], 'no hint that the account exists');
+  assert.equal(answers['not signed in, locked account'], answers['not signed in, no such account']);
+  assert.equal((await mom.send(path)).status, 404, 'a link cannot unlock');
+  assert.equal((await family.browser().signIn('kid', family.passwords.kid)).status, 429);
+  assert.equal((await mom.write(path, {})).status, 303, 'the lockout was real');
+
+  // Someone who is not signed in learns nothing from the sign-in page either.
+  await lockOut(family, 'nobody');
+  const pages = [];
+  for (const memberId of ['mom', 'nobody']) {
+    for (let attempt = 0; attempt < 4; attempt += 1) await family.browser().signIn(memberId, newPassword());
+    pages.push(withoutToken((await family.browser().signIn(memberId, newPassword())).body));
+  }
+  assert.match(pages[0]!, /登入失敗太多次/);
+  assert.equal(pages[0], pages[1]);
+});
+
+test('unlocking does not loosen the limits: a guess in flight still counts and the device limit stays', async t => {
+  const { membersFilePath, passwords } = await createMembers(temporaryDirectory(t));
+  const login = new FamilyLogin({ membersFilePath }, () => 0);
+  const outcomes: string[] = [];
+  for (let round = 0; round < 5; round += 1) {
+    for (let attempt = 0; attempt < 5; attempt += 1) {
+      const result = await login.login('mom', newPassword(), 'device');
+      outcomes.push(result.ok ? 'ok' : result.reason);
+    }
+    await login.unlock('mom', 'home-a');
+  }
+  const round = [...Array<string>(4).fill('invalid_credentials'), 'rate_limited'];
+  assert.deepEqual(outcomes, [...round, ...round, ...round, ...round, ...Array<string>(5).fill('rate_limited')]);
+  assert.equal((await login.login('mom', passwords.mom, 'device')).ok, false, 'twenty failures block the device');
+  assert.equal((await login.login('mom', passwords.mom, 'another-device')).ok, true);
+
+  const racing = new FamilyLogin({ membersFilePath }, () => 0);
+  const guesses = Array.from({ length: 5 }, () => racing.login('mom', newPassword(), 'device'));
+  const unlocked = racing.unlock('mom', 'home-a');
+  const after = Array.from({ length: 5 }, () => racing.login('mom', newPassword(), 'device'));
+  await Promise.all(guesses);
+  assert.equal((await unlocked).ok, true);
+  assert.deepEqual((await Promise.all(after)).map(result => !result.ok && result.reason), round);
+});
+
+test('members command: shows and ends lockouts in the running server, and only there', async t => {
+  const family = await startFamily(t);
+  const controlFilePath = lockoutControlFilePath(family.membersFilePath);
+  const run = async (args: string[], expected: number): Promise<string> => {
+    const { terminal, shown } = scriptedTerminal([], false);
+    assert.equal(await runMembersCli([...args, '--members-file', family.membersFilePath], terminal), expected, args.join(' '));
+    return shown.join('\n');
+  };
+  assert.match(await run(['locked'], 0), /目前沒有帳號被鎖住/);
+  await lockOut(family, 'kid');
+  await lockOut(family, 'neighbor');
+  family.clock.time += MINUTE;
+  assert.equal(await run(['locked'], 0), 'kid\t小孩\t還要等 14 分鐘\nneighbor\t鄰居\t還要等 14 分鐘');
+  assert.match(await run(['unlock', ' Kid '], 0), /已解除 小孩（kid）的鎖定，現在就可以登入/);
+  assert.deepEqual(family.audit().at(-1), {
+    at: new Date(family.clock.time).toISOString(),
+    subjectId: null, householdId: 'home-a', role: null, action: 'member.unlock', outcome: 'allowed',
+    targetMemberId: 'kid', address: 'members-command',
+  });
+  assert.equal((await family.browser().signIn('kid', family.passwords.kid)).status, 303, 'at once');
+  assert.equal((await family.browser().signIn('neighbor', family.passwords.neighbor)).status, 429, 'others stay locked');
+  assert.match(await run(['unlock', 'kid'], 0), /現在沒有被鎖住/);
+  assert.match(await run(['unlock', 'nobody'], 1), /沒有這個帳號/);
+  assert.match(await run(['unlock', 'former'], 1), /停用狀態/);
+  assert.match(await run(['unlock'], 2), /用法/);
+  assert.match(await run(['locked', 'kid'], 2), /用法/);
+
+  // The control port answers only to the token in the private file.
+  assert.equal(statSync(controlFilePath).mode & 0o777, 0o600);
+  const stored = readFileSync(controlFilePath, 'utf8');
+  const { port, token } = JSON.parse(stored) as { port: number; token: string };
+  const control = new Browser(`http://127.0.0.1:${port}`);
+  const authorized = { authorization: `Bearer ${token}` };
+  const requests: Array<[string, number, () => Promise<Reply>]> = [
+    ['no token', 403, () => control.send('/lockouts')],
+    ['wrong token', 403, () => control.send('/lockouts', undefined, { authorization: `Bearer ${randomBytes(32).toString('base64url')}` })],
+    ['unlock without a token', 403, () => control.send('/unlock/neighbor', {})],
+    ['unlock by GET', 404, () => control.send('/unlock/neighbor', undefined, authorized)],
+    ['anything else', 404, () => control.send('/', undefined, authorized)],
+    ['right token', 200, () => control.send('/lockouts', undefined, authorized)],
+  ];
+  for (const [name, status, send] of requests) {
+    const reply = await send();
+    assert.equal(reply.status, status, name);
+    if (status !== 200) assert.doesNotMatch(reply.body, /neighbor/, name);
+  }
+  assert.match(await run(['locked'], 0), /^neighbor\t/);
+
+  // A file others can read is not trusted.
+  chmodSync(controlFilePath, 0o644);
+  assert.match(await run(['locked'], 1), /連不到/);
+  chmodSync(controlFilePath, 0o600);
+});
+
+test('members command: says so when no server is running, also after one was killed', async t => {
+  const directory = temporaryDirectory(t);
+  const { membersFilePath } = await createMembers(directory);
+  const controlFilePath = lockoutControlFilePath(membersFilePath);
+  const refused = async (when: string): Promise<void> => {
+    for (const args of [['locked'], ['unlock', 'kid']]) {
+      const { terminal, shown } = scriptedTerminal([], false);
+      assert.equal(await runMembersCli([...args, '--members-file', membersFilePath], terminal), 1, when);
+      assert.match(shown.join('\n'), /連不到使用這個成員設定檔的伺服器/, when);
+    }
+  };
+  await refused('never started');
+  const app = await startInventoryShoppingServer({
+    port: 0,
+    repository: new SqliteInventoryShoppingRepository(':memory:'),
+    familyLogin: { membersFilePath, auditLogFilePath: join(directory, 'audit.jsonl') },
+  });
+  const stored = readFileSync(controlFilePath, 'utf8');
+  await app.close();
+  assert.equal(statSync(controlFilePath, { throwIfNoEntry: false }), undefined, 'removed with the server');
+  await refused('stopped');
+  writeFileSync(controlFilePath, stored, { mode: 0o600 });
+  await refused('killed, control file left behind');
+  writeFileSync(controlFilePath, '{', { mode: 0o600 });
+  await refused('control file cut short');
+});
+
+test('a members folder that cannot take the control file: the server starts and the page still unlocks', async t => {
+  const errors = t.mock.method(console, 'error', () => {});
+  const directory = temporaryDirectory(t);
+  const { membersFilePath, passwords } = await createMembers(directory);
+  // A directory in its place fails for root too, unlike a read-only folder.
+  mkdirSync(join(lockoutControlFilePath(membersFilePath), 'occupied'), { recursive: true });
+  const app = await startInventoryShoppingServer({
+    port: 0,
+    repository: new SqliteInventoryShoppingRepository(':memory:'),
+    familyLogin: { membersFilePath, auditLogFilePath: join(directory, 'audit.jsonl') },
+  });
+  t.after(() => app.close());
+  assert.equal(errors.mock.callCount(), 1);
+  const mom = new Browser(app.baseUrl);
+  assert.equal((await mom.signIn('mom', passwords.mom)).status, 303);
+  await mom.send(PAGE);
+  for (let attempt = 0; attempt < 5; attempt += 1) await new Browser(app.baseUrl).signIn('kid', newPassword());
+  assert.equal((await mom.write(unlockPath('kid'), {})).status, 303);
+  assert.equal((await new Browser(app.baseUrl).signIn('kid', passwords.kid)).status, 303);
+  assert.deepEqual(readdirSync(directory).filter(name => name.endsWith('.tmp')), []);
+});
+
+test('the audit file limits reach the running server', async t => {
+  const directory = temporaryDirectory(t);
+  const { membersFilePath } = await createMembers(directory);
+  const auditLogFilePath = join(directory, 'logs', 'audit.jsonl');
+  const family = await startFamily(t, {
+    familyLogin: { membersFilePath, auditLogFilePath, auditLogLimits: { maxFileBytes: 1, keptFiles: 2 } },
+  });
+  for (let attempt = 0; attempt < 5; attempt += 1) await family.browser().signIn('nobody', newPassword());
+  assert.equal(readdirSync(join(directory, 'logs')).length, 3);
+});
+
 test('launch options: no option keeps the demo, and a mistyped one never falls back to it', () => {
   assert.deepEqual(parseLaunchOptions([]), { port: 4174 });
   assert.deepEqual(parseLaunchOptions(['--port', '0']), { port: 0 });
@@ -633,6 +876,8 @@ test('launch options: no option keeps the demo, and a mistyped one never falls b
     tls: { certFilePath: '/c.pem', keyFilePath: '/k.pem' },
     familyLogin: { membersFilePath: '/m.json', auditLogFilePath: '/a.jsonl' },
   });
+  const limited = parseLaunchOptions(['--members-file', '/m.json', '--audit-max-mb', '2', '--audit-keep', '9']);
+  assert.deepEqual(limited.familyLogin?.auditLogLimits, { maxFileBytes: 2 * 1024 * 1024, keptFiles: 9 });
   const refused: Array<[string[], RegExp]> = [
     [['--member-file', '/m.json'], /啟動選項不正確/],
     [['--members-file'], /啟動選項不正確/],
@@ -642,6 +887,12 @@ test('launch options: no option keeps the demo, and a mistyped one never falls b
     [['--tls-cert', '/c.pem'], /必須一起指定/],
     [['--tls-key', '/k.pem'], /必須一起指定/],
     [['--audit-log', '/a.jsonl'], /要和 --members-file 一起使用/],
+    [['--audit-max-mb', '2'], /--audit-max-mb 要和 --members-file 一起使用/],
+    [['--audit-keep', '2'], /--audit-keep 要和 --members-file 一起使用/],
+    ...['0', '1025', '1.5', '-1', '1e2', 'abc'].map((value): [string[], RegExp] =>
+      [['--members-file', '/m.json', `--audit-max-mb=${value}`], /--audit-max-mb 必須是 1 到 1024 的整數/]),
+    ...['0', '101', '2.5'].map((value): [string[], RegExp] =>
+      [['--members-file', '/m.json', `--audit-keep=${value}`], /--audit-keep 必須是 1 到 100 的整數/]),
     [['--port', 'abc'], /--port/],
     [['--port', '70000'], /--port/],
   ];

@@ -103,13 +103,13 @@ test('F3: request-supplied household differing from the session is denied, nothi
   }
 });
 
-test('schema policy: versions 1 to 3 open, and any other version is rejected without rewriting the file', (t) => {
-  assert.equal(SCHEMA_VERSION, 3);
-  assert.deepEqual([0, 1, 2, 3, 4].filter(isSupportedSchemaVersion), [1, 2, 3]);
+test('schema policy: versions 1 to 4 open, and any other version is rejected without rewriting the file', (t) => {
+  assert.equal(SCHEMA_VERSION, 4);
+  assert.deepEqual([0, 1, 2, 3, 4, 5].filter(isSupportedSchemaVersion), [1, 2, 3, 4]);
 
   const directory = mkdtempSync(join(tmpdir(), 'inventory-shopping-boundary-'));
   t.after(() => rmSync(directory, { recursive: true, force: true }));
-  for (const version of [-1, 4, 99]) {
+  for (const version of [-1, 5, 99]) {
     const databaseFilePath = join(directory, `unknown${version}.sqlite`);
     const seeded = new DatabaseSync(databaseFilePath);
     seeded.exec(`PRAGMA user_version = ${version};`);
@@ -127,17 +127,17 @@ test('schema policy: versions 1 to 3 open, and any other version is rejected wit
   }
 });
 
-test('export policy: the store exports v2, and only v1 and v2 can be restored', (t) => {
+test('export policy: the store exports v3, and only v1 to v3 can be restored', (t) => {
   const directory = mkdtempSync(join(tmpdir(), 'inventory-shopping-boundary-'));
   t.after(() => rmSync(directory, { recursive: true, force: true }));
   const databaseFilePath = join(directory, 'inventory-shopping.sqlite');
   new SqliteInventoryShoppingRepository(databaseFilePath).close();
   const data = exportInventoryShoppingStore(databaseFilePath);
-  assert.equal(data.version, 2);
-  for (const version of [1, 2]) {
+  assert.equal(data.version, 3);
+  for (const version of [1, 2, 3]) {
     assert.equal(validateInventoryShoppingExport({ ...data, version }).version, version);
   }
-  for (const version of [0, 3, '1']) {
+  for (const version of [0, 4, '1']) {
     assert.throws(() => validateInventoryShoppingExport({ ...data, version }), /unknown schema or version/);
   }
 });
