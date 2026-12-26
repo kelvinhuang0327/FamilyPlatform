@@ -19,9 +19,9 @@ SQLite files. They do not share data:
 
 The Family Home shell (`packages/migration/src/family-home.ts`) links to all
 three and marks `/inventory-shopping` as the main inventory page. That is the
-default choice of main surface (FP-I1) and can still be changed: no data has
-been moved, so do not assume data entered on one surface appears on another,
-and do not delete the other two.
+default choice of main surface (FP-I1) and can still be changed. Data entered
+on one surface does not appear on another until the owner moves it with
+`npm run import:legacy-inventory` (FP-I4), so do not delete the other two.
 
 ## Already product-grade
 
@@ -191,7 +191,8 @@ and do not delete the other two.
 Before calling this a formal product, in dependency order:
 
 1. ~~Decide the canonical surface...~~ Defaults to `/inventory-shopping`
-   (FP-I1); remaining: a separately approved run that moves the real data
+   (FP-I1); remaining: running `npm run import:legacy-inventory` (FP-I4) on
+   the real data, which is the owner's step
    ([canonical-inventory-migration.md](canonical-inventory-migration.md)).
 2. ~~Add a trusted session...~~ Done in F3; the credential check and the
    persisted audit file landed in FP-I2 (above).

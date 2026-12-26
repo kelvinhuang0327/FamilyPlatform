@@ -118,21 +118,27 @@ const readSchemaVersion = (database: DatabaseSync): number => {
   return version;
 };
 
+/** Brings the store to the current version; the caller holds the write transaction. */
+export const upgradeSchema = (database: DatabaseSync): void => {
+  const version = readSchemaVersion(database);
+  if (version === SCHEMA_VERSION) return;
+  if (version === 0) {
+    database.exec(CREATE_SCHEMA);
+  } else if (version === 1) {
+    database.exec(`DROP INDEX IF EXISTS shopping_list_one_open_inventory_item;\n${LINKED_PRODUCT_INDEX}`);
+  }
+  database.exec(UNDO_RECORDS);
+  database.exec(`PRAGMA user_version = ${SCHEMA_VERSION}`);
+};
+
 /** Creates or upgrades the store in one transaction: it ends at the current version or untouched. */
 const initializeDatabase = (database: DatabaseSync): void => {
   if (readSchemaVersion(database) === SCHEMA_VERSION) return;
 
   database.exec('BEGIN IMMEDIATE');
   try {
-    // Re-read under the write lock: another process may have just upgraded.
-    const version = readSchemaVersion(database);
-    if (version === 0) {
-      database.exec(CREATE_SCHEMA);
-    } else if (version === 1) {
-      database.exec(`DROP INDEX IF EXISTS shopping_list_one_open_inventory_item;\n${LINKED_PRODUCT_INDEX}`);
-    }
-    database.exec(UNDO_RECORDS);
-    database.exec(`PRAGMA user_version = ${SCHEMA_VERSION}`);
+    // Reads the version again under the write lock: another process may have just upgraded.
+    upgradeSchema(database);
     database.exec('COMMIT');
   } catch (error) {
     if (database.isTransaction) database.exec('ROLLBACK');
