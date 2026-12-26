@@ -52,7 +52,9 @@ low-stock threshold is added to the shopping list automatically. Purchasing
 that entry raises stock to its restock target. Items can carry a storage
 location and an expiry date; the top of the page lists what has expired or
 expires within 5 days, and one press takes used stock off. Manual shopping
-items can be created, searched, edited, purchased, and removed. The local demo
+items can be created, searched, edited, purchased, and removed. A purchase or a
+use can be undone for 10 minutes, and a deleted item can be brought back for 30
+days. The list shows the last 30 days of purchases, 20 to a page. The local demo
 stores data in an ignored SQLite file under `.runtime/inventory-shopping/`.
 
 To let family members sign in from their phones, see

@@ -44,11 +44,14 @@ export type InventoryShoppingAuditAction =
   | 'inventory.create'
   | 'inventory.update'
   | 'inventory.consume'
+  | 'inventory.delete'
+  | 'inventory.restore'
   | 'shopping.create'
   | 'shopping.select'
   | 'shopping.update'
   | 'shopping.purchase'
   | 'shopping.remove'
+  | 'workspace.undo'
   | 'unknown';
 
 export interface InventoryShoppingAuditRecord {

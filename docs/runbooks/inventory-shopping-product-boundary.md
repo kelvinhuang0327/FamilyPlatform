@@ -2,7 +2,7 @@
 
 This note records what `packages/inventory-shopping` already guarantees, what
 is still demo-only, and what must change before it is treated as a formal
-product surface. It describes the code as of FP-I2 (2026-12-26); when a
+product surface. It describes the code as of FP-I3 (2026-12-26); when a
 boundary below changes, update this note and
 `packages/inventory-shopping/test/product-boundary.test.ts` in the same change.
 
@@ -37,17 +37,37 @@ and do not delete the other two.
 - Using stock up (`POST /inventory-shopping/inventory/<id>/consume`) takes
   one or any other amount off the on-hand quantity, refuses to go below
   zero, and is audited as `inventory.consume`.
+- Undo (`POST /inventory-shopping/undo/<id>`, audited as `workspace.undo`):
+  a purchase or a use can be taken back for `UNDO_WINDOW_MS` (10 minutes),
+  once, by any editor of the household. The rows as they were before and after
+  the press are stored in `undo_records`; undoing puts the shopping list and
+  the stock back in one transaction, and is refused with the current quantity
+  when the stock no longer matches (edited, used, or deleted since). Records
+  are dropped after a day.
+- Deleting an inventory item (`inventory.delete`) hides it and removes its open
+  shopping request; the page asks first and says when a request goes too, and
+  the server refuses if a request appeared after the question was shown. The
+  item can be brought back for `DELETED_ITEM_RESTORE_DAYS` (30 days,
+  `inventory.restore`), unless its name is in use again. Purchases stay in the
+  history. After 30 days the record stays in the file, hidden, because the
+  purchase history refers to it.
+- Purchases are read one page (`PURCHASED_PAGE_SIZE`, 20) at a time, newest
+  first: the last `RECENT_PURCHASE_DAYS` (30) by default, everything before
+  that under 更早. The search runs in SQLite over all of them.
 - Using stock up, low-stock synchronisation, product selection, and
   purchase-restock each run in a single repository transaction; a unique
   index allows at most one open shopping request per linked inventory
   product.
-- The repository (`src/repository.ts`) uses schema version 3, upgrades
-  versions 1 and 2 in place in one transaction (a failed upgrade leaves the
+- The repository (`src/repository.ts`) uses schema version 4, upgrades
+  versions 1 to 3 in place in one transaction (a failed upgrade leaves the
   old store as it was), rejects unknown schema versions without rewriting
   the file, and returns sanitized errors instead of raw SQLite messages.
-  The upgrade is one-way: a build that only knows version 2 refuses a
-  version 3 store, so take a backup before the first start after upgrading.
-  Backups can be taken from, and restored to, any of versions 1 to 3.
+  Version 4 adds the `undo_records` table and the optional payload field
+  `deletedAt`, and leaves existing rows as they are.
+  The upgrade is one-way: a build that only knows version 3 would show deleted
+  items as live, so it refuses a version 4 store. Take a backup before the
+  first start after upgrading. Backups can be taken from any of versions 1 to
+  4; a restored copy is upgraded to version 4.
 - The HTTP layer caps form bodies at 16 KiB, rejects cross-site form posts
   (`sec-fetch-site` / `origin` checks), requires a double-submit CSRF token
   (form field + `SameSite=Strict` cookie) on every POST (F4), and sends
@@ -93,9 +113,10 @@ and do not delete the other two.
   `export` commands remain for local use but their output must not leave the
   machine.
 - Portable backup export + restore drill (F6): `export` writes a versioned
-  JSON envelope (`inventory-shopping-export` v2, SHA-256 checksum, `0600`,
-  never overwrites), `restore-export` reads v1 and v2 and validates them
-  exactly (v1 has no `location`/`expiresOn`; unknown
+  JSON envelope (`inventory-shopping-export` v3, SHA-256 checksum, `0600`,
+  never overwrites), `restore-export` reads v1 to v3 and validates them
+  exactly (v1 has no `location`/`expiresOn`, v1 and v2 have no `deletedAt`;
+  undo records are not exported; unknown
   schema/version, checksum mismatch, duplicate or orphan records all fail
   closed) into a new store, and `drill` exports, restores, and proves the
   records identical. CLI: `npm run export|restore-export|drill --workspace
@@ -104,6 +125,7 @@ and do not delete the other two.
   (low-stock flow, household isolation, persistence across restart, schema
   v1 migration, cross-site rejection), `test/one-page-inventory.test.ts`
   (schema upgrades, using stock up, expiry, location filter, older backups),
+  `test/undo-delete.test.ts` (undo, delete and bring back, paged purchases),
   plus the boundary pins in `test/product-boundary.test.ts`.
 
 ## Limits to know about
@@ -159,10 +181,10 @@ and do not delete the other two.
 - **Minimal configuration.** The standalone CLI takes the port, host, members
   file, TLS files, and audit file; the database path is a fixed default
   unless a host program embeds the surface with options.
-- **Incomplete lifecycle.** Inventory items cannot be deleted, purchases
-  cannot be undone, an item has one expiry date (restocking keeps the old
-  one until someone edits it), purchased items accumulate without
-  pagination, and list search/filtering happens in memory over the full household list.
+- **Incomplete lifecycle.** An item has one expiry date (restocking keeps the
+  old one until someone edits it). Undo covers purchases and uses only, not
+  edits. Deleted items are never erased from the file. The inventory list and
+  the open requests are not paged, and are filtered in memory.
 
 ## Promotion checklist
 
@@ -179,9 +201,9 @@ Before calling this a formal product, in dependency order:
 4. Schedule the encrypted backup command (persisted last-run state,
    interval and retry policy), choose the off-site mirror location
    (encryption landed in F8/ADR 0021), and set
-   a schema migration policy beyond the current v1→v2→v3 steps.
-5. Fill lifecycle gaps the product needs (delete/undo, pagination) with
-   tests at the service layer first.
+   a schema migration policy beyond the current v1→v2→v3→v4 steps.
+5. ~~Fill lifecycle gaps the product needs (delete/undo, pagination)~~ Done
+   in FP-I3 (above).
 
 ## Verify locally
 
