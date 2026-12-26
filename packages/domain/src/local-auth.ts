@@ -204,6 +204,12 @@ export class LoginAttemptLimiter {
     this.#buckets.delete(key);
   }
 
+  /** When the lockout ends, or undefined when the key is not locked out. */
+  blockedUntil(key: string, now: number): number | undefined {
+    const blockedUntil = this.#buckets.get(key)?.blockedUntil ?? 0;
+    return blockedUntil > now ? blockedUntil : undefined;
+  }
+
   prune(now: number): void {
     for (const [key, bucket] of this.#buckets) {
       if (now - bucket.windowStartedAt >= LOGIN_WINDOW_MS && bucket.blockedUntil <= now) {

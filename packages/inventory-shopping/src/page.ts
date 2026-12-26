@@ -6,6 +6,7 @@ import type {
   ShoppingListItem,
 } from '@family-platform/domain';
 import { DELETED_ITEM_RESTORE_DAYS, RECENT_PURCHASE_DAYS, type ShoppingListFilterStatus } from './service.js';
+import { formatLockoutRemaining } from './family-login.js';
 import { UNDO_WINDOW_MS } from './undo.js';
 
 /** What the visitor is currently looking at; every link and form keeps it. */
@@ -34,6 +35,14 @@ export interface InventoryShoppingPageInput {
   readonly canEdit: boolean;
   /** The member to show in the header, with where the sign-out form posts. */
   readonly signedIn?: { readonly displayName: string; readonly logoutPath: string };
+  /** Members of this household who cannot sign in for now; only for someone who may unlock them. */
+  readonly lockedMembers?: readonly LockedMember[];
+}
+
+export interface LockedMember {
+  readonly memberId: string;
+  readonly displayName: string;
+  readonly remainingMs: number;
 }
 
 interface PageContext {
@@ -106,6 +115,7 @@ const noticeText = (notice: string | undefined): string => {
     case 'item-restocked': return '已記錄購買，庫存補到補貨目標。有新的到期日請記得更新。';
     case 'product-purchased': return '已記錄購買並加回庫存。有新的到期日請記得更新。';
     case 'item-removed': return '已移除採購項目。';
+    case 'member-unlocked': return '已解除鎖定，現在就可以重新登入。';
     default: return '';
   }
 };
@@ -359,6 +369,20 @@ const renderSignedIn = (
       <button class="button-secondary" type="submit" data-testid="sign-out">登出</button>
     </form>`;
 
+const renderLockedMembers = (
+  members: readonly LockedMember[],
+  { filters, csrfToken }: PageContext,
+): string => members.length === 0 ? '' : `<section class="section" aria-labelledby="locked-title" data-testid="locked-members">
+      <div class="section-header"><div><h2 id="locked-title">登入被鎖住的家人</h2><p>密碼錯太多次就會暫時鎖住。確認是本人後再解除，密碼不會改變。</p></div></div>
+      <ul class="inventory-list">${members.map(({ memberId, displayName, remainingMs }) => `<li class="inventory-card" data-testid="locked-member" data-member-id="${escapeHtml(memberId)}">
+          <div class="item-heading"><h3>${escapeHtml(displayName)}</h3><span class="badge badge-warning" data-testid="locked-remaining">${formatLockoutRemaining(remainingMs)}</span></div>
+          <p class="item-meta">帳號：${escapeHtml(memberId)}</p>
+          <form method="post" action="${actionUrl(`/members/${encodeURIComponent(memberId)}/unlock`, filters)}">${csrfField(csrfToken)}
+            <button type="submit" data-testid="unlock-member" aria-label="解除${escapeHtml(displayName)}的鎖定">解除鎖定</button>
+          </form>
+        </li>`).join('')}</ul>
+    </section>`;
+
 export function renderInventoryShoppingPage({
   workspace,
   filters,
@@ -369,6 +393,7 @@ export function renderInventoryShoppingPage({
   csrfToken,
   canEdit,
   signedIn,
+  lockedMembers = [],
 }: InventoryShoppingPageInput): string {
   const context: PageContext = { filters, csrfToken, canEdit };
   const inventoryIsFiltered = filters.inventoryQuery.trim() !== '' || filters.location !== '';
@@ -419,6 +444,7 @@ export function renderInventoryShoppingPage({
     </header>
     ${signedIn === undefined ? '' : renderSignedIn(signedIn, context)}
     ${notification}
+    ${renderLockedMembers(lockedMembers, context)}
     ${renderLocationFilter(workspace.locations, filters)}
     ${renderExpirySection(workspace.expiryAlerts)}
     <section class="section" aria-labelledby="inventory-title" data-testid="inventory-section">

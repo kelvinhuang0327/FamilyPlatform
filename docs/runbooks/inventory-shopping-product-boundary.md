@@ -98,6 +98,20 @@ and do not delete the other two.
   (`packages/domain/src/local-auth.ts`). Setup, in Traditional Chinese:
   [inventory-shopping-family-login.md](inventory-shopping-family-login.md).
   Covered by `test/family-login.test.ts`.
+- Lockout release (FP-I5): an editor sees the locked accounts of their own
+  household with the time left and ends a lockout with
+  `POST /inventory-shopping/members/<id>/unlock`; role, household, origin, and
+  CSRF checks are those of every other write. An account in another household
+  gets the same 404 as one that does not exist. The members command does the
+  same for every household (`locked`, `unlock <account>`) through a loopback port
+  whose random token is in a `0600` file beside the members file. Both are
+  audited as `member.unlock`. The limits themselves are unchanged, and the
+  device limit cannot be ended early, which caps guessing by an editor who
+  keeps unlocking. Covered by `test/family-login.test.ts`.
+- Bounded audit file (FP-I5): at 10 MB the file is renamed and a new one
+  started; 5 full files are kept (`--audit-max-mb`, `--audit-keep`). Covered by
+  `test/audit-rotation.test.ts` (limits, full disk, kill at each step, several
+  servers at once, permissions).
 - Leaving loopback (FP-I2): the server refuses to bind anything but loopback
   unless it has both a sign-in (`--members-file`, or an injected resolver)
   and TLS (`--tls-cert`, `--tls-key`), and says which one is missing.
@@ -139,7 +153,8 @@ and do not delete the other two.
 - **Home network only.** The family sign-in is meant for phones on the same
   Wi-Fi, not for the internet: there is no second factor, no password
   recovery page, no proxy support, and sessions end when the server stops.
-  Do not forward the port on the router. The audit file is never trimmed.
+  Do not forward the port on the router. Audit records beyond the
+  kept files are deleted for good.
   The Family Home shell embeds this page without the family sign-in and
   stays on loopback.
 - **Local file durability, with an on-demand backup command.** Data lives
@@ -179,7 +194,7 @@ and do not delete the other two.
   rehearsal sequence for those primitives is
   [inventory-shopping-key-rotation-drill.md](inventory-shopping-key-rotation-drill.md).
 - **Minimal configuration.** The standalone CLI takes the port, host, members
-  file, TLS files, and audit file; the database path is a fixed default
+  file, TLS files, and audit file with its limits; the database path is a fixed default
   unless a host program embeds the surface with options.
 - **Incomplete lifecycle.** An item has one expiry date (restocking keeps the
   old one until someone edits it). Undo covers purchases and uses only, not

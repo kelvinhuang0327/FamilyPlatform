@@ -52,6 +52,7 @@ export type InventoryShoppingAuditAction =
   | 'shopping.purchase'
   | 'shopping.remove'
   | 'workspace.undo'
+  | 'member.unlock'
   | 'unknown';
 
 export interface InventoryShoppingAuditRecord {
@@ -61,12 +62,14 @@ export interface InventoryShoppingAuditRecord {
   readonly role: InventoryShoppingRole;
   readonly action: InventoryShoppingAuditAction;
   readonly outcome: 'allowed' | 'denied';
-  /** Present on denials: 'cross_household' | 'insufficient_role' | 'csrf'. */
+  /** Present on denials: 'cross_household' | 'insufficient_role' | 'csrf' | 'not_found' | 'not_locked'. */
   readonly reason?: string;
   /** Household the client asked for, when it differs from the session's. */
   readonly requestedHouseholdId?: string;
   /** Inventory or shopping item that a completed write touched. */
   readonly itemId?: string;
+  /** Member whose sign-in lockout the actor ended, or tried to. */
+  readonly targetMemberId?: string;
 }
 
 export type InventoryShoppingAuditSink = (record: InventoryShoppingAuditRecord) => void;
