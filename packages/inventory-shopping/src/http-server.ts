@@ -1,7 +1,36 @@
-import { randomBytes, timingSafeEqual } from 'node:crypto';
+import { randomBytes } from 'node:crypto';
 import * as http from 'node:http';
+import * as https from 'node:https';
 import { fileURLToPath } from 'node:url';
 import type { Clock } from '@family-platform/domain';
+import { openAuditFile } from './audit-file.js';
+import { FamilyLogin, type FamilyLoginOptions } from './family-login.js';
+import { FamilyLoginConfigError } from './family-members.js';
+import {
+  FAMILY_LOGOUT_PATH,
+  createFamilyLoginRoutes,
+  familySessionToken,
+  type FamilyLoginAuditRecord,
+} from './family-login-routes.js';
+import {
+  RequestError,
+  assertSameOriginForm,
+  cookieValues,
+  isTlsRequest,
+  readForm,
+  redirect,
+  tokenMatches,
+  writeHtml,
+  writeJson,
+} from './http-helpers.js';
+import {
+  assertSafeBinding,
+  baseUrlFor,
+  parseLaunchOptions,
+  phoneUrls,
+  readTlsFiles,
+  type TlsFiles,
+} from './launch-options.js';
 import { renderInventoryShoppingPage, type InventoryShoppingPageFilters } from './page.js';
 import {
   InventoryShoppingError,
@@ -19,13 +48,13 @@ import {
   createLoopbackDemoSessionResolver,
   resolveTrustedSession,
   type InventoryShoppingAuditAction,
+  type InventoryShoppingAuditRecord,
   type InventoryShoppingAuditSink,
   type InventoryShoppingTrustedSession,
   type ResolveInventoryShoppingTrustedSession,
 } from './trusted-session.js';
 
 export const INVENTORY_SHOPPING_PATH = '/inventory-shopping';
-const MAX_FORM_BODY_BYTES = 16 * 1024;
 /** F4: double-submit CSRF cookie; the same token rides in every POST form. */
 export const INVENTORY_SHOPPING_CSRF_COOKIE = 'inventory_shopping_csrf';
 export const INVENTORY_SHOPPING_CSRF_FIELD = 'csrfToken';
@@ -49,14 +78,26 @@ export interface InventoryShoppingServerOptions {
    * used — only safe while bound to loopback.
    */
   readonly resolveTrustedSession?: ResolveInventoryShoppingTrustedSession;
+  /**
+   * Family sign-in with accounts from a private members file. Mutually
+   * exclusive with `householdId` and `resolveTrustedSession`: the signed-in
+   * member decides the household and role.
+   */
+  readonly familyLogin?: FamilyLoginOptions & {
+    /** Private JSON-lines file for sign-ins, writes, and denials. */
+    readonly auditLogFilePath: string;
+  };
   /** Receives write outcomes and denied requests. Must not throw. */
   readonly auditLog?: InventoryShoppingAuditSink;
   readonly databaseFilePath?: string;
   readonly repository?: InventoryShoppingRepository;
   readonly clock?: Clock;
   readonly idGenerator?: () => string;
+  /** Anything but loopback requires a session source and `tls`. */
   readonly host?: string;
   readonly port?: number;
+  /** PEM certificate and private key files; serves HTTPS when set. */
+  readonly tls?: TlsFiles;
 }
 
 export interface StartedInventoryShoppingServer {
@@ -65,91 +106,12 @@ export interface StartedInventoryShoppingServer {
   close(): Promise<void>;
 }
 
-export type InventoryShoppingUserSurfaceOptions = Omit<InventoryShoppingServerOptions, 'host' | 'port'>;
+export type InventoryShoppingUserSurfaceOptions = Omit<InventoryShoppingServerOptions, 'host' | 'port' | 'tls'>;
 
 export interface InventoryShoppingUserSurface {
   handleRequest(request: http.IncomingMessage, response: http.ServerResponse): Promise<void>;
   close(): void;
 }
-
-class RequestError extends Error {
-  readonly statusCode: number;
-
-  constructor(statusCode: number, message: string) {
-    super(message);
-    this.name = 'RequestError';
-    this.statusCode = statusCode;
-  }
-}
-
-const writeResponse = (
-  response: http.ServerResponse,
-  statusCode: number,
-  contentType: string,
-  body: string,
-  extraHeaders: Readonly<Record<string, string>> = {},
-): void => {
-  if (response.headersSent || !response.writable) return;
-  response.statusCode = statusCode;
-  response.sendDate = false;
-  response.setHeader('content-type', contentType);
-  response.setHeader('cache-control', 'no-store');
-  response.setHeader('x-content-type-options', 'nosniff');
-  response.setHeader('referrer-policy', 'no-referrer');
-  response.setHeader('content-security-policy', "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'");
-  for (const [name, value] of Object.entries(extraHeaders)) response.setHeader(name, value);
-  response.setHeader('content-length', String(Buffer.byteLength(body, 'utf8')));
-  response.end(body);
-};
-
-const writeHtml = (
-  response: http.ServerResponse,
-  statusCode: number,
-  body: string,
-  extraHeaders: Readonly<Record<string, string>> = {},
-): void => writeResponse(response, statusCode, 'text/html; charset=utf-8', body, extraHeaders);
-
-const writeJson = (response: http.ServerResponse, statusCode: number, body: unknown): void =>
-  writeResponse(response, statusCode, 'application/json; charset=utf-8', JSON.stringify(body));
-
-const redirect = (response: http.ServerResponse, location: string): void => {
-  if (response.headersSent || !response.writable) return;
-  response.statusCode = 303;
-  response.sendDate = false;
-  response.setHeader('location', location);
-  response.setHeader('cache-control', 'no-store');
-  response.end();
-};
-
-const readForm = (request: http.IncomingMessage): Promise<URLSearchParams> => new Promise((resolve, reject) => {
-  const chunks: Buffer[] = [];
-  let totalBytes = 0;
-  let oversized = false;
-
-  request.on('data', (chunk: Buffer) => {
-    totalBytes += chunk.length;
-    if (totalBytes > MAX_FORM_BODY_BYTES) {
-      oversized = true;
-      chunks.length = 0;
-      return;
-    }
-    if (!oversized) chunks.push(chunk);
-  });
-  request.once('aborted', () => reject(new RequestError(400, '表單還沒送完連線就中斷了，請再試一次。')));
-  request.once('error', () => reject(new RequestError(400, '無法讀取表單，請再試一次。')));
-  request.once('end', () => {
-    if (oversized) {
-      reject(new RequestError(413, '表單內容太大。'));
-      return;
-    }
-    const contentType = request.headers['content-type']?.split(';', 1)[0]?.trim().toLowerCase();
-    if (contentType !== 'application/x-www-form-urlencoded') {
-      reject(new RequestError(415, '請用網頁表單送出這個操作。'));
-      return;
-    }
-    resolve(new URLSearchParams(Buffer.concat(chunks).toString('utf8')));
-  });
-});
 
 const textField = (form: URLSearchParams, key: string): string => form.get(key) ?? '';
 
@@ -211,28 +173,16 @@ const publicErrorMessage = (error: unknown): string => {
   return '庫存與採購清單無法更新，請再試一次。';
 };
 
-const csrfCookieHeader = (token: string): string =>
-  `${INVENTORY_SHOPPING_CSRF_COOKIE}=${token}; Path=${INVENTORY_SHOPPING_PATH}; HttpOnly; SameSite=Strict`;
+const csrfCookieHeader = (token: string, secure: boolean): string =>
+  `${INVENTORY_SHOPPING_CSRF_COOKIE}=${token}; Path=${INVENTORY_SHOPPING_PATH}; HttpOnly; SameSite=Strict${secure ? '; Secure' : ''}`;
 
-const cookieValue = (request: http.IncomingMessage, name: string): string | undefined => {
-  const header = request.headers.cookie;
-  if (header === undefined) return undefined;
-  for (const part of header.split(';')) {
-    const separator = part.indexOf('=');
-    if (separator > 0 && part.slice(0, separator).trim() === name) {
-      return part.slice(separator + 1).trim();
-    }
-  }
-  return undefined;
-};
-
-const tokenMatches = (expected: string, candidate: string | undefined): boolean => {
-  if (candidate === undefined) return false;
-  const expectedBytes = Buffer.from(expected, 'utf8');
-  const candidateBytes = Buffer.from(candidate, 'utf8');
-  return expectedBytes.length === candidateBytes.length
-    && timingSafeEqual(expectedBytes, candidateBytes);
-};
+/** Who is making this request, and the CSRF token their forms must carry. */
+interface RequestIdentity {
+  readonly session: InventoryShoppingTrustedSession;
+  readonly csrfToken: string;
+  /** Set only with the family login; the demo and injected resolvers have no names. */
+  readonly displayName?: string;
+}
 
 export function createInventoryShoppingUserSurface(
   options: InventoryShoppingUserSurfaceOptions = {},
@@ -242,50 +192,79 @@ export function createInventoryShoppingUserSurface(
       'householdId and resolveTrustedSession are mutually exclusive: the session decides the household.',
     );
   }
+  if (options.familyLogin !== undefined
+    && (options.resolveTrustedSession !== undefined || options.householdId !== undefined)) {
+    throw new TypeError(
+      'familyLogin is mutually exclusive with householdId and resolveTrustedSession: the signed-in member decides the household.',
+    );
+  }
+  const now = (): number => options.clock?.now() ?? Date.now();
+  const familyLogin = options.familyLogin === undefined
+    ? undefined
+    : new FamilyLogin(options.familyLogin, now);
+  const auditFile = options.familyLogin === undefined
+    ? undefined
+    : openAuditFile(options.familyLogin.auditLogFilePath);
+  let auditFileFailed = false;
+  const writeAuditFile = (record: InventoryShoppingAuditRecord | FamilyLoginAuditRecord): void => {
+    try {
+      auditFile?.append({ ...record });
+      auditFileFailed = false;
+    } catch {
+      if (!auditFileFailed) console.error('無法寫入操作紀錄檔，請檢查磁碟空間。');
+      auditFileFailed = true;
+    }
+  };
+  const familyLoginRoutes = familyLogin === undefined
+    ? undefined
+    : createFamilyLoginRoutes({ login: familyLogin, audit: writeAuditFile, now });
   const resolveSession = options.resolveTrustedSession
     ?? createLoopbackDemoSessionResolver(options.householdId ?? DEFAULT_HOUSEHOLD_ID);
   const audit = (
     session: InventoryShoppingTrustedSession,
     action: InventoryShoppingAuditAction,
     outcome: 'allowed' | 'denied',
-    reason?: string,
-    requestedHouseholdId?: string,
+    details: Pick<InventoryShoppingAuditRecord, 'reason' | 'requestedHouseholdId' | 'itemId'> = {},
   ): void => {
-    if (options.auditLog === undefined) return;
+    const record: InventoryShoppingAuditRecord = {
+      at: now(),
+      subjectId: session.subjectId,
+      householdId: session.householdId,
+      role: session.role,
+      action,
+      outcome,
+      ...details,
+    };
+    writeAuditFile(record);
     try {
-      options.auditLog({
-        at: options.clock?.now() ?? Date.now(),
-        subjectId: session.subjectId,
-        householdId: session.householdId,
-        role: session.role,
-        action,
-        outcome,
-        ...(reason === undefined ? {} : { reason }),
-        ...(requestedHouseholdId === undefined ? {} : { requestedHouseholdId }),
-      });
+      options.auditLog?.(record);
     } catch {
       // The sink contract is must-not-throw; a broken sink must not turn a
       // completed write into a 500 or mask an authorization denial.
     }
   };
-  const requireSession = async (
-    request: http.IncomingMessage,
-    pathname: string,
-  ): Promise<InventoryShoppingTrustedSession> => {
-    const session = await resolveTrustedSession(resolveSession, {
-      method: request.method ?? '',
-      pathname,
-      headers: request.headers,
-    });
-    if (session === undefined) {
-      throw new RequestError(401, '需要先登入才能使用，請登入後再試一次。');
-    }
-    return session;
-  };
   // One synchronizer token per surface instance: embedded in POST forms,
   // mirrored in a SameSite=Strict cookie, and required to match both on
   // every POST before any mutation is dispatched.
-  const csrfToken = randomBytes(32).toString('base64url');
+  // The family login replaces it with one token per signed-in session, so
+  // members never share a token.
+  const surfaceCsrfToken = randomBytes(32).toString('base64url');
+  const requireIdentity = async (
+    request: http.IncomingMessage,
+    pathname: string,
+  ): Promise<RequestIdentity> => {
+    const member = familyLogin?.authenticate(familySessionToken(request));
+    const session = await resolveTrustedSession(
+      familyLogin === undefined ? resolveSession : () => member?.session,
+      { method: request.method ?? '', pathname, headers: request.headers },
+    );
+    if (session === undefined) {
+      throw new RequestError(401, '需要先登入才能使用，請登入後再試一次。');
+    }
+    return member === undefined
+      ? { session, csrfToken: surfaceCsrfToken }
+      : { session, csrfToken: member.csrfToken, displayName: member.displayName };
+  };
   const repository = options.repository
     ?? new SqliteInventoryShoppingRepository(options.databaseFilePath ?? DEFAULT_DATABASE_FILE_PATH);
   const service: InventoryShoppingService = createInventoryShoppingService({
@@ -295,7 +274,8 @@ export function createInventoryShoppingUserSurface(
   });
 
   const renderPage = (
-    session: InventoryShoppingTrustedSession,
+    { session, csrfToken, displayName }: RequestIdentity,
+    request: http.IncomingMessage,
     response: http.ServerResponse,
     url: URL,
     statusCode = 200,
@@ -308,9 +288,11 @@ export function createInventoryShoppingUserSurface(
       csrfToken,
       workspace: service.getWorkspace({ householdId: session.householdId, ...filters }),
       filters,
+      canEdit: session.role === 'editor',
+      ...(displayName === undefined ? {} : { signedIn: { displayName, logoutPath: FAMILY_LOGOUT_PATH } }),
       ...(editItemId === undefined ? {} : { editItemId }),
       ...(error !== undefined ? { error } : notice === undefined ? {} : { notice }),
-    }), { 'set-cookie': csrfCookieHeader(csrfToken) });
+    }), { 'set-cookie': csrfCookieHeader(csrfToken, isTlsRequest(request)) });
   };
 
   const actionForPath = (pathname: string): InventoryShoppingAuditAction => {
@@ -328,72 +310,64 @@ export function createInventoryShoppingUserSurface(
   };
 
   const handlePost = async (
-    session: InventoryShoppingTrustedSession,
+    form: URLSearchParams,
+    { session, csrfToken }: RequestIdentity,
     request: http.IncomingMessage,
     response: http.ServerResponse,
     url: URL,
   ): Promise<void> => {
-    const form = await readForm(request);
     const { pathname } = url;
     const householdId = session.householdId;
     const auditAction = actionForPath(pathname);
     const requestedHouseholdId = form.get('householdId') ?? url.searchParams.get('household') ?? url.searchParams.get('householdId') ?? undefined;
     const authorization = authorizeInventoryShopping(session, 'write', requestedHouseholdId);
     if (!authorization.allowed) {
-      audit(session, auditAction, 'denied', authorization.reason, requestedHouseholdId);
+      audit(session, auditAction, 'denied', {
+        reason: authorization.reason,
+        ...(requestedHouseholdId === undefined ? {} : { requestedHouseholdId }),
+      });
       throw new RequestError(403, authorization.reason === 'cross_household'
         ? '你的帳號不能使用這個家庭的資料。'
         : '你的帳號只能查看，不能修改這個家庭的資料。');
     }
 
-    const fetchSite = request.headers['sec-fetch-site'];
-    if (fetchSite === 'cross-site') throw new RequestError(403, '不接受從其他網站送出的表單。');
-    const origin = request.headers.origin;
-    const requestHost = request.headers.host;
-    if (origin !== undefined && requestHost !== undefined) {
-      let parsedOrigin: URL;
-      try {
-        parsedOrigin = new URL(origin);
-      } catch {
-        throw new RequestError(403, '不接受這個來源送出的表單。');
+    try {
+      assertSameOriginForm(request);
+      if (!tokenMatches(csrfToken, form.get(INVENTORY_SHOPPING_CSRF_FIELD) ?? undefined)
+        || !tokenMatches(csrfToken, cookieValues(request, INVENTORY_SHOPPING_CSRF_COOKIE)[0])) {
+        throw new RequestError(403, '表單已過期或缺少安全驗證碼，請重新整理頁面再試一次。');
       }
-      const expectedOrigin = `http://${requestHost}`;
-      if (parsedOrigin.origin !== expectedOrigin) {
-        throw new RequestError(403, '不接受這個來源送出的表單。');
-      }
-    }
-
-    if (!tokenMatches(csrfToken, form.get(INVENTORY_SHOPPING_CSRF_FIELD) ?? undefined)
-      || !tokenMatches(csrfToken, cookieValue(request, INVENTORY_SHOPPING_CSRF_COOKIE))) {
-      throw new RequestError(403, '表單已過期或缺少安全驗證碼，請重新整理頁面再試一次。');
+    } catch (error) {
+      audit(session, auditAction, 'denied', { reason: 'csrf' });
+      throw error;
     }
 
     if (pathname === `${INVENTORY_SHOPPING_PATH}/inventory`) {
-      service.createInventoryItem({ householdId, ...inventoryFields(form) });
-      audit(session, auditAction, 'allowed');
+      const { itemId } = service.createInventoryItem({ householdId, ...inventoryFields(form) });
+      audit(session, auditAction, 'allowed', { itemId });
       redirectWithFilterContext(response, url, 'inventory-added');
       return;
     }
 
     if (pathname === `${INVENTORY_SHOPPING_PATH}/items`) {
-      service.createManualShoppingItem({
+      const { itemId } = service.createManualShoppingItem({
         householdId,
         name: textField(form, 'name'),
         unit: textField(form, 'unit'),
         quantity: numberField(form, 'quantity'),
       });
-      audit(session, auditAction, 'allowed');
+      audit(session, auditAction, 'allowed', { itemId });
       redirectWithFilterContext(response, url, 'item-added');
       return;
     }
 
     if (pathname === `${INVENTORY_SHOPPING_PATH}/items/from-inventory`) {
-      service.selectInventoryProduct({
+      const { itemId } = service.selectInventoryProduct({
         householdId,
         inventoryItemId: textField(form, 'inventoryItemId'),
         quantity: numberField(form, 'quantity'),
       });
-      audit(session, auditAction, 'allowed');
+      audit(session, auditAction, 'allowed', { itemId });
       redirectWithFilterContext(response, url, 'product-added');
       return;
     }
@@ -403,7 +377,7 @@ export function createInventoryShoppingUserSurface(
       const itemId = decodeURIComponent(inventoryMatch[1]);
       if (inventoryMatch[2] === undefined) {
         service.updateInventoryItem({ householdId, itemId, ...inventoryFields(form) });
-        audit(session, auditAction, 'allowed');
+        audit(session, auditAction, 'allowed', { itemId });
         redirectWithFilterContext(response, url, 'inventory-updated');
         return;
       }
@@ -412,7 +386,7 @@ export function createInventoryShoppingUserSurface(
         itemId,
         quantity: numberField(form, 'quantity'),
       });
-      audit(session, auditAction, 'allowed');
+      audit(session, auditAction, 'allowed', { itemId });
       redirectWithFilterContext(response, url, consumed.onHand <= consumed.lowStockAt
         ? 'inventory-consumed-low'
         : 'inventory-consumed');
@@ -442,7 +416,7 @@ export function createInventoryShoppingUserSurface(
         });
         notice = 'item-updated';
       }
-      audit(session, auditAction, 'allowed');
+      audit(session, auditAction, 'allowed', { itemId });
       redirectWithFilterContext(response, url, notice);
       return;
     }
@@ -468,19 +442,33 @@ export function createInventoryShoppingUserSurface(
         redirect(response, INVENTORY_SHOPPING_PATH);
         return;
       }
+      if (familyLoginRoutes !== undefined) {
+        try {
+          if (await familyLoginRoutes.handle(request, response, url)) return;
+        } catch {
+          writeHtml(response, 500, errorPage('登入功能暫時無法使用。'));
+          return;
+        }
+      }
       if (request.method === 'GET' && url.pathname === INVENTORY_SHOPPING_PATH) {
         try {
-          const session = await requireSession(request, url.pathname);
+          const identity = await requireIdentity(request, url.pathname);
+          const { session } = identity;
           const requestedHouseholdId = url.searchParams.get('household') ?? url.searchParams.get('householdId') ?? undefined;
           const authorization = authorizeInventoryShopping(session, 'read', requestedHouseholdId);
           if (!authorization.allowed) {
-            audit(session, 'workspace.read', 'denied', authorization.reason, requestedHouseholdId);
+            audit(session, 'workspace.read', 'denied', {
+              reason: authorization.reason,
+              ...(requestedHouseholdId === undefined ? {} : { requestedHouseholdId }),
+            });
             throw new RequestError(403, '你的帳號不能使用這個家庭的資料。');
           }
-          renderPage(session, response, url);
+          renderPage(identity, request, response, url);
         } catch (error) {
           const statusCode = errorStatus(error);
-          if (statusCode === 401 || statusCode === 403) {
+          if (statusCode === 401 && familyLoginRoutes !== undefined) {
+            familyLoginRoutes.redirectToLogin(request, response);
+          } else if (statusCode === 401 || statusCode === 403) {
             writeHtml(response, statusCode, errorPage(publicErrorMessage(error)));
           } else {
             writeHtml(response, 500, errorPage('庫存與採購清單暫時無法使用。'));
@@ -489,18 +477,22 @@ export function createInventoryShoppingUserSurface(
         return;
       }
       if (request.method === 'POST') {
-        let session: InventoryShoppingTrustedSession | undefined;
+        let identity: RequestIdentity | undefined;
         try {
-          session = await requireSession(request, url.pathname);
-          await handlePost(session, request, response, url);
+          identity = await requireIdentity(request, url.pathname);
+          const form = await readForm(request);
+          // A body can arrive slowly; a member disabled meanwhile must not get this write in.
+          if (familyLogin !== undefined) identity = await requireIdentity(request, url.pathname);
+          await handlePost(form, identity, request, response, url);
         } catch (error) {
           const statusCode = errorStatus(error);
-          if (statusCode === 401 || statusCode === 403 || statusCode >= 500 || session === undefined) {
+          if (statusCode === 401) familyLoginRoutes?.recordUnauthenticatedWrite(request, actionForPath(url.pathname));
+          if (statusCode === 401 || statusCode === 403 || statusCode >= 500 || identity === undefined) {
             writeHtml(response, statusCode, errorPage(publicErrorMessage(error), true));
             return;
           }
           try {
-            renderPage(session, response, url, statusCode, publicErrorMessage(error));
+            renderPage(identity, request, response, url, statusCode, publicErrorMessage(error));
           } catch {
             writeHtml(response, 500, errorPage('庫存與採購清單暫時無法使用。'));
           }
@@ -514,7 +506,10 @@ export function createInventoryShoppingUserSurface(
       }
       writeJson(response, 404, { ok: false, error: 'not_found' });
     },
-    close: () => repository.close(),
+    close: () => {
+      auditFile?.close();
+      repository.close();
+    },
   };
 }
 
@@ -522,10 +517,13 @@ export function createInventoryShoppingHttpServer(options: InventoryShoppingServ
   readonly server: http.Server;
   readonly close: () => void;
 } {
+  // Read first: a bad certificate must not leave an opened store behind.
+  const tls = options.tls === undefined ? undefined : readTlsFiles(options.tls);
   const surface = createInventoryShoppingUserSurface(options);
-  const server = http.createServer((request, response) => {
+  const listener: http.RequestListener = (request, response) => {
     void surface.handleRequest(request, response);
-  });
+  };
+  const server = tls === undefined ? http.createServer(listener) : https.createServer(tls, listener);
   return {
     server,
     close: surface.close,
@@ -540,6 +538,10 @@ export async function startInventoryShoppingServer(
   if (!Number.isInteger(port) || port < 0 || port > 65535) {
     throw new Error('Expected port to be an integer from 0 to 65535.');
   }
+  assertSafeBinding(host, {
+    hasSessionSource: options.familyLogin !== undefined || options.resolveTrustedSession !== undefined,
+    hasTls: options.tls !== undefined,
+  });
   const application = createInventoryShoppingHttpServer(options);
   try {
     await new Promise<void>((resolve, reject) => {
@@ -569,7 +571,7 @@ export async function startInventoryShoppingServer(
 
   return {
     server: application.server,
-    baseUrl: `http://${host}:${address.port}`,
+    baseUrl: baseUrlFor(host, address.port, options.tls !== undefined),
     close: async () => {
       await new Promise<void>((resolve, reject) => {
         application.server.close(error => error === undefined ? resolve() : reject(error));
@@ -579,20 +581,13 @@ export async function startInventoryShoppingServer(
   };
 }
 
-const parsePort = (args: readonly string[]): number => {
-  const portIndex = args.indexOf('--port');
-  const value = portIndex >= 0 ? args[portIndex + 1] : undefined;
-  const port = value === undefined ? 4174 : Number(value);
-  if (!Number.isInteger(port) || port < 0 || port > 65535) {
-    throw new Error('Expected --port to be an integer from 0 to 65535.');
-  }
-  return port;
-};
-
 const main = async (): Promise<void> => {
-  const port = parsePort(process.argv.slice(2));
-  const started = await startInventoryShoppingServer({ port });
+  const options = parseLaunchOptions(process.argv.slice(2));
+  const started = await startInventoryShoppingServer(options);
   console.log(`Inventory and Shopping List is available at ${started.baseUrl}${INVENTORY_SHOPPING_PATH}`);
+  for (const url of phoneUrls(started.server)) {
+    console.log(`手機（同一個 Wi-Fi）：${url}${INVENTORY_SHOPPING_PATH}`);
+  }
   const shutdown = (): void => {
     void started.close().then(() => process.exit(0));
   };
@@ -601,5 +596,8 @@ const main = async (): Promise<void> => {
 };
 
 if (process.argv[1] !== undefined && import.meta.url === `file://${process.argv[1]}`) {
-  void main();
+  main().catch((error: unknown) => {
+    console.error(error instanceof FamilyLoginConfigError ? error.message : error);
+    process.exitCode = 1;
+  });
 }

@@ -11,6 +11,8 @@ dist/
 .env
 .env.*
 !.env.example
+*.pem
+*.key
 
 # Logs and local tool state
 *.log

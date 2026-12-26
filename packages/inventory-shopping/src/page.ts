@@ -23,11 +23,16 @@ export interface InventoryShoppingPageInput {
   readonly error?: string;
   /** Synchronizer token embedded in every POST form (F4 CSRF defence). */
   readonly csrfToken: string;
+  /** False for viewers: every control that changes data is left out. */
+  readonly canEdit: boolean;
+  /** The member to show in the header, with where the sign-out form posts. */
+  readonly signedIn?: { readonly displayName: string; readonly logoutPath: string };
 }
 
 interface PageContext {
   readonly filters: InventoryShoppingPageFilters;
   readonly csrfToken: string;
+  readonly canEdit: boolean;
 }
 
 const escapeHtml = (value: string): string => value
@@ -175,8 +180,8 @@ const renderInventoryItem = (
     <p class="item-meta">現有 <strong data-testid="inventory-on-hand">${formatQuantity(item.onHand)} ${escapeHtml(item.unit)}</strong>・低庫存門檻 ${formatQuantity(item.lowStockAt)}・補貨目標 ${formatQuantity(item.restockTo)}</p>
     ${storage === '' ? '' : `<p class="item-meta">${storage}</p>`}
     ${low ? '<p class="stock-note">已列入採購清單。</p>' : ''}
-    ${renderConsumeForms(item, context)}
-    ${renderInventoryEditor(item, context)}
+    ${context.canEdit ? renderConsumeForms(item, context) : ''}
+    ${context.canEdit ? renderInventoryEditor(item, context) : ''}
   </li>`;
 };
 
@@ -193,8 +198,8 @@ const renderShoppingItem = (
   editItemId: string | undefined,
   context: PageContext,
 ): string => {
-  const { filters, csrfToken } = context;
-  const isEditing = item.itemId === editItemId && item.source === 'manual' && item.status === 'needed';
+  const { filters, csrfToken, canEdit } = context;
+  const isEditing = canEdit && item.itemId === editItemId && item.source === 'manual' && item.status === 'needed';
   const origin = item.source === 'inventory'
     ? '低庫存自動加入'
     : item.inventoryItemId === undefined ? '手動新增' : '從庫存選取';
@@ -207,7 +212,7 @@ const renderShoppingItem = (
           ${button}
         </form>`;
   const removeForm = itemForm('remove', '<button class="button-danger" type="submit" data-testid="remove-shopping-item">移除</button>');
-  const actions = item.status === 'needed'
+  const actions = !canEdit ? '' : item.status === 'needed'
     ? item.source === 'inventory'
       ? itemForm('purchase', '<button type="submit" data-testid="purchase-and-restock">買到了，補滿庫存</button>')
       : `<a class="button button-secondary" href="${pageUrl(filters, { edit: item.itemId })}" data-testid="edit-shopping-item">編輯</a>
@@ -288,6 +293,14 @@ const renderSearch = (filters: InventoryShoppingPageFilters): string => `<form m
   ${hiddenFields(otherFilters(filters, ['q', 'status']))}
 </form>`;
 
+const renderSignedIn = (
+  { displayName, logoutPath }: NonNullable<InventoryShoppingPageInput['signedIn']>,
+  { csrfToken, canEdit }: PageContext,
+): string => `<form method="post" action="${escapeHtml(logoutPath)}" class="signed-in" data-testid="signed-in">${csrfField(csrfToken)}
+      <span>目前登入：<strong data-testid="signed-in-name">${escapeHtml(displayName)}</strong>${canEdit ? '' : '（只能查看）'}</span>
+      <button class="button-secondary" type="submit" data-testid="sign-out">登出</button>
+    </form>`;
+
 export function renderInventoryShoppingPage({
   workspace,
   filters,
@@ -295,8 +308,10 @@ export function renderInventoryShoppingPage({
   notice,
   error,
   csrfToken,
+  canEdit,
+  signedIn,
 }: InventoryShoppingPageInput): string {
-  const context: PageContext = { filters, csrfToken };
+  const context: PageContext = { filters, csrfToken, canEdit };
   const inventoryIsFiltered = filters.inventoryQuery.trim() !== '' || filters.location !== '';
   const alertByItemId = new Map(workspace.expiryAlerts.map(alert => [alert.item.itemId, alert]));
   const notification = error !== undefined
@@ -305,7 +320,7 @@ export function renderInventoryShoppingPage({
       ? ''
       : `<p class="notice" role="status" data-testid="operation-notice">${escapeHtml(noticeText(notice))}</p>`;
   const inventoryItems = workspace.inventory.length === 0
-    ? `<li class="empty-state" data-testid="inventory-empty">${inventoryIsFiltered ? '沒有符合條件的庫存品項。' : '還沒有庫存品項，先新增一個吧。'}</li>`
+    ? `<li class="empty-state" data-testid="inventory-empty">${inventoryIsFiltered ? '沒有符合條件的庫存品項。' : canEdit ? '還沒有庫存品項，先新增一個吧。' : '還沒有庫存品項。'}</li>`
     : workspace.inventory.map(item => renderInventoryItem(item, alertByItemId.get(item.itemId), context)).join('');
   const shoppingItems = workspace.shoppingList.length === 0
     ? `<li class="empty-state" data-testid="shopping-list-empty">${filters.query.length > 0 ? '沒有符合搜尋的採購項目。' : '這個分類目前沒有採購項目。'}</li>`
@@ -324,7 +339,7 @@ export function renderInventoryShoppingPage({
     .page{max-width:1120px;margin:0 auto;padding:36px 22px 64px}.eyebrow{color:var(--green);font-size:.76rem;letter-spacing:.14em;font-weight:750;text-transform:uppercase}.page-header{display:flex;align-items:flex-end;justify-content:space-between;gap:20px;margin-bottom:25px}.page-header h1{font-size:clamp(2rem,4vw,3rem);letter-spacing:-.045em;margin:7px 0}.page-header p{margin:0;color:var(--muted)}.summary-pill{background:var(--wash);color:var(--green-dark);border-radius:999px;padding:10px 15px;font-weight:700;white-space:nowrap}
     .notice{border-radius:10px;padding:13px 16px;background:#e5f4ec;color:#14563f;margin:0 0 18px}.notice-error{background:#fff0ed;color:#912f28}.section{background:var(--paper);border:1px solid var(--line);border-radius:16px;padding:22px;margin:18px 0;box-shadow:0 6px 22px #20362c08}.section-header{display:flex;justify-content:space-between;align-items:flex-start;gap:18px;margin-bottom:18px}.section-header h2{font-size:1.35rem;letter-spacing:-.025em;margin:0 0 5px}.section-header p{margin:0;color:var(--muted);line-height:1.5}.count{color:var(--muted);font-size:.9rem}.two-column{display:grid;grid-template-columns:minmax(0,1.15fr) minmax(280px,.85fr);gap:18px}.inventory-list,.shopping-list{list-style:none;padding:0;margin:0;display:grid;gap:10px}.inventory-card,.shopping-card{border:1px solid var(--line);border-radius:12px;padding:15px 16px;background:#fff}.item-heading{display:flex;align-items:center;gap:10px;flex-wrap:wrap}.item-heading h3{margin:0;font-size:1.04rem}.badge{font-size:.72rem;letter-spacing:.015em;font-weight:750;border-radius:999px;padding:5px 9px}.badge-warning{background:var(--amber-bg);color:var(--amber)}.badge-good{background:#e5f4ec;color:#14563f}.item-meta{font-size:.88rem;color:var(--muted);margin:7px 0 0;line-height:1.5}.stock-note{font-size:.84rem;color:var(--green);font-weight:650;margin:7px 0 0}.editor{margin-top:11px;font-size:.85rem}.editor summary{cursor:pointer;color:var(--green);font-weight:650}.compact-form,.create-form,.edit-form{display:grid;gap:11px;margin-top:12px}.create-form{grid-template-columns:repeat(5,minmax(90px,1fr));align-items:end}.manual-create-form{grid-template-columns:2fr 1fr 1fr auto}.compact-form{grid-template-columns:repeat(2,minmax(110px,1fr));max-width:560px}.edit-form{grid-template-columns:2fr 1fr 1fr;max-width:640px}.create-form button{grid-column:auto}
     label{font-size:.82rem;color:#45564f;font-weight:650;display:grid;gap:6px}input,select{width:100%;border:1px solid #c9d5cd;border-radius:8px;background:#fff;color:#21302d;min-height:42px;padding:9px 11px}input::placeholder{color:#9aa8a0}.search-form{background:var(--wash);border-radius:12px;padding:14px;margin-bottom:15px}.search-form>label{margin:0 0 8px}.search-controls{display:grid;grid-template-columns:minmax(150px,1fr) auto minmax(120px,.45fr) auto auto;align-items:center;gap:9px}.search-controls label{display:block;white-space:nowrap}.search-controls .button,.search-controls button{white-space:nowrap}.list-heading{font-weight:700;margin:22px 0 11px}.shopping-card{display:flex;align-items:center;justify-content:space-between;gap:18px}.shopping-card-main{min-width:0;flex:1}.shopping-card.is-purchased{background:#fafcf9}.actions{display:flex;align-items:center;justify-content:flex-end;flex-wrap:wrap;gap:8px}.actions form{margin:0}.actions button,.actions .button{min-height:38px;padding:8px 12px;font-size:.86rem}.empty-state{background:#f8faf8;border:1px dashed #cdd9d0;color:var(--muted);border-radius:11px;padding:18px;text-align:center}.manual-entry{border-bottom:1px solid var(--line);padding-bottom:20px;margin-bottom:20px}.manual-entry h3{font-size:1rem;margin:0 0 4px}.manual-entry p{font-size:.87rem;color:var(--muted);margin:0}.footer-note{color:var(--muted);font-size:.84rem;margin:12px 3px}
-    .inventory-create-form{grid-template-columns:repeat(2,minmax(0,1fr))}.inventory-create-form button{grid-column:1/-1}.location-filter{display:flex;flex-wrap:wrap;align-items:center;gap:8px;margin:0 0 18px;font-size:.9rem}.location-filter a{border:1px solid var(--line);border-radius:999px;background:#fff;color:var(--green-dark);padding:9px 15px;text-decoration:none;font-weight:650}.location-filter a[aria-current]{background:var(--green);border-color:var(--green);color:#fff}.expiry-list{list-style:none;padding:0;margin:0;display:grid;gap:8px}.expiry-item{display:flex;flex-wrap:wrap;align-items:center;gap:6px 10px;border:1px solid #f0d9b0;border-radius:11px;background:#fffaf0;padding:11px 14px}.expiry-item.is-expired{border-color:#f0c4bd;background:#fff6f4}.badge-danger{background:#ffe0db;color:var(--red)}.consume{display:flex;flex-wrap:wrap;align-items:flex-end;gap:10px;margin-top:12px}.consume-form{display:flex;align-items:flex-end;gap:8px;margin:0}.consume-form input[type=number]{width:120px}button:disabled{background:#c9d5cd;cursor:not-allowed}
+    .inventory-create-form{grid-template-columns:repeat(2,minmax(0,1fr))}.inventory-create-form button{grid-column:1/-1}.location-filter{display:flex;flex-wrap:wrap;align-items:center;gap:8px;margin:0 0 18px;font-size:.9rem}.location-filter a{border:1px solid var(--line);border-radius:999px;background:#fff;color:var(--green-dark);padding:9px 15px;text-decoration:none;font-weight:650}.location-filter a[aria-current]{background:var(--green);border-color:var(--green);color:#fff}.expiry-list{list-style:none;padding:0;margin:0;display:grid;gap:8px}.expiry-item{display:flex;flex-wrap:wrap;align-items:center;gap:6px 10px;border:1px solid #f0d9b0;border-radius:11px;background:#fffaf0;padding:11px 14px}.expiry-item.is-expired{border-color:#f0c4bd;background:#fff6f4}.badge-danger{background:#ffe0db;color:var(--red)}.consume{display:flex;flex-wrap:wrap;align-items:flex-end;gap:10px;margin-top:12px}.consume-form{display:flex;align-items:flex-end;gap:8px;margin:0}.consume-form input[type=number]{width:120px}.signed-in{display:flex;flex-wrap:wrap;align-items:center;justify-content:flex-end;gap:12px;margin:0 0 18px}button:disabled{background:#c9d5cd;cursor:not-allowed}
     .product-selection-form{grid-template-columns:minmax(220px,2fr) minmax(130px,.75fr) auto}
     @media(max-width:760px){.page{padding:24px 14px 40px}.page-header{align-items:flex-start;flex-direction:column}.two-column{grid-template-columns:1fr}.create-form{grid-template-columns:repeat(2,minmax(0,1fr))}.create-form button{grid-column:1/-1}.manual-create-form{grid-template-columns:1fr 1fr}.manual-create-form label:first-child{grid-column:1/-1}.search-controls{grid-template-columns:1fr 1fr}.search-controls input{grid-column:1/-1}.shopping-card{align-items:flex-start;flex-direction:column}.actions{justify-content:flex-start}.edit-form{grid-template-columns:1fr 1fr}.edit-form label:first-child{grid-column:1/-1}}
     @media(max-width:420px){.section{padding:17px}.create-form,.manual-create-form,.compact-form,.edit-form{grid-template-columns:1fr}.create-form button,.manual-create-form label:first-child,.edit-form label:first-child{grid-column:auto}.search-controls{grid-template-columns:1fr}.search-controls input{grid-column:auto}.summary-pill{white-space:normal}}
@@ -336,6 +351,7 @@ export function renderInventoryShoppingPage({
       <div><span class="eyebrow">Family Platform</span><h1>庫存與採購清單</h1><p>家裡有什麼、什麼快過期、該買什麼，都在這一頁。</p></div>
       <span class="summary-pill" data-testid="low-stock-summary">低庫存 ${workspace.lowStockCount} 項</span>
     </header>
+    ${signedIn === undefined ? '' : renderSignedIn(signedIn, context)}
     ${notification}
     ${renderLocationFilter(workspace.locations, filters)}
     ${renderExpirySection(workspace.expiryAlerts)}
@@ -343,16 +359,16 @@ export function renderInventoryShoppingPage({
       <div class="section-header"><div><h2 id="inventory-title">庫存</h2><p>數量降到低庫存門檻時，會自動加入採購清單。</p></div><span class="count">${inventoryIsFiltered ? '符合' : '共'} ${workspace.inventory.length} 項</span></div>
       ${renderInventorySearch(filters)}
       <datalist id="inventory-locations">${workspace.locations.map(location => `<option value="${escapeHtml(location)}"></option>`).join('')}</datalist>
-      <div class="two-column">
+      ${!canEdit ? `<ul class="inventory-list">${inventoryItems}</ul>` : `<div class="two-column">
         <div><ul class="inventory-list">${inventoryItems}</ul></div>
         <div><h3 class="list-heading" style="margin-top:0">新增庫存品項</h3>${renderInventoryForm(context)}<p class="footer-note">補貨目標要大於低庫存門檻。低庫存項目買到後，庫存會補到這個目標。</p></div>
-      </div>
+      </div>`}
     </section>
     <section class="section" aria-labelledby="shopping-title" data-testid="shopping-list-section">
-      <div class="section-header"><div><h2 id="shopping-title">採購清單</h2><p>可以搜尋、編輯、標記買到或移除。和庫存有關的項目買到後會更新庫存。</p></div><span class="count" data-testid="needed-count">待購買 ${workspace.neededCount} 項</span></div>
+      <div class="section-header"><div><h2 id="shopping-title">採購清單</h2><p>${canEdit ? '可以搜尋、編輯、標記買到或移除。和庫存有關的項目買到後會更新庫存。' : '可以搜尋和查看。你的帳號不能修改。'}</p></div><span class="count" data-testid="needed-count">待購買 ${workspace.neededCount} 項</span></div>
       ${renderSearch(filters)}
-      <div class="manual-entry" data-testid="product-selection-section"><h3>從庫存加入</h3><p>直接選庫存裡的品項，不用重新輸入。買到後，數量會加回庫存。</p>${renderProductSelectionForm(workspace.selectableProducts, context)}</div>
-      <div class="manual-entry"><h3>手動加入</h3><p>沒有列在庫存裡的東西，用這裡加入。</p>${renderManualItemForm(context)}</div>
+      ${!canEdit ? '' : `<div class="manual-entry" data-testid="product-selection-section"><h3>從庫存加入</h3><p>直接選庫存裡的品項，不用重新輸入。買到後，數量會加回庫存。</p>${renderProductSelectionForm(workspace.selectableProducts, context)}</div>
+      <div class="manual-entry"><h3>手動加入</h3><p>沒有列在庫存裡的東西，用這裡加入。</p>${renderManualItemForm(context)}</div>`}
       <p class="list-heading">共 ${workspace.shoppingList.length} 筆</p>
       <ul class="shopping-list">${shoppingItems}</ul>
     </section>

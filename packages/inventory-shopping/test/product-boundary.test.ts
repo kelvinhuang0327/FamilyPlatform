@@ -41,6 +41,31 @@ test('default server binds loopback and serves without authentication', async (t
   }
 });
 
+test('leaving loopback needs both a sign-in and TLS, and the refusal names what is missing', async () => {
+  const resolveTrustedSession = (): undefined => undefined;
+  const tls = { certFilePath: '/nonexistent/cert.pem', keyFilePath: '/nonexistent/key.pem' };
+  const members = /--members-file/;
+  const certificate = /--tls-cert/;
+  const cases: Array<[string, Parameters<typeof startInventoryShoppingServer>[0], RegExp[], RegExp[]]> = [
+    ['neither', {}, [members, certificate], []],
+    ['TLS only', { tls }, [members], [certificate]],
+    ['sign-in only', { resolveTrustedSession }, [certificate], [members]],
+  ];
+  // '' is how Node spells "every address".
+  for (const host of ['0.0.0.0', '::', '', '192.168.1.10', 'family-mac.local']) {
+    for (const [name, options, mentioned, absent] of cases) {
+      const repository = new SqliteInventoryShoppingRepository(':memory:');
+      await assert.rejects(startInventoryShoppingServer({ ...options, host, port: 0, repository }), (error: Error) => {
+        assert.match(error.message, /拒絕啟動/, `${host} ${name}`);
+        for (const pattern of mentioned) assert.match(error.message, pattern, `${host} ${name}`);
+        for (const pattern of absent) assert.doesNotMatch(error.message, pattern, `${host} ${name}`);
+        return true;
+      }, `${host} ${name}`);
+      repository.close();
+    }
+  }
+});
+
 test('F3: request-supplied household differing from the session is denied, nothing is written', async () => {
   const repository = new SqliteInventoryShoppingRepository(':memory:');
   const app = await startInventoryShoppingServer({

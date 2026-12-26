@@ -54,3 +54,6 @@ location and an expiry date; the top of the page lists what has expired or
 expires within 5 days, and one press takes used stock off. Manual shopping
 items can be created, searched, edited, purchased, and removed. The local demo
 stores data in an ignored SQLite file under `.runtime/inventory-shopping/`.
+
+To let family members sign in from their phones, see
+[the family login runbook](docs/runbooks/inventory-shopping-family-login.md).

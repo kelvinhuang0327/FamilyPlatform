@@ -2,7 +2,7 @@
 
 This note records what `packages/inventory-shopping` already guarantees, what
 is still demo-only, and what must change before it is treated as a formal
-product surface. It describes the code as of FP-I1 (2026-12-25); when a
+product surface. It describes the code as of FP-I2 (2026-12-26); when a
 boundary below changes, update this note and
 `packages/inventory-shopping/test/product-boundary.test.ts` in the same change.
 
@@ -51,15 +51,36 @@ and do not delete the other two.
 - The HTTP layer caps form bodies at 16 KiB, rejects cross-site form posts
   (`sec-fetch-site` / `origin` checks), requires a double-submit CSRF token
   (form field + `SameSite=Strict` cookie) on every POST (F4), and sends
-  `no-store`, `nosniff`, `no-referrer`, and a restrictive CSP on responses.
+  `no-store`, `nosniff`, `referrer-policy: same-origin`, and a restrictive
+  CSP on responses. (`no-referrer` would make browsers send `Origin: null`
+  with this page's own forms, which the origin check refuses.)
 - Trusted session (F3): the household and actor for each request come from
   a host-injected `resolveTrustedSession` (`src/trusted-session.ts`), never
   from client values. Sessions are exact-shape validated (subject,
   household, `viewer`/`editor` role, active, not revoked) and fail closed
   with 401. Asking for another household (query/form) or writing as a
-  viewer is denied with 403; write outcomes and denials go to the host
-  `auditLog` sink. Covered by `test/trusted-session-backup-export.test.ts`
+  viewer is denied with 403; write outcomes and denials (including CSRF and
+  cross-site ones) go to the host `auditLog` sink. A viewer's page leaves out
+  every control that changes data. Covered by `test/trusted-session-backup-export.test.ts`
   (cross-household read/write, viewer, malformed sessions, audit trail).
+- Family sign-in (FP-I2): `--members-file` turns on accounts from a private
+  members file (exactly `0600`, owned by the current user, no symlink; scrypt
+  hashes only). Sessions live in memory for 12 hours behind an `HttpOnly`,
+  `SameSite=Strict` cookie (plus `Secure` under TLS), each with its own CSRF
+  token. The members file is re-read on every request, so disabling a member or
+  resetting a password ends their sessions on the next request, and nobody
+  gets in while the file is unreadable or its permissions are loosened. Five failures in 15 minutes lock an account for 15
+  minutes and 20 lock a device address; unknown, disabled, and
+  wrong-password sign-ins get the same answer. Sign-ins, writes, and denials
+  are appended to a `0600` JSON-lines file that never holds passwords,
+  cookies, or text typed into the account box. The password hashing, token,
+  and attempt-limit code is shared with the Mission parent sign-in
+  (`packages/domain/src/local-auth.ts`). Setup, in Traditional Chinese:
+  [inventory-shopping-family-login.md](inventory-shopping-family-login.md).
+  Covered by `test/family-login.test.ts`.
+- Leaving loopback (FP-I2): the server refuses to bind anything but loopback
+  unless it has both a sign-in (`--members-file`, or an injected resolver)
+  and TLS (`--tls-cert`, `--tls-key`), and says which one is missing.
 - Encrypted backups (F8, ADR 0021): `backup-encrypted` writes dual-wrapped
   `.fpenc` envelopes (random per-backup DEK, AES-256-GCM payload, DEK wrapped
   by a macOS Keychain key and by a scrypt-derived FamilyPlatform passphrase
@@ -85,19 +106,20 @@ and do not delete the other two.
   (schema upgrades, using stock up, expiry, location filter, older backups),
   plus the boundary pins in `test/product-boundary.test.ts`.
 
-## Still demo-only (do not expose beyond the local machine)
+## Limits to know about
 
-- **No credential verification of its own.** The surface trusts the host's
-  session resolver; it does not check passwords/cookies itself. With no
-  resolver injected it falls back to a loopback demo session (subject
-  `local-operator`, editor of `local-household` or the configured
-  `householdId`), so anyone who can reach the port can read and write —
-  exactly the old fixed-household behaviour. The server binds
-  `127.0.0.1:4174` by default; the `host` option exists for
-  embedding/tests, not for LAN or internet exposure. A host exposing the
-  surface beyond loopback must inject a real resolver (and TLS, below).
-  The audit sink is host-provided; with none configured, records are
-  dropped.
+- **No sign-in without a members file.** With neither `--members-file` nor an
+  injected resolver, the surface falls back to a loopback demo session
+  (subject `local-operator`, editor of `local-household` or the configured
+  `householdId`), so anyone using this computer can read and write. The
+  server binds `127.0.0.1:4174` by default and cannot leave loopback in this
+  mode. With no audit sink configured, records are dropped.
+- **Home network only.** The family sign-in is meant for phones on the same
+  Wi-Fi, not for the internet: there is no second factor, no password
+  recovery page, no proxy support, and sessions end when the server stops.
+  Do not forward the port on the router. The audit file is never trimmed.
+  The Family Home shell embeds this page without the family sign-in and
+  stays on loopback.
 - **Local file durability, with an on-demand backup command.** Data lives
   in a git-ignored `.runtime/` SQLite file with JSON payloads.
   `npm run backup:inventory-shopping` takes a consistent online snapshot
@@ -134,9 +156,9 @@ and do not delete the other two.
   no rotation, retention, disposal, or startup check. The synthetic
   rehearsal sequence for those primitives is
   [inventory-shopping-key-rotation-drill.md](inventory-shopping-key-rotation-drill.md).
-- **Minimal configuration.** The standalone CLI accepts only `--port`; the
-  database path and household are fixed defaults unless a host program
-  embeds the surface with options.
+- **Minimal configuration.** The standalone CLI takes the port, host, members
+  file, TLS files, and audit file; the database path is a fixed default
+  unless a host program embeds the surface with options.
 - **Incomplete lifecycle.** Inventory items cannot be deleted, purchases
   cannot be undone, an item has one expiry date (restocking keeps the old
   one until someone edits it), purchased items accumulate without
@@ -149,11 +171,11 @@ Before calling this a formal product, in dependency order:
 1. ~~Decide the canonical surface...~~ Defaults to `/inventory-shopping`
    (FP-I1); remaining: a separately approved run that moves the real data
    ([canonical-inventory-migration.md](canonical-inventory-migration.md)).
-2. ~~Add a trusted session...~~ Done in F3 (above); remaining: a real
-   credential-checking resolver in the hosting app and a persisted audit
-   sink.
-3. Put the surface behind TLS before binding anything other than loopback
-   (CSRF token defence landed in F4).
+2. ~~Add a trusted session...~~ Done in F3; the credential check and the
+   persisted audit file landed in FP-I2 (above).
+3. ~~Put the surface behind TLS before binding anything other than
+   loopback~~ Enforced at start-up in FP-I2; the certificate is prepared by
+   the operator. Remaining: a check with a real phone.
 4. Schedule the encrypted backup command (persisted last-run state,
    interval and retry policy), choose the off-site mirror location
    (encryption landed in F8/ADR 0021), and set
