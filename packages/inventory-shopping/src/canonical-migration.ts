@@ -69,8 +69,9 @@ export interface CanonicalMigrationPolicy {
   readonly deriveRestockTo?: (record: HouseholdInventorySourceRecord) => number;
   /**
    * Field names the caller accepts losing: 'unit'/'restockTo'/'status'/
-   * 'purchasedAt' towards household surfaces. Nothing is lost towards
-   * inventory-shopping. Unacknowledged lossy fields block the plan.
+   * 'purchasedAt'/'deletedAt' towards household surfaces ('deletedAt' leaves
+   * deleted items behind). Nothing is lost towards inventory-shopping.
+   * Unacknowledged lossy fields block the plan.
    */
   readonly acknowledgedLossyFields?: readonly string[];
 }
@@ -292,6 +293,7 @@ export function planCanonicalMigration(input: CanonicalMigrationInput): Canonica
     ]);
   } else {
     const inventoryIdBySourceId = new Map<string, string>();
+    const deletedSourceIds = new Set<string>();
 
     for (const record of input.inventoryShoppingInventory ?? []) {
       const surface = 'inventory-shopping';
@@ -302,6 +304,11 @@ export function planCanonicalMigration(input: CanonicalMigrationInput): Canonica
         || !hasValidStorageDetails(record)) {
         issue('invalid_record', true, surface, record.itemId,
           'Record is outside the target household or has an empty name / invalid quantity, location, or expiry date.');
+        continue;
+      }
+      if (record.deletedAt !== undefined) {
+        lossy(surface, record.itemId, 'deletedAt');
+        deletedSourceIds.add(record.itemId);
         continue;
       }
       lossy(surface, record.itemId, 'unit');
@@ -335,12 +342,12 @@ export function planCanonicalMigration(input: CanonicalMigrationInput): Canonica
       let sourceInventoryItemId: string | null = null;
       if (record.inventoryItemId !== undefined) {
         const linked = inventoryIdBySourceId.get(record.inventoryItemId);
-        if (linked === undefined) {
+        if (linked === undefined && !deletedSourceIds.has(record.inventoryItemId)) {
           issue('unknown_linked_inventory', true, surface, record.itemId,
             `Linked inventory record "${record.inventoryItemId}" is not part of this plan.`);
           continue;
         }
-        sourceInventoryItemId = linked;
+        sourceInventoryItemId = linked ?? null;
       }
       householdShoppingItems.push({
         id: canonicalMigrationTargetId(surface, input.householdId, record.itemId),
@@ -447,7 +454,9 @@ export function createRepositoryCanonicalMigrationSink(
   };
   return {
     getInventoryItem: (householdId, itemId) =>
-      repository.transaction(tx => tx.findInventoryItem(householdId, itemId)),
+      // A deleted item still holds its id: report it as a conflict instead of bringing it back.
+      repository.transaction(tx => tx.findInventoryItem(householdId, itemId)
+        ?? tx.findDeletedInventoryItem(householdId, itemId)),
     putInventoryItem: item => repository.transaction(tx => tx.saveInventoryItem(item)),
     getShoppingItem: (householdId, itemId) =>
       repository.transaction(tx => tx.findShoppingItem(householdId, itemId)),
