@@ -407,6 +407,7 @@ const planLegacyImport = (
       note(record, 'add', description, [
         ...notes,
         ...(link.inventoryItemId === undefined ? [] : ['買到後會加回庫存']),
+        ...(productIsRequested ? ['這個品項已經有一筆待買，這筆買到後不會加回庫存'] : []),
         ...(location !== undefined && linked === undefined ? ['原本連到的庫存品項沒有搬，買到後不會加回庫存'] : []),
       ]);
     };

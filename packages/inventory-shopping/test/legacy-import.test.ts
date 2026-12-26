@@ -562,7 +562,8 @@ test('requests moved later still find a product moved earlier, and one product k
   assert.equal(previewLegacyImport(later).counts.undecided, 1);
   // An automatic request follows the stock, so nothing can be added to it.
   assert.match(lines(previewLegacyImport({ ...later, sameName: 'merge' }), 'skip')[0]!, /由庫存自動計算/);
-  previewThenApply({ ...world, options: { ...later, sameName: 'both' } });
+  const { preview } = previewThenApply({ ...world, options: { ...later, sameName: 'both' } });
+  assert.match(lines(preview, 'add')[0]!, /已經有一筆待買，這筆買到後不會加回庫存/);
   assert.deepEqual(open().map(item => [item.source, item.quantity, item.inventoryItemId === undefined]), [
     ['inventory', 2, false], ['manual', 7, true],
   ]);
