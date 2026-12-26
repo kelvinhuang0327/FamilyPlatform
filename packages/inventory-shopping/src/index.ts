@@ -5,3 +5,5 @@ export * from './backup.js';
 export * from './canonical-migration.js';
 export * from './trusted-session.js';
 export * from './encrypted-backup.js';
+export * from './family-login.js';
+export * from './family-members.js';

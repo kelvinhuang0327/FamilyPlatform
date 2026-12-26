@@ -1,15 +1,21 @@
-import { createHash, randomBytes, timingSafeEqual } from 'node:crypto';
+import { randomBytes } from 'node:crypto';
+import {
+  AnonymousCsrfTokens,
+  LoginAttemptLimiter,
+  isOpaqueToken,
+  isPlainRecord as isPlainObject,
+  newOpaqueToken as newToken,
+  opaqueTokenHash as tokenHash,
+  opaqueTokenMatches as constantTimeHashMatches,
+} from '@family-platform/domain/local-auth';
+
+export { ANONYMOUS_CSRF_TTL_MS } from '@family-platform/domain/local-auth';
 
 export const PARENT_SESSION_COOKIE_NAME = 'mission_parent_session';
 export const MISSION_CSRF_COOKIE_NAME = 'mission_csrf';
-export const ANONYMOUS_CSRF_TTL_MS = 5 * 60 * 1000;
 
 const DEFAULT_SESSION_TTL_MS = 30 * 60 * 1000;
-const LOGIN_WINDOW_MS = 15 * 60 * 1000;
-const LOGIN_FAILURE_LIMIT = 5;
-const MAX_CSRF_TOKENS = 2048;
 const MAX_SESSIONS = 4096;
-const MAX_LOGIN_BUCKETS = 2048;
 
 export interface VerifiedParentIdentity {
   readonly parentId: string;
@@ -38,18 +44,6 @@ interface SessionRecord extends ParentContext {
   readonly csrfHash: string;
 }
 
-interface LoginBucket {
-  failures: number;
-  windowStartedAt: number;
-  blockedUntil: number;
-}
-
-const isPlainObject = (value: unknown): value is Record<string, unknown> => {
-  if (value === null || typeof value !== 'object' || Array.isArray(value)) return false;
-  const prototype = Object.getPrototypeOf(value);
-  return prototype === Object.prototype || prototype === null;
-};
-
 const verifiedIdentity = (value: unknown): VerifiedParentIdentity | null => {
   if (!isPlainObject(value)) return null;
   const keys = Reflect.ownKeys(value);
@@ -59,26 +53,13 @@ const verifiedIdentity = (value: unknown): VerifiedParentIdentity | null => {
   return { parentId: value.parentId, householdId: value.householdId };
 };
 
-const tokenHash = (value: string): string => createHash('sha256').update(value, 'utf8').digest('hex');
-
-const isOpaqueToken = (value: string | undefined): value is string =>
-  value !== undefined && /^[A-Za-z0-9_-]{43}$/.test(value);
-
-const constantTimeHashMatches = (expectedHash: string, value: string | undefined): boolean => {
-  if (!isOpaqueToken(value)) return false;
-  const actualHash = tokenHash(value);
-  return timingSafeEqual(Buffer.from(expectedHash, 'hex'), Buffer.from(actualHash, 'hex'));
-};
-
-const newToken = (): string => randomBytes(32).toString('base64url');
-
 export class ParentAuthService {
   readonly #verifyCredentials: CreateParentAuthOptions['verifyCredentials'];
   readonly #sessionTtlMs: number;
   readonly #now: () => number;
   readonly #sessions = new Map<string, SessionRecord>();
-  readonly #anonymousCsrf = new Map<string, number>();
-  readonly #loginBuckets = new Map<string, LoginBucket>();
+  readonly #anonymousCsrf = new AnonymousCsrfTokens();
+  readonly #loginAttempts = new LoginAttemptLimiter();
 
   constructor(options: CreateParentAuthOptions = {}) {
     if (options.verifyCredentials !== undefined && typeof options.verifyCredentials !== 'function') {
@@ -100,27 +81,11 @@ export class ParentAuthService {
   issueAnonymousCsrfToken(): string {
     const now = this.#now();
     this.#prune(now);
-    while (this.#anonymousCsrf.size >= MAX_CSRF_TOKENS) {
-      const oldest = this.#anonymousCsrf.keys().next().value as string | undefined;
-      if (oldest === undefined) break;
-      this.#anonymousCsrf.delete(oldest);
-    }
-    const token = newToken();
-    this.#anonymousCsrf.set(tokenHash(token), now + ANONYMOUS_CSRF_TTL_MS);
-    return token;
+    return this.#anonymousCsrf.issue(now);
   }
 
   verifyAnonymousCsrf(cookieToken: string | undefined, proof: string | undefined, consume = false): boolean {
-    if (!isOpaqueToken(cookieToken) || !isOpaqueToken(proof)
-      || !constantTimeHashMatches(tokenHash(cookieToken), proof)) return false;
-    const hash = tokenHash(cookieToken);
-    const expiresAt = this.#anonymousCsrf.get(hash);
-    if (expiresAt === undefined || expiresAt <= this.#now()) {
-      this.#anonymousCsrf.delete(hash);
-      return false;
-    }
-    if (consume) this.#anonymousCsrf.delete(hash);
-    return true;
+    return this.#anonymousCsrf.verify(cookieToken, proof, this.#now(), consume);
   }
 
   getSession(sessionToken: string | undefined): ParentContext | null {
@@ -171,8 +136,8 @@ export class ParentAuthService {
     if (this.#verifyCredentials === undefined) return { ok: false, reason: 'unavailable' };
     const now = this.#now();
     this.#prune(now);
-    const bucket = this.#loginBucket(remoteAddress, now);
-    if (bucket.blockedUntil > now) return { ok: false, reason: 'rate-limited' };
+    const attempt = this.#loginAttempts.open(remoteAddress, now);
+    if (attempt.blocked) return { ok: false, reason: 'rate-limited' };
 
     let identity: VerifiedParentIdentity | null = null;
     try {
@@ -181,15 +146,10 @@ export class ParentAuthService {
       identity = null;
     }
     if (identity === null) {
-      bucket.failures += 1;
-      if (bucket.failures >= LOGIN_FAILURE_LIMIT) {
-        bucket.blockedUntil = now + LOGIN_WINDOW_MS;
-        return { ok: false, reason: 'rate-limited' };
-      }
-      return { ok: false, reason: 'invalid' };
+      return { ok: false, reason: attempt.fail() ? 'rate-limited' : 'invalid' };
     }
 
-    this.#loginBuckets.delete(remoteAddress);
+    this.#loginAttempts.clear(remoteAddress);
     this.revokeSession(priorSessionToken);
     if (this.#sessions.size >= MAX_SESSIONS) return { ok: false, reason: 'unavailable' };
 
@@ -211,31 +171,11 @@ export class ParentAuthService {
     this.#sessions.delete(tokenHash(sessionToken));
   }
 
-  #loginBucket(remoteAddress: string, now: number): LoginBucket {
-    let bucket = this.#loginBuckets.get(remoteAddress);
-    if (bucket !== undefined && bucket.blockedUntil > now) return bucket;
-    if (bucket === undefined || now - bucket.windowStartedAt >= LOGIN_WINDOW_MS) {
-      if (this.#loginBuckets.size >= MAX_LOGIN_BUCKETS) {
-        const oldest = this.#loginBuckets.keys().next().value as string | undefined;
-        if (oldest !== undefined) this.#loginBuckets.delete(oldest);
-      }
-      bucket = { failures: 0, windowStartedAt: now, blockedUntil: 0 };
-      this.#loginBuckets.set(remoteAddress, bucket);
-    }
-    return bucket;
-  }
-
   #prune(now: number): void {
-    for (const [hash, expiresAt] of this.#anonymousCsrf) {
-      if (expiresAt <= now) this.#anonymousCsrf.delete(hash);
-    }
+    this.#anonymousCsrf.prune(now);
+    this.#loginAttempts.prune(now);
     for (const [hash, record] of this.#sessions) {
       if (Date.parse(record.expiresAt) <= now) this.#sessions.delete(hash);
-    }
-    for (const [address, bucket] of this.#loginBuckets) {
-      if (now - bucket.windowStartedAt >= LOGIN_WINDOW_MS && bucket.blockedUntil <= now) {
-        this.#loginBuckets.delete(address);
-      }
     }
   }
 }
