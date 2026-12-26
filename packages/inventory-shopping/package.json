@@ -13,6 +13,7 @@
   "scripts": {
     "demo": "tsx src/http-server.ts",
     "members": "tsx src/members-cli.ts",
+    "import-legacy": "tsx src/legacy-import-cli.ts",
     "backup": "tsx src/backup-cli.ts backup",
     "restore": "tsx src/backup-cli.ts restore",
     "export": "tsx src/backup-cli.ts export",

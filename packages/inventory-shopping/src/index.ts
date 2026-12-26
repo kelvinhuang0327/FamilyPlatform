@@ -1,8 +1,11 @@
 export * from './http-server.js';
 export * from './repository.js';
 export * from './service.js';
+export * from './undo.js';
 export * from './backup.js';
 export * from './canonical-migration.js';
+export * from './legacy-import.js';
+export { LegacyImportError } from './legacy-import-sources.js';
 export * from './trusted-session.js';
 export * from './encrypted-backup.js';
 export * from './family-login.js';
