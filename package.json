@@ -15,6 +15,7 @@
     "demo:inventory-shopping:family-home": "PORT=4174 npm run demo:accounting-outcomes --workspace @family-platform/migration",
     "serve:inventory-shopping": "npm run demo --workspace @family-platform/inventory-shopping --",
     "members:inventory-shopping": "npm run members --workspace @family-platform/inventory-shopping --",
+    "import:legacy-inventory": "npm run import-legacy --workspace @family-platform/inventory-shopping --",
     "backup:inventory-shopping": "npm run backup --workspace @family-platform/inventory-shopping --",
     "migration:readiness": "npm run migration:readiness --workspace @family-platform/migration --",
     "migration:rehearse": "npm run migration:rehearse --workspace @family-platform/migration --",

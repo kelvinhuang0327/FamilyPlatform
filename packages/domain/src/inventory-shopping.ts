@@ -12,6 +12,8 @@ export interface PantryInventoryItem {
   readonly location?: string;
   /** Calendar date (YYYY-MM-DD) the item expires on. */
   readonly expiresOn?: string;
+  /** Set while the item is deleted; it is then left out of every normal read. */
+  readonly deletedAt?: number;
 }
 
 /** An in-stock item that has expired or expires within the due-soon window. */
@@ -40,6 +42,19 @@ export interface ShoppingListItem {
   readonly purchasedAt?: number;
 }
 
+/** Purchases are shown one page at a time: the recent ones, or everything before them. */
+export type PurchasedPeriod = 'recent' | 'older';
+
+export interface PurchasedPage {
+  readonly period: PurchasedPeriod;
+  /** 1-based, and never past the last page. */
+  readonly page: number;
+  readonly pageCount: number;
+  /** Purchases matching the search, in each period. */
+  readonly recentCount: number;
+  readonly olderCount: number;
+}
+
 export interface InventoryShoppingWorkspace {
   readonly inventory: readonly PantryInventoryItem[];
   readonly selectableProducts: readonly PantryInventoryItem[];
@@ -47,7 +62,11 @@ export interface InventoryShoppingWorkspace {
   readonly expiryAlerts: readonly PantryExpiryAlert[];
   /** Every location in use in the household, regardless of filters. */
   readonly locations: readonly string[];
+  /** Open requests, then the current page of purchases, newest first. */
   readonly shoppingList: readonly ShoppingListItem[];
+  readonly purchased: PurchasedPage;
+  /** Deleted items that can still be brought back, most recently deleted first. */
+  readonly recentlyDeleted: readonly PantryInventoryItem[];
   readonly lowStockCount: number;
   readonly neededCount: number;
 }

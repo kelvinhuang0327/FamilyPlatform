@@ -142,19 +142,27 @@ const pageFilters = (url: URL): InventoryShoppingPageFilters => ({
   inventoryQuery: url.searchParams.get('inventory_q') ?? '',
   status: validStatus(url.searchParams.get('status')),
   location: url.searchParams.get('location')?.trim() ?? '',
+  purchasedPeriod: url.searchParams.get('purchased') === 'older' ? 'older' : 'recent',
+  purchasedPage: Number(url.searchParams.get('purchased_page') ?? 1),
 });
 
 const errorPage = (message: string, withReturnLink = false): string =>
   `<!doctype html><html lang="zh-Hant"><meta charset="utf-8"><title>發生錯誤</title><p>${message}</p>${
     withReturnLink ? '<a href="/inventory-shopping">回到庫存與採購</a>' : ''}</html>`;
 
-const redirectWithFilterContext = (response: http.ServerResponse, url: URL, notice: string): void => {
+const redirectWithFilterContext = (
+  response: http.ServerResponse,
+  url: URL,
+  notice: string,
+  undoId?: string,
+): void => {
   const parameters = new URLSearchParams();
-  for (const key of ['q', 'status', 'inventory_q', 'location'] as const) {
+  for (const key of ['q', 'status', 'inventory_q', 'location', 'purchased', 'purchased_page'] as const) {
     const value = url.searchParams.get(key);
     if (value !== null) parameters.set(key, value);
   }
   parameters.set('notice', notice);
+  if (undoId !== undefined) parameters.set('undo', undoId);
   redirect(response, `${INVENTORY_SHOPPING_PATH}?${parameters.toString()}`);
 };
 
@@ -284,14 +292,19 @@ export function createInventoryShoppingUserSurface(
     const filters = pageFilters(url);
     const editItemId = url.searchParams.get('edit') ?? undefined;
     const notice = url.searchParams.get('notice') ?? undefined;
+    const undoId = url.searchParams.get('undo');
+    const canEdit = session.role === 'editor';
     writeHtml(response, statusCode, renderInventoryShoppingPage({
       csrfToken,
       workspace: service.getWorkspace({ householdId: session.householdId, ...filters }),
       filters,
-      canEdit: session.role === 'editor',
+      canEdit,
       ...(displayName === undefined ? {} : { signedIn: { displayName, logoutPath: FAMILY_LOGOUT_PATH } }),
       ...(editItemId === undefined ? {} : { editItemId }),
       ...(error !== undefined ? { error } : notice === undefined ? {} : { notice }),
+      ...(canEdit && undoId !== null && service.canUndo({ householdId: session.householdId, undoId })
+        ? { undoId }
+        : {}),
     }), { 'set-cookie': csrfCookieHeader(csrfToken, isTlsRequest(request)) });
   };
 
@@ -299,8 +312,13 @@ export function createInventoryShoppingUserSurface(
     if (pathname === `${INVENTORY_SHOPPING_PATH}/inventory`) return 'inventory.create';
     if (pathname === `${INVENTORY_SHOPPING_PATH}/items`) return 'shopping.create';
     if (pathname === `${INVENTORY_SHOPPING_PATH}/items/from-inventory`) return 'shopping.select';
-    if (/^\/inventory-shopping\/inventory\/[^/]+$/.test(pathname)) return 'inventory.update';
-    if (/^\/inventory-shopping\/inventory\/[^/]+\/consume$/.test(pathname)) return 'inventory.consume';
+    if (/^\/inventory-shopping\/undo\/[^/]+$/.test(pathname)) return 'workspace.undo';
+    const inventory = pathname.match(/^\/inventory-shopping\/inventory\/[^/]+(?:\/(consume|delete|restore))?$/);
+    if (inventory !== null) {
+      return inventory[1] === 'consume' ? 'inventory.consume'
+        : inventory[1] === 'delete' ? 'inventory.delete'
+          : inventory[1] === 'restore' ? 'inventory.restore' : 'inventory.update';
+    }
     const item = pathname.match(/^\/inventory-shopping\/items\/[^/]+(?:\/(purchase|remove))?$/);
     if (item !== null) {
       return item[1] === 'purchase' ? 'shopping.purchase'
@@ -372,9 +390,31 @@ export function createInventoryShoppingUserSurface(
       return;
     }
 
-    const inventoryMatch = pathname.match(/^\/inventory-shopping\/inventory\/([^/]+)(\/consume)?$/);
+    const undoMatch = pathname.match(/^\/inventory-shopping\/undo\/([^/]+)$/);
+    if (undoMatch?.[1] !== undefined) {
+      const { kind, itemId } = service.undo({ householdId, undoId: decodeURIComponent(undoMatch[1]) });
+      audit(session, auditAction, 'allowed', { itemId });
+      redirectWithFilterContext(response, url, kind === 'purchase' ? 'purchase-undone' : 'consume-undone');
+      return;
+    }
+
+    const inventoryMatch = pathname.match(/^\/inventory-shopping\/inventory\/([^/]+)(?:\/(consume|delete|restore))?$/);
     if (inventoryMatch?.[1] !== undefined) {
       const itemId = decodeURIComponent(inventoryMatch[1]);
+      if (inventoryMatch[2] === 'delete' || inventoryMatch[2] === 'restore') {
+        if (inventoryMatch[2] === 'delete') {
+          service.deleteInventoryItem({
+            householdId,
+            itemId,
+            removeOpenRequest: form.get('removeOpenRequest') === 'yes',
+          });
+        } else {
+          service.restoreInventoryItem({ householdId, itemId });
+        }
+        audit(session, auditAction, 'allowed', { itemId });
+        redirectWithFilterContext(response, url, `inventory-${inventoryMatch[2]}d`);
+        return;
+      }
       if (inventoryMatch[2] === undefined) {
         service.updateInventoryItem({ householdId, itemId, ...inventoryFields(form) });
         audit(session, auditAction, 'allowed', { itemId });
@@ -389,7 +429,7 @@ export function createInventoryShoppingUserSurface(
       audit(session, auditAction, 'allowed', { itemId });
       redirectWithFilterContext(response, url, consumed.onHand <= consumed.lowStockAt
         ? 'inventory-consumed-low'
-        : 'inventory-consumed');
+        : 'inventory-consumed', consumed.undoId);
       return;
     }
 
@@ -398,8 +438,10 @@ export function createInventoryShoppingUserSurface(
       const itemId = decodeURIComponent(itemMatch[1]);
       const action = itemMatch[2];
       let notice: string;
+      let undoId: string | undefined;
       if (action === 'purchase') {
         const purchased = service.purchaseShoppingItem({ householdId, itemId });
+        undoId = purchased.undoId;
         notice = purchased.source === 'inventory'
           ? 'item-restocked'
           : purchased.inventoryItemId === undefined ? 'item-purchased' : 'product-purchased';
@@ -417,7 +459,7 @@ export function createInventoryShoppingUserSurface(
         notice = 'item-updated';
       }
       audit(session, auditAction, 'allowed', { itemId });
-      redirectWithFilterContext(response, url, notice);
+      redirectWithFilterContext(response, url, notice, undoId);
       return;
     }
 

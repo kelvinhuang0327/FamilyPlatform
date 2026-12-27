@@ -42,12 +42,13 @@ const riceRequest = {
 const OPEN_REQUEST_INDEX = {
   1: "CREATE UNIQUE INDEX shopping_list_one_open_inventory_item ON shopping_list_items (household_id, inventory_item_id) WHERE source = 'inventory' AND status = 'needed';",
   2: "CREATE UNIQUE INDEX shopping_list_one_open_linked_product ON shopping_list_items (household_id, inventory_item_id) WHERE inventory_item_id IS NOT NULL AND status = 'needed';",
+  3: "CREATE UNIQUE INDEX shopping_list_one_open_linked_product ON shopping_list_items (household_id, inventory_item_id) WHERE inventory_item_id IS NOT NULL AND status = 'needed';",
 } as const;
 
-/** A store exactly as schema v1 or v2 builds left it on disk. */
+/** A store exactly as schema v1, v2 or v3 builds left it on disk. */
 const writeLegacyStore = (
   path: string,
-  version: 1 | 2,
+  version: 1 | 2 | 3,
   requests: readonly { readonly itemId: string; readonly source: string }[] = [riceRequest],
 ): void => {
   const database = new DatabaseSync(path);
@@ -89,12 +90,12 @@ const inspectStore = (path: string) => {
 
 // --- Schema ---
 
-test('schema v1, v2 and v3 stores open at v3 with their records untouched; unknown versions are refused', (t) => {
+test('schema v1 to v4 stores open at v4 with their records untouched; unknown versions are refused', (t) => {
   const directory = workspaceDirectory(t);
-  assert.equal(SCHEMA_VERSION, 3);
-  for (const version of [1, 2, 3] as const) {
+  assert.equal(SCHEMA_VERSION, 4);
+  for (const version of [1, 2, 3, 4] as const) {
     const path = join(directory, `v${version}.sqlite`);
-    if (version === 3) {
+    if (version === 4) {
       const repository = new SqliteInventoryShoppingRepository(path);
       repository.transaction(tx => {
         tx.saveInventoryItem(rice);
@@ -107,7 +108,7 @@ test('schema v1, v2 and v3 stores open at v3 with their records untouched; unkno
 
     const repository = new SqliteInventoryShoppingRepository(path);
     assert.deepEqual(inspectStore(path), {
-      version: 3,
+      version: 4,
       inventory: [JSON.stringify(rice)],
       shopping: [JSON.stringify(riceRequest)],
       indexes: ['shopping_list_one_open_linked_product'],
@@ -124,7 +125,7 @@ test('schema v1, v2 and v3 stores open at v3 with their records untouched; unkno
     assert.deepEqual([stored?.location, stored?.expiresOn], ['儲藏室', '2027-01-31'], `v${version}`);
   }
 
-  for (const version of [-1, 4, 99]) {
+  for (const version of [-1, 5, 99]) {
     const path = join(directory, `unknown${version}.sqlite`);
     writeLegacyStore(path, 2);
     const database = new DatabaseSync(path);
@@ -159,7 +160,7 @@ test('a schema upgrade that fails part-way leaves the old store exactly as it wa
   other.close();
   assert.ok(readFileSync(locked).equals(lockedBytes));
   new SqliteInventoryShoppingRepository(locked).close();
-  assert.equal(inspectStore(locked).version, 3);
+  assert.equal(inspectStore(locked).version, 4);
 });
 
 // --- Using stock up ---
@@ -474,13 +475,13 @@ test('viewers and other households cannot use up stock', async () => {
 /** Written by the export v1 / schema v2 build; do not regenerate. */
 const EXPORT_V1 = '{"schema":"inventory-shopping-export","version":1,"exportedAt":"2026-12-16T12:00:00.000Z","inventory":[{"householdId":"home-a","itemId":"rice","name":"Rice","unit":"bags","onHand":0,"lowStockAt":1,"restockTo":3,"createdAt":1000,"updatedAt":2000}],"shopping":[{"householdId":"home-a","itemId":"rice-request","name":"Rice","unit":"bags","quantity":3,"source":"inventory","inventoryItemId":"rice","status":"needed","createdAt":2000,"updatedAt":2000}],"checksum":"a754e11565cf89fb53a212c4608cfb8ed4b232828844f105f0c6b4c125c289c9"}';
 
-test('backups taken before this version still restore: v1 exports, v1/v2 snapshots, encrypted v2 snapshots', (t) => {
+test('backups taken before this version still restore: v1 exports, v1 to v3 snapshots, encrypted v2 snapshots', (t) => {
   const directory = workspaceDirectory(t);
   const expected = { inventory: [JSON.stringify(rice)], shopping: [JSON.stringify(riceRequest)] };
   const recordsOf = (path: string) => {
     new SqliteInventoryShoppingRepository(path).close();
     const { version, inventory, shopping } = inspectStore(path);
-    assert.equal(version, 3);
+    assert.equal(version, 4);
     return { inventory, shopping };
   };
 
@@ -488,7 +489,7 @@ test('backups taken before this version still restore: v1 exports, v1/v2 snapsho
   restoreInventoryShoppingExport(JSON.parse(EXPORT_V1), fromExport);
   assert.deepEqual(recordsOf(fromExport), expected);
 
-  for (const version of [1, 2] as const) {
+  for (const version of [1, 2, 3] as const) {
     const live = join(directory, `live-v${version}.sqlite`);
     writeLegacyStore(live, version);
     // Backing up reads the old store as it is; only opening it upgrades it.
@@ -510,7 +511,7 @@ test('backups taken before this version still restore: v1 exports, v1/v2 snapsho
   assert.deepEqual(recordsOf(drill.restoredPath), expected);
 });
 
-test('export v2 round-trips location and expiry, and malformed values are refused', (t) => {
+test('an export round-trips location and expiry, and malformed values are refused', (t) => {
   const directory = workspaceDirectory(t);
   const live = join(directory, 'live.sqlite');
   const repository = new SqliteInventoryShoppingRepository(live);
@@ -525,7 +526,7 @@ test('export v2 round-trips location and expiry, and malformed values are refuse
 
   const now = at('2026-12-25T00:00:00.000Z');
   const data = exportInventoryShoppingStore(live, now);
-  assert.equal(data.version, 2);
+  assert.equal(data.version, 3);
   const drill = drillInventoryShoppingRestore(live, join(directory, 'drill'), now);
   assert.deepEqual(exportInventoryShoppingStore(drill.restoredPath, now), data);
   const { inventory, shopping } = inspectStore(live);
@@ -539,6 +540,8 @@ test('export v2 round-trips location and expiry, and malformed values are refuse
     ['unknown field', 2, { shelf: '3' }],
     ['v1 has no location', 1, { location: '冰箱' }],
     ['v1 has no expiry', 1, { expiresOn: '2027-01-31' }],
+    ['v2 has no deletion time', 2, { deletedAt: 3_000 }],
+    ['deletion time is not a number', 3, { deletedAt: '2027-01-31' }],
   ] as const) {
     const records = [{ ...rice, ...fields }];
     assert.throws(() => validateInventoryShoppingExport({

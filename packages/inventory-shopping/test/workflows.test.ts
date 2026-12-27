@@ -191,7 +191,7 @@ test('a selected inventory product joins the list and purchase adds the requeste
 
     const purchased = await postForm(app, `/inventory-shopping/items/${shoppingItemId}/purchase`, {});
     assert.equal(purchased.status, 303);
-    assert.equal(purchased.headers.get('location'), '/inventory-shopping?notice=product-purchased');
+    assert.match(purchased.headers.get('location') ?? '', /^\/inventory-shopping\?notice=product-purchased&undo=[0-9a-f-]{36}$/);
 
     const purchasedPage = await getPage(app, '?q=rice&status=purchased');
     assert.match(purchasedPage, /data-testid="shopping-item-status">已購買</);
@@ -936,7 +936,7 @@ test('schema v1 migrates stored inventory and shopping requests to linked-produc
     const migratedAtStartup = new DatabaseSync(databaseFilePath, { readOnly: true });
     try {
       const version = migratedAtStartup.prepare('PRAGMA user_version').get() as { user_version: number };
-      assert.equal(version.user_version, 3);
+      assert.equal(version.user_version, 4);
       const inventoryRows = migratedAtStartup.prepare(
         'SELECT household_id, item_id, payload FROM pantry_inventory_items ORDER BY entry_order',
       ).all() as Array<{ household_id: string; item_id: string; payload: string }>;
@@ -997,7 +997,7 @@ test('schema v1 migrates stored inventory and shopping requests to linked-produc
     const durable = new DatabaseSync(databaseFilePath, { readOnly: true });
     try {
       const version = durable.prepare('PRAGMA user_version').get() as { user_version: number };
-      assert.equal(version.user_version, 3);
+      assert.equal(version.user_version, 4);
       const inventoryRows = durable.prepare(
         'SELECT payload FROM pantry_inventory_items WHERE household_id = ? AND item_id = ?',
       ).all('test-household', 'legacy-rice') as Array<{ payload: string }>;

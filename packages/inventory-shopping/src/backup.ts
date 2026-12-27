@@ -195,10 +195,20 @@ export const restoreInventoryShoppingSnapshot = (snapshotPath: string, targetDat
  * tests, and against a real snapshot copy before trusting a backup.
  */
 export const INVENTORY_SHOPPING_EXPORT_SCHEMA = 'inventory-shopping-export';
-/** v2 adds the optional inventory fields `location` and `expiresOn`. */
-export const INVENTORY_SHOPPING_EXPORT_VERSION = 2;
+/**
+ * v2 adds the optional inventory fields `location` and `expiresOn`.
+ * v3 adds the optional inventory field `deletedAt`, so recently deleted items
+ * survive a restore. Undo records last minutes and are not exported.
+ */
+export const INVENTORY_SHOPPING_EXPORT_VERSION = 3;
 /** Export versions that can still be restored. */
-export type InventoryShoppingExportVersion = 1 | typeof INVENTORY_SHOPPING_EXPORT_VERSION;
+export type InventoryShoppingExportVersion = 1 | 2 | typeof INVENTORY_SHOPPING_EXPORT_VERSION;
+
+const OPTIONAL_INVENTORY_FIELDS: Readonly<Record<InventoryShoppingExportVersion, readonly string[]>> = {
+  1: [],
+  2: ['location', 'expiresOn'],
+  3: ['location', 'expiresOn', 'deletedAt'],
+};
 
 export interface InventoryShoppingExport {
   readonly schema: typeof INVENTORY_SHOPPING_EXPORT_SCHEMA;
@@ -237,9 +247,9 @@ const isFiniteNonNegative = (value: unknown): value is number =>
   typeof value === 'number' && Number.isFinite(value) && value >= 0;
 
 const normalizeInventoryItem = (value: unknown, version: InventoryShoppingExportVersion): PantryInventoryItem => {
-  const optionalKeys = version === 1 || !isPlainRecord(value)
-    ? []
-    : ['location', 'expiresOn'].filter(key => value[key] !== undefined);
+  const optionalKeys = isPlainRecord(value)
+    ? OPTIONAL_INVENTORY_FIELDS[version].filter(key => value[key] !== undefined)
+    : [];
   if (!isPlainRecord(value)
     || !hasExactKeys(value, ['householdId', 'itemId', 'name', 'unit', 'onHand', 'lowStockAt', 'restockTo', 'createdAt', 'updatedAt', ...optionalKeys])
     || !isNonEmptyString(value.householdId) || !isNonEmptyString(value.itemId)
@@ -248,7 +258,8 @@ const normalizeInventoryItem = (value: unknown, version: InventoryShoppingExport
     || !isFiniteNonNegative(value.restockTo)
     || !isFiniteNonNegative(value.createdAt) || !isFiniteNonNegative(value.updatedAt)
     || (value.location !== undefined && !isNonEmptyString(value.location))
-    || (value.expiresOn !== undefined && !isValidHouseholdInventoryDate(value.expiresOn))) {
+    || (value.expiresOn !== undefined && !isValidHouseholdInventoryDate(value.expiresOn))
+    || (value.deletedAt !== undefined && !isFiniteNonNegative(value.deletedAt))) {
     throw exportFail('The backup export contains a malformed inventory record.');
   }
   return {
@@ -257,6 +268,7 @@ const normalizeInventoryItem = (value: unknown, version: InventoryShoppingExport
     createdAt: value.createdAt, updatedAt: value.updatedAt,
     ...(value.location === undefined ? {} : { location: value.location }),
     ...(value.expiresOn === undefined ? {} : { expiresOn: value.expiresOn }),
+    ...(value.deletedAt === undefined ? {} : { deletedAt: value.deletedAt }),
   };
 };
 
@@ -303,7 +315,7 @@ export const validateInventoryShoppingExport = (value: unknown): InventoryShoppi
     throw exportFail('The backup export envelope is malformed.');
   }
   if (value.schema !== INVENTORY_SHOPPING_EXPORT_SCHEMA
-    || (value.version !== 1 && value.version !== INVENTORY_SHOPPING_EXPORT_VERSION)) {
+    || (value.version !== 1 && value.version !== 2 && value.version !== INVENTORY_SHOPPING_EXPORT_VERSION)) {
     throw exportFail('The backup export has an unknown schema or version; refusing to restore.');
   }
   if (!isNonEmptyString(value.exportedAt) || Number.isNaN(Date.parse(value.exportedAt))
@@ -318,10 +330,12 @@ export const validateInventoryShoppingExport = (value: unknown): InventoryShoppi
     throw exportFail('The backup export checksum does not match its records; refusing to restore.');
   }
   const inventoryIds = new Set<string>();
+  const deletedIds = new Set<string>();
   for (const item of inventory) {
     const key = `${item.householdId}\0${item.itemId}`;
     if (inventoryIds.has(key)) throw exportFail('The backup export contains duplicate inventory records.');
     inventoryIds.add(key);
+    if (item.deletedAt !== undefined) deletedIds.add(key);
   }
   const shoppingIds = new Set<string>();
   const openLinked = new Set<string>();
@@ -336,6 +350,9 @@ export const validateInventoryShoppingExport = (value: unknown): InventoryShoppi
       }
       if (item.status === 'needed') {
         const linkKey = `${item.householdId}\0${item.inventoryItemId}`;
+        if (deletedIds.has(linkKey)) {
+          throw exportFail('The backup export contains an open request for a deleted product.');
+        }
         if (openLinked.has(linkKey)) {
           throw exportFail('The backup export contains duplicate open requests for one product.');
         }
