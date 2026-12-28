@@ -12,7 +12,9 @@ import {
   readFamilyMembersOrEmpty,
   updateFamilyMember,
 } from './family-members.js';
+import { formatLockoutRemaining } from './family-login.js';
 import { resolveUserPath } from './launch-options.js';
+import { requestLockouts, requestUnlock } from './lockout-control.js';
 import { createProcessTerminal, type Terminal } from './terminal.js';
 
 const DEFAULT_HOUSEHOLD_ID = 'local-household';
@@ -24,6 +26,8 @@ const USAGE = [
   '  disable <帳號>          停用成員，已登入的裝置立即失效',
   '  enable <帳號>           重新啟用成員，並設定新密碼',
   '  list                    列出成員（不顯示密碼雜湊）',
+  '  locked                  列出因為密碼錯太多次而被鎖住的帳號，和剩餘時間',
+  '  unlock <帳號>           立刻解除鎖定，密碼不變',
   '密碼只能在終端機輸入，不能寫在指令裡。',
 ].join('\n');
 
@@ -57,16 +61,25 @@ const addMember = async (membersFilePath: string, terminal: Terminal): Promise<v
   terminal.print(`已新增 ${displayName}（${memberId}）。`);
 };
 
+const unlockMember = async (membersFilePath: string, account: string, terminal: Terminal): Promise<void> => {
+  const { memberId, displayName, active } = assertMemberExists(membersFilePath, normalizeMemberId(account));
+  if (!active) throw new FamilyLoginConfigError('這個帳號是停用狀態，解除鎖定也不能登入。要用 enable 啟用。');
+  const outcome = await requestUnlock(membersFilePath, memberId);
+  terminal.print(outcome === 'unlocked'
+    ? `已解除 ${displayName}（${memberId}）的鎖定，現在就可以登入。`
+    : `${displayName}（${memberId}）現在沒有被鎖住。`);
+};
+
 /** Runs one members command; returns the process exit code. */
 export const runMembersCli = async (args: readonly string[], terminal: Terminal): Promise<number> => {
   const fileOption = args.indexOf('--members-file');
   const membersFile = fileOption === -1 ? undefined : args[fileOption + 1];
   const [command, account, ...extra] = args.filter((_, index) =>
     fileOption === -1 || (index !== fileOption && index !== fileOption + 1));
-  const needsAccount = command === 'reset-password' || command === 'disable' || command === 'enable';
+  const needsAccount = command === 'reset-password' || command === 'disable' || command === 'enable' || command === 'unlock';
   // Extra words are refused without repeating them: one could be a password.
   if (membersFile === undefined || membersFile === '' || extra.length > 0
-    || (needsAccount ? account === undefined : account !== undefined || (command !== 'add' && command !== 'list'))) {
+    || (needsAccount ? account === undefined : account !== undefined || (command !== 'add' && command !== 'list' && command !== 'locked'))) {
     terminal.print(USAGE);
     return 2;
   }
@@ -77,6 +90,19 @@ export const runMembersCli = async (args: readonly string[], terminal: Terminal)
       for (const { memberId, displayName, householdId, role, active } of readFamilyMembers(membersFilePath)) {
         terminal.print(`${memberId}\t${displayName}\t${householdId}\t${role}\t${active ? '啟用' : '停用'}`);
       }
+      return 0;
+    }
+    if (command === 'locked') {
+      const names = new Map(readFamilyMembers(membersFilePath).map(member => [member.memberId, member.displayName]));
+      const lockouts = await requestLockouts(membersFilePath);
+      if (lockouts.length === 0) terminal.print('目前沒有帳號被鎖住。');
+      for (const { memberId, remainingMs } of lockouts) {
+        terminal.print(`${memberId}\t${names.get(memberId) ?? ''}\t${formatLockoutRemaining(remainingMs)}`);
+      }
+      return 0;
+    }
+    if (command === 'unlock') {
+      await unlockMember(membersFilePath, account ?? '', terminal);
       return 0;
     }
     if (command !== 'disable' && !terminal.interactive) {

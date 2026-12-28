@@ -56,6 +56,25 @@ export type FamilyLoginResult =
     readonly member?: FamilyMember;
   };
 
+/** Rounded up, so it never promises a sign-in that would still be refused. */
+export const formatLockoutRemaining = (remainingMs: number): string =>
+  `還要等 ${Math.max(1, Math.ceil(remainingMs / 60_000))} 分鐘`;
+
+/** One active member who cannot sign in until `blockedUntil`. */
+export interface MemberLockout {
+  readonly member: FamilyMember;
+  readonly blockedUntil: number;
+}
+
+export type MemberUnlockResult =
+  | { readonly ok: true; readonly member: FamilyMember }
+  | {
+    readonly ok: false;
+    readonly reason: 'not_locked' | 'not_found' | 'cross_household';
+    /** Set only when the account exists; for the audit log, never for the response. */
+    readonly member?: FamilyMember;
+  };
+
 interface SessionRecord {
   readonly memberId: string;
   readonly fingerprint: string;
@@ -150,6 +169,42 @@ export class FamilyLogin {
 
   logout(sessionToken: string | undefined): void {
     if (isOpaqueToken(sessionToken)) this.#sessions.delete(opaqueTokenHash(sessionToken));
+  }
+
+  /** Active members who are locked out now; without a household, everyone's. */
+  lockouts(householdId?: string): readonly MemberLockout[] {
+    const now = this.#now();
+    return (this.#readMembers() ?? []).flatMap(member => {
+      const blockedUntil = member.active && (householdId === undefined || member.householdId === householdId)
+        ? this.#memberAttempts.blockedUntil(opaqueTokenHash(member.memberId), now)
+        : undefined;
+      return blockedUntil === undefined ? [] : [{ member, blockedUntil }];
+    });
+  }
+
+  /**
+   * Ends one member's lockout. The caller decides who may do this. The
+   * per-device limit stays, so unlocking over and over does not allow
+   * endless guessing. Queued with the logins, so a guess being checked right
+   * now is still counted.
+   */
+  unlock(memberIdInput: string, householdId?: string): Promise<MemberUnlockResult> {
+    const result = this.#loginQueue.then((): MemberUnlockResult => {
+      const memberId = normalizeMemberId(memberIdInput);
+      const member = this.#readMembers()?.find(candidate => candidate.memberId === memberId && candidate.active);
+      if (member === undefined) return { ok: false, reason: 'not_found' };
+      if (householdId !== undefined && member.householdId !== householdId) {
+        return { ok: false, reason: 'cross_household', member };
+      }
+      const accountKey = opaqueTokenHash(memberId);
+      if (this.#memberAttempts.blockedUntil(accountKey, this.#now()) === undefined) {
+        return { ok: false, reason: 'not_locked', member };
+      }
+      this.#memberAttempts.clear(accountKey);
+      return { ok: true, member };
+    });
+    this.#loginQueue = result.catch(() => undefined);
+    return result;
   }
 
   async #login(

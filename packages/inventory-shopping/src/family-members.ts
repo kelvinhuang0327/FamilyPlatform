@@ -71,7 +71,7 @@ const isFamilyMember = (value: unknown): value is FamilyMember =>
   && typeof value.active === 'boolean'
   && parsePasswordHashRecord(value.passwordHash) !== null;
 
-const isMissing = (error: unknown): boolean =>
+export const isMissing = (error: unknown): boolean =>
   error instanceof Error && 'code' in error && error.code === 'ENOENT';
 
 const readPrivateFile = (filePath: string): string => {

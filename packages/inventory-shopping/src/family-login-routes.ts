@@ -29,6 +29,8 @@ export interface FamilyLoginAuditRecord {
   readonly action: 'session.login' | 'session.logout' | InventoryShoppingAuditAction;
   readonly outcome: 'allowed' | 'denied';
   readonly reason?: string;
+  /** Member whose lockout was ended from the members command. */
+  readonly targetMemberId?: string;
   readonly address: string;
 }
 
@@ -82,7 +84,7 @@ const renderLoginPage = (csrfToken: string, message: string, isError: boolean): 
 
 const LOGIN_FAILURES = {
   invalid_credentials: { statusCode: 401, message: '帳號或密碼不正確。' },
-  rate_limited: { statusCode: 429, message: '登入失敗太多次，請 15 分鐘後再試。' },
+  rate_limited: { statusCode: 429, message: '登入失敗太多次，請 15 分鐘後再試。也可以請能修改清單的家人幫你解除。' },
   unavailable: { statusCode: 503, message: '目前無法登入，請通知管理這台電腦的家人檢查成員設定。' },
 } as const;
 
